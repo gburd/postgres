@@ -197,3 +197,9 @@ FROM pg_buffercache_partitions;
  t              | t
 (1 row)
 
+-- Weights that leave no partition to allocate from are rejected
+SET debug_clocksweep_balance_recalc = off;
+SELECT pg_buffercache_set_partition(0, array_fill(0, ARRAY[count(*)::int]))
+FROM pg_buffercache_partitions;
+ERROR:  at least one clock-sweep weight must be greater than zero
+RESET debug_clocksweep_balance_recalc;

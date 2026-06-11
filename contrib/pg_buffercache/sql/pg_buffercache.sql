@@ -98,3 +98,9 @@ DROP ROLE regress_buffercache_normal;
 SELECT count(*) > 0 AS has_partitions,
        sum(num_buffers) = (SELECT count(*) FROM pg_buffercache) AS covers_pool
 FROM pg_buffercache_partitions;
+
+-- Weights that leave no partition to allocate from are rejected
+SET debug_clocksweep_balance_recalc = off;
+SELECT pg_buffercache_set_partition(0, array_fill(0, ARRAY[count(*)::int]))
+FROM pg_buffercache_partitions;
+RESET debug_clocksweep_balance_recalc;
