@@ -14,18 +14,47 @@
 #include <limits.h>
 
 #include "libpq/auth.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
+#include "utils/global_lifetime.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "auth_delay",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_PER_SESSION
 );
 
+#define AUTH_DELAY_RUNTIME_STATE_KEY "auth_delay.runtime"
+
+/*
+ * auth_delay.milliseconds is PGC_SIGHUP, so its value is server-wide and
+ * lives here with the hook: the postmaster's _PG_init binds the GUC to this
+ * runtime state, which every threaded session shares.
+ */
+typedef struct AuthDelayRuntimeState
+{
+	ClientAuthentication_hook_type original_client_auth_hook;
+	bool		hook_installed;
+	int			milliseconds;
+} AuthDelayRuntimeState;
+
+static AuthDelayRuntimeState *
+auth_delay_runtime_state(void)
+{
+	return (AuthDelayRuntimeState *)
+		PgRuntimeEnsureExtensionPrivateState(AUTH_DELAY_RUNTIME_STATE_KEY,
+											 sizeof(AuthDelayRuntimeState),
+											 NULL);
+}
+
 /* GUC Variables */
-static int	auth_delay_milliseconds = 0;
+#define auth_delay_milliseconds (auth_delay_runtime_state()->milliseconds)
 
 /* Original Hook */
-static ClientAuthentication_hook_type original_client_auth_hook = NULL;
+#define original_client_auth_hook \
+	(auth_delay_runtime_state()->original_client_auth_hook)
+#define auth_delay_hook_installed \
+	(auth_delay_runtime_state()->hook_installed)
 
 /*
  * Check authentication
@@ -70,6 +99,10 @@ _PG_init(void)
 	MarkGUCPrefixReserved("auth_delay");
 
 	/* Install Hooks */
-	original_client_auth_hook = ClientAuthentication_hook;
-	ClientAuthentication_hook = auth_delay_checks;
+	if (!auth_delay_hook_installed)
+	{
+		original_client_auth_hook = ClientAuthentication_hook;
+		ClientAuthentication_hook = auth_delay_checks;
+		auth_delay_hook_installed = true;
+	}
 }
