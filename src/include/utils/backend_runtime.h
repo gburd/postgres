@@ -596,7 +596,7 @@ typedef struct PgBackendLogicalReplicationState
 	BufFile    *stream_fd;
 	XLogRecPtr	last_flushpos;
 	List	   *table_states_not_ready;
-	StringInfo	copybuf;
+	StringInfoData copybuf;
 	List	   *seqinfos;
 	bool		xlog_logical_info;
 	bool		xlog_logical_info_update_pending;
@@ -1057,6 +1057,7 @@ typedef struct PgExecutionErrorState
 	struct ErrorContextCallback *context_stack;
 	sigjmp_buf *exception_stack;
 	ErrorData	errordata[PG_EXECUTION_ERRORDATA_STACK_SIZE];
+	bool		errordata_complete[PG_EXECUTION_ERRORDATA_STACK_SIZE];
 	int			errordata_stack_depth;
 	int			recursion_depth;
 	struct timeval saved_timeval;
@@ -1422,6 +1423,7 @@ typedef struct PgSessionBinaryUpgradeState
 	Oid			binary_upgrade_next_pg_enum_oid_value;
 	Oid			binary_upgrade_next_pg_authid_oid_value;
 	bool		binary_upgrade_record_init_privs_value;
+	struct BinaryUpgradeAttributeVersions *binary_upgrade_next_attribute_versions_value;
 } PgSessionBinaryUpgradeState;
 
 typedef struct PgSessionTzAbbrevCache
@@ -1646,6 +1648,8 @@ typedef struct PgSessionUserGUCState
 {
 	bool		initialized;
 	int			password_encryption_value;
+	bool		md5_password_warnings_value;
+	int			scram_sha_256_iterations_value;
 	char	   *createrole_self_grant_value;
 	bool		createrole_self_grant_enabled;
 	unsigned	createrole_self_grant_options_specified;
@@ -1834,6 +1838,7 @@ typedef struct PgSessionPlannerMethodState
 	bool		enable_partition_pruning_value;
 	bool		enable_presorted_aggregate_value;
 	bool		enable_async_append_value;
+	bool		enable_async_merge_append_value;
 	bool		enable_distinct_reordering_value;
 	bool		enable_geqo_value;
 	bool		enable_eager_aggregate_value;
@@ -2757,6 +2762,8 @@ extern bool *PgCurrentQueryIdEnabledRef(void);
 extern bool *PgCurrentIgnoreChecksumFailureRef(void);
 extern int *PgCurrentFileCopyMethodRef(void);
 extern int *PgCurrentPasswordEncryptionRef(void);
+extern bool *PgCurrentMd5PasswordWarningsRef(void);
+extern int *PgCurrentScramSha256IterationsRef(void);
 extern char **PgCurrentCreateRoleSelfGrantRef(void);
 extern bool *PgCurrentCreateRoleSelfGrantEnabledRef(void);
 extern unsigned *PgCurrentCreateRoleSelfGrantOptionsSpecifiedRef(void);
@@ -2861,6 +2868,7 @@ extern RelFileNumber *PgCurrentBinaryUpgradeNextToastPgClassRelfilenumberRef(voi
 extern Oid *PgCurrentBinaryUpgradeNextPgEnumOidRef(void);
 extern Oid *PgCurrentBinaryUpgradeNextPgAuthidOidRef(void);
 extern bool *PgCurrentBinaryUpgradeRecordInitPrivsRef(void);
+extern struct BinaryUpgradeAttributeVersions **PgCurrentBinaryUpgradeNextAttributeVersionsRef(void);
 extern char **PgCurrentTimeZoneStringRef(void);
 extern char **PgCurrentLogTimeZoneStringRef(void);
 extern char **PgCurrentDateStyleStringRef(void);

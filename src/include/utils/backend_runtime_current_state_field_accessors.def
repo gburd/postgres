@@ -108,6 +108,8 @@
 	(&PgCurrentSessionBinaryUpgradeState()->binary_upgrade_next_pg_authid_oid_value)
 #define PgCurrentBinaryUpgradeRecordInitPrivsRef() \
 	(&PgCurrentSessionBinaryUpgradeState()->binary_upgrade_record_init_privs_value)
+#define PgCurrentBinaryUpgradeNextAttributeVersionsRef() \
+	(&PgCurrentSessionBinaryUpgradeState()->binary_upgrade_next_attribute_versions_value)
 #define PgCurrentTSCurrentConfigRef() \
 	(&PgCurrentSessionTextSearchState()->current_config_value)
 #define PgCurrentTSCurrentConfigCacheRef() \
@@ -246,6 +248,10 @@
 	(&PgCurrentSessionStorageGUCState()->file_copy_method_value)
 #define PgCurrentPasswordEncryptionRef() \
 	(&PgCurrentSessionUserGUCState()->password_encryption_value)
+#define PgCurrentMd5PasswordWarningsRef() \
+	(&PgCurrentSessionUserGUCState()->md5_password_warnings_value)
+#define PgCurrentScramSha256IterationsRef() \
+	(&PgCurrentSessionUserGUCState()->scram_sha_256_iterations_value)
 #define PgCurrentCreateRoleSelfGrantRef() \
 	(&PgCurrentSessionUserGUCState()->createrole_self_grant_value)
 #define PgCurrentCreateRoleSelfGrantEnabledRef() \
