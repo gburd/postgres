@@ -124,7 +124,7 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
-List	   *table_states_not_ready = NIL;
+#define copybuf (PgCurrentLogicalReplicationState()->copybuf)
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -613,7 +613,7 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 		 */
 		ApplyLauncherForgetWorkerStartTime(MySubscription->oid);
 
-		proc_exit(0);
+		PgBackendExit(0);
 	}
 }
 
@@ -647,7 +647,6 @@ make_copy_attnamelist(LogicalRepRelMapEntry *rel)
 static int
 copy_read_data(void *outbuf, int minread, int maxread)
 {
-	static StringInfoData copybuf = {0};
 	int			bytesread = 0;
 	int			avail;
 

@@ -285,6 +285,18 @@ PgCurrentPasswordEncryptionRef(void)
 	return &PgCurrentSessionUserGUCState()->password_encryption_value;
 }
 
+bool *
+PgCurrentMd5PasswordWarningsRef(void)
+{
+	return &PgCurrentSessionUserGUCState()->md5_password_warnings_value;
+}
+
+int *
+PgCurrentScramSha256IterationsRef(void)
+{
+	return &PgCurrentSessionUserGUCState()->scram_sha_256_iterations_value;
+}
+
 char **
 PgCurrentCreateRoleSelfGrantRef(void)
 {
@@ -1062,6 +1074,12 @@ bool *
 PgCurrentEnableAsyncAppendRef(void)
 {
 	return &PG_RUNTIME_FAST_INITIALIZED_BUCKET_ACCESSOR(CurrentPgSessionPlannerMethodRuntimeState, PgCurrentSessionPlannerMethodState)->enable_async_append_value;
+}
+
+bool *
+PgCurrentEnableAsyncMergeAppendRef(void)
+{
+	return &PG_RUNTIME_FAST_INITIALIZED_BUCKET_ACCESSOR(CurrentPgSessionPlannerMethodRuntimeState, PgCurrentSessionPlannerMethodState)->enable_async_merge_append_value;
 }
 
 bool *

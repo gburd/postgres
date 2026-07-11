@@ -30,6 +30,7 @@
 #include "commands/repack.h"
 #include "commands/trigger.h"
 #include "commands/vacuum.h"
+#include "common/scram-common.h"
 #include "jit/jit.h"
 #include "libpq/crypt.h"
 #include "miscadmin.h"
@@ -194,7 +195,8 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 			InvalidRelFileNumber,
 		.binary_upgrade_next_pg_enum_oid_value = InvalidOid,
 		.binary_upgrade_next_pg_authid_oid_value = InvalidOid,
-		.binary_upgrade_record_init_privs_value = false
+		.binary_upgrade_record_init_privs_value = false,
+		.binary_upgrade_next_attribute_versions_value = NULL
 	},
 	.datetime = {
 		.initialized = true,
@@ -362,6 +364,8 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 	.user_guc = {
 		.initialized = true,
 		.password_encryption_value = PASSWORD_TYPE_SCRAM_SHA_256,
+		.md5_password_warnings_value = true,
+		.scram_sha_256_iterations_value = SCRAM_SHA_256_DEFAULT_ITERATIONS,
 		.createrole_self_grant_value = "",
 		.createrole_self_grant_enabled = false,
 		.createrole_self_grant_options_specified = 0,
@@ -503,6 +507,7 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 		.enable_partition_pruning_value = true,
 		.enable_presorted_aggregate_value = true,
 		.enable_async_append_value = true,
+		.enable_async_merge_append_value = true,
 		.enable_distinct_reordering_value = true,
 		.enable_geqo_value = true,
 		.enable_eager_aggregate_value = true,
@@ -646,6 +651,7 @@ PgSessionInitializeBinaryUpgradeState(PgSessionBinaryUpgradeState *binary_upgrad
 	binary_upgrade->binary_upgrade_next_pg_enum_oid_value = InvalidOid;
 	binary_upgrade->binary_upgrade_next_pg_authid_oid_value = InvalidOid;
 	binary_upgrade->binary_upgrade_record_init_privs_value = false;
+	binary_upgrade->binary_upgrade_next_attribute_versions_value = NULL;
 }
 
 PG_RUNTIME_DEFINE_ADOPT_EARLY_INITIALIZED(PgSessionAdoptEarlyBinaryUpgradeState,
@@ -1090,6 +1096,8 @@ PgSessionInitializeUserGUCState(PgSessionUserGUCState *user_guc)
 
 	user_guc->initialized = true;
 	user_guc->password_encryption_value = PASSWORD_TYPE_SCRAM_SHA_256;
+	user_guc->md5_password_warnings_value = true;
+	user_guc->scram_sha_256_iterations_value = SCRAM_SHA_256_DEFAULT_ITERATIONS;
 	user_guc->createrole_self_grant_value = "";
 	user_guc->createrole_self_grant_enabled = false;
 	user_guc->createrole_self_grant_options_specified = 0;
@@ -1435,6 +1443,7 @@ PgSessionInitializePlannerMethodState(PgSessionPlannerMethodState *planner_metho
 	planner_method->enable_partition_pruning_value = true;
 	planner_method->enable_presorted_aggregate_value = true;
 	planner_method->enable_async_append_value = true;
+	planner_method->enable_async_merge_append_value = true;
 	planner_method->enable_distinct_reordering_value = true;
 	planner_method->enable_geqo_value = true;
 	planner_method->enable_eager_aggregate_value = true;
@@ -2976,6 +2985,12 @@ bool *
 PgCurrentBinaryUpgradeRecordInitPrivsRef(void)
 {
 	return &PgCurrentSessionBinaryUpgradeState()->binary_upgrade_record_init_privs_value;
+}
+
+BinaryUpgradeAttributeVersions **
+PgCurrentBinaryUpgradeNextAttributeVersionsRef(void)
+{
+	return &PgCurrentSessionBinaryUpgradeState()->binary_upgrade_next_attribute_versions_value;
 }
 
 int *
