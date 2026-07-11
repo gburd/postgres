@@ -1025,7 +1025,7 @@ PgBackendAdoptEarlyLogicalReplicationState(PgBackend *backend)
 		   NIL);
 	Assert(early_backend_logical_replication.stream_fd == NULL);
 	Assert(early_backend_logical_replication.table_states_not_ready == NIL);
-	Assert(early_backend_logical_replication.copybuf == NULL);
+	Assert(early_backend_logical_replication.copybuf.data == NULL);
 	Assert(early_backend_logical_replication.seqinfos == NIL);
 	Assert(early_backend_logical_replication.slotsync_observed_primary_conninfo
 		   == NULL);

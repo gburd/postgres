@@ -496,12 +496,9 @@ PgBackendResetLogicalReplicationClosedState(PgBackendLogicalReplicationState *lo
 		logical_replication->stream_fd = NULL;
 	}
 
-	if (logical_replication->copybuf != NULL)
-	{
-		PgBackendResetStringInfo(logical_replication->copybuf);
-		pfree(logical_replication->copybuf);
-		logical_replication->copybuf = NULL;
-	}
+	/* copybuf points into libpq's receive buffer; there is nothing to free */
+	memset(&logical_replication->copybuf, 0,
+		   sizeof(logical_replication->copybuf));
 
 	if (logical_replication->subxact_data.subxacts != NULL)
 	{

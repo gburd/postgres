@@ -30,6 +30,8 @@
 #include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc.h"
+#include "utils/backend_runtime.h"
+#include "utils/global_lifetime.h"
 #include "utils/memutils.h"
 
 #define PGREPACK_PLUGIN   "pgrepack"
@@ -46,10 +48,12 @@ static bool decode_concurrent_changes(LogicalDecodingContext *ctx,
 									  DecodingWorkerShared *shared);
 
 /* Is this process a REPACK worker? */
-static bool am_repack_worker = false;
+#define am_repack_worker \
+	(PgCurrentRepackState()->am_repack_worker)
 
 /* The WAL segment being decoded. */
-static XLogSegNo repack_current_segment = 0;
+#define repack_current_segment \
+	(PgCurrentRepackState()->current_segment)
 
 
 /* REPACK decoding worker entry point */
