@@ -89,6 +89,13 @@ pg_stash_advice_backend_state_cleanup(void *arg)
 		MemoryContextDelete(state->context);
 }
 
+/* Per-session value cell of pg_stash_advice.stash_name. */
+static char **
+pgsa_stash_name_ref(void)
+{
+	return &pg_stash_advice_session_state()->stash_name;
+}
+
 /*
  * Initialize this module.
  */
@@ -140,6 +147,15 @@ _PG_init(void)
 							   NULL);
 
 	MarkGUCPrefixReserved("pg_stash_advice");
+
+	/*
+	 * When preloaded, point each threaded session's stash_name at its own
+	 * cell.  The accessor can be registered only during preload, and in
+	 * process mode it is a no-op.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+		RegisterCustomGUCSessionAccessorString("pg_stash_advice.stash_name",
+											   pgsa_stash_name_ref);
 
 	/* Start the background worker for persistence, if enabled. */
 	if (pg_stash_advice_persist)

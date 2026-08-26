@@ -55,6 +55,7 @@ struct DynamicFileList
 #endif
 	void	   *handle;			/* a handle for pg_dl* functions */
 	const Pg_magic_struct *magic;	/* Location of module's magic block */
+	bool		preloaded;		/* loaded by shared_preload_libraries */
 	char		filename[FLEXIBLE_ARRAY_MEMBER];	/* Full pathname of file */
 };
 
@@ -348,6 +349,7 @@ internal_load_library(const char *libname)
 					 errhint("Extension libraries are required to use the PG_MODULE_MAGIC macro.")));
 		}
 
+		file_scanner->preloaded = process_shared_preload_libraries_in_progress;
 		call_module_init_function(file_scanner);
 
 		/* OK to link it into list */
@@ -391,6 +393,14 @@ module_needs_session_init(DynamicFileList *file_scanner)
 
 	if (!PgRuntimeIsThreadBacked(CurrentPgRuntime) ||
 		CurrentPgSession == NULL)
+		return false;
+
+	/*
+	 * A preloaded module's _PG_init ran once, in the postmaster, and every
+	 * threaded session already has its custom GUCs (SeedPreloadCustomGUCs).
+	 * Running it again would try to define them a second time.
+	 */
+	if (file_scanner->preloaded)
 		return false;
 
 	dynamic_library_inits = PgCurrentSessionDynamicLibraryInitsRef();
