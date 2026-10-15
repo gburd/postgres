@@ -217,8 +217,9 @@ set_method_byte($extinfo_off{4}, 3);
 # Case 5: long pointer to a value it says is not compressed
 set_uncompressed($extinfo_off{5});
 
-# Case 6: long pointer whose method byte is the first ID after the last
-# method
+# Case 6: long pointer naming another long-form method (zstd_dict) than the
+# one in the compressed header stored with the data (zstd).  Decompression
+# goes by the header, so only amcheck reports this.
 set_method_byte($extinfo_off{6}, 4);
 
 # Row 7 is left alone.
@@ -250,8 +251,8 @@ like(
 	'long pointer to an uncompressed value is reported');
 like(
 	$result,
-	qr/^6\|toast value \d+ has a long TOAST pointer with invalid compression method id 4$/m,
-	'long pointer with the first unused method ID is reported');
+	qr/^6\|toast value \d+ has compression method id 4 in its TOAST pointer, but 2 in its data$/m,
+	'long pointer naming another method than its data is reported');
 unlike($result, qr/^7\|/m, 'well-formed long pointer is not reported');
 
 for my $id (1, 2, 3, 4)
@@ -277,5 +278,35 @@ is( $node->safe_psql(
 				FROM generate_series(1, 60) i) || repeat('x', 12000)
 		FROM tz WHERE id = 7)),
 	't', 'well-formed long pointer still reads back');
+
+# Values compressed with a dictionary, in line and out of line, are not
+# reported.  The dictionary is trained in a transaction of its own, since it
+# compresses nothing in the transaction that trained it.
+$node->safe_psql(
+	'postgres', q(
+	CREATE TABLE td (id int, f text COMPRESSION zstd_dict);
+	INSERT INTO td
+		SELECT g, repeat('abcdefgh ', 300) || g FROM generate_series(1, 200) g;
+));
+$node->safe_psql('postgres',
+	q(SELECT pg_train_toast_dictionary('td', 'f', 4096)));
+$node->safe_psql(
+	'postgres', q(
+	INSERT INTO td VALUES (1001, repeat('abcdefgh ', 300) || 1001);
+	INSERT INTO td
+		SELECT 1002, string_agg(encode(sha256(i::text::bytea), 'hex'), '')
+		FROM generate_series(1, 200) i;
+));
+is( $node->safe_psql(
+		'postgres', q(
+	SELECT string_agg(pg_column_compression(f) || ':' ||
+					  (pg_column_toast_chunk_id(f) IS NULL), ',' ORDER BY id)
+		FROM td WHERE id > 1000)),
+	'zstd_dict:true,zstd_dict:false',
+	'values are compressed with a dictionary, in line and out of line');
+is( $node->safe_psql(
+		'postgres', q(SELECT * FROM verify_heapam('td', check_toast => true))),
+	'',
+	'dictionary-compressed values are not reported');
 
 done_testing();

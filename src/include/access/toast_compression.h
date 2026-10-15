@@ -52,13 +52,26 @@ typedef enum ToastCompressionId
 	TOAST_LZ4_COMPRESSION_ID = 1,
 	TOAST_ZSTD_COMPRESSION_ID = 2,
 	TOAST_INVALID_COMPRESSION_ID = 3,
+	TOAST_ZSTD_DICT_COMPRESSION_ID = 4,
 } ToastCompressionId;
 
 StaticAssertDecl(TOAST_INVALID_COMPRESSION_ID == VARLENA_COMPRESS_METHOD_LONG,
 				 "TOAST_INVALID_COMPRESSION_ID must match VARLENA_COMPRESS_METHOD_LONG");
 
 /* Largest compression method ID in use; IDs above it are not methods. */
-#define TOAST_LAST_COMPRESSION_ID	TOAST_ZSTD_COMPRESSION_ID
+#define TOAST_LAST_COMPRESSION_ID	TOAST_ZSTD_DICT_COMPRESSION_ID
+
+/* varatt.h cannot see the method IDs, so check its list of them here. */
+StaticAssertDecl(VARLENA_DICT_METHODS_MASK ==
+				 (1U << TOAST_ZSTD_DICT_COMPRESSION_ID),
+				 "VARLENA_DICT_METHODS_MASK must list the dictionary methods");
+
+/* Does this compression method ID compress with a dictionary? */
+static inline bool
+toast_compression_id_uses_dict(ToastCompressionId cmid)
+{
+	return VARLENA_CMID_USES_DICT(cmid);
+}
 
 /*
  * Does this compression method ID need a byte of its own?
@@ -134,6 +147,13 @@ toast_inline_compression_id(const void *PTR)
 	return toast_compression_id_resolve(method_bits, method_byte);
 }
 
+/* Report that a compression method's library was not built in. */
+#define NO_COMPRESSION_SUPPORT(method) \
+	ereport(ERROR, \
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
+			 errmsg("compression method %s not supported", method), \
+			 errdetail("This functionality requires the server to be built with %s support.", method)))
+
 /*
  * Built-in compression methods.  pg_attribute will store these in the
  * attcompression column.  In attcompression, InvalidCompressionMethod
@@ -142,6 +162,7 @@ toast_inline_compression_id(const void *PTR)
 #define TOAST_PGLZ_COMPRESSION			'p'
 #define TOAST_LZ4_COMPRESSION			'l'
 #define TOAST_ZSTD_COMPRESSION			'z'
+#define TOAST_ZSTD_DICT_COMPRESSION		'd'
 #define InvalidCompressionMethod		'\0'
 
 #define CompressionMethodIsValid(cm)  ((cm) != InvalidCompressionMethod)

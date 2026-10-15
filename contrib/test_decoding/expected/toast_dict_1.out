@@ -1,0 +1,9 @@
+-- Decoding of values compressed with a TOAST compression dictionary.  A
+-- change is decoded with the catalogs as they were when it was made, so
+-- its values can still be read after their dictionary has been deleted.
+SELECT NOT(enumvals @> '{zstd}') AS skip_test FROM pg_settings WHERE
+  name = 'default_toast_compression' \gset
+\if :skip_test
+   \echo '*** skipping decoding of TOAST dictionary values (zstd not supported) ***'
+*** skipping decoding of TOAST dictionary values (zstd not supported) ***
+   \quit

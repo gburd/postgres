@@ -2587,7 +2587,10 @@ HeapTupleHeaderGetDatum(HeapTupleHeader tuple)
 		   (HeapTupleHeaderIsVersionedDatum(tuple) ||
 			HeapTupleHeaderGetTypeId(tuple) == RECORDOID));
 
-	/* No work if there are no external TOAST pointers in the tuple */
+	/*
+	 * No work if the tuple has neither external TOAST pointers nor fields
+	 * compressed with a dictionary
+	 */
 	if (!HeapTupleHeaderHasExternal(tuple))
 		return PointerGetDatum(tuple);
 

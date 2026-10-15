@@ -1589,6 +1589,23 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
       <row>
        <entry role="func_table_entry"><para role="func_signature">
         <indexterm>
+         <primary>pg_column_dictionary</primary>
+        </indexterm>
+        <function>pg_column_dictionary</function> ( <type>"any"</type> )
+        <returnvalue>oid</returnvalue>
+       </para>
+       <para>
+        Shows the OID of the compression dictionary (see
+        <link linkend="catalog-pg-toast-dictionary"><structname>pg_toast_dictionary</structname></link>)
+        that was used to compress an individual variable-length value.
+        Returns <literal>NULL</literal> if the value is not compressed with a
+        dictionary.  Only the start of a value stored out of line is read.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
          <primary>pg_column_toast_chunk_id</primary>
         </indexterm>
         <function>pg_column_toast_chunk_id</function> ( <type>"any"</type> )
@@ -1859,6 +1876,111 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
         Returns <literal>NULL</literal> if no relation in the current database
         is associated with the given values, or if dealing with a temporary
         relation.
+       </para></entry>
+      </row>
+     </tbody>
+    </tgroup>
+   </table>
+
+   <para>
+    <xref linkend="functions-admin-toastdict"/> lists functions used to
+    manage the compression dictionaries of the <literal>zstd_dict</literal>
+    TOAST compression method; see
+    <link linkend="catalog-pg-toast-dictionary"><structname>pg_toast_dictionary</structname></link>.
+   </para>
+
+   <table id="functions-admin-toastdict">
+    <title>Compression Dictionary Functions</title>
+    <tgroup cols="1">
+     <thead>
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        Function
+       </para>
+       <para>
+        Description
+       </para></entry>
+      </row>
+     </thead>
+
+     <tbody>
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_train_toast_dictionary</primary>
+        </indexterm>
+        <function>pg_train_toast_dictionary</function> ( <parameter>rel</parameter> <type>regclass</type>, <parameter>col</parameter> <type>name</type> <optional>, <parameter>dict_size</parameter> <type>integer</type> <literal>DEFAULT</literal> <literal>65536</literal> </optional> )
+        <returnvalue>oid</returnvalue>
+       </para>
+       <para>
+        Trains a compression dictionary of at most
+        <parameter>dict_size</parameter> bytes (between 256 and 1048576) for
+        column <parameter>col</parameter> of a table or materialized view,
+        and makes it the dictionary with which new values of that column are
+        compressed once the current transaction commits.  Until then, other
+        sessions go on using the column's previous dictionary, if it has
+        one, and this transaction compresses with plain
+        <literal>zstd</literal>.  The column must use the
+        <literal>zstd_dict</literal> compression method, and the storage
+        mode <literal>EXTENDED</literal> or <literal>MAIN</literal>.
+        Returns the dictionary's OID, or <literal>NULL</literal> if no
+        dictionary could be trained from the values found.
+       </para>
+       <para>
+        The dictionary is trained from the first values that a sequential
+        scan of the table returns, not from a random sample: at most 10000
+        values, and at most 100 times <parameter>dict_size</parameter> bytes
+        in total.  A partitioned table has no values of its own to train
+        from; train a dictionary for each partition instead.
+       </para>
+       <para>
+        The column's previous dictionary, if any, remains in use for the
+        values compressed with it until the next rewrite of the table, such
+        as <command>VACUUM FULL</command>, which recompresses them and
+        retires it; the next rewrite or <command>TRUNCATE</command> of the
+        table in a later transaction removes it.
+       </para>
+       <para>
+        The caller must have the <literal>MAINTAIN</literal> privilege on the
+        table or own the database, as for <command>ANALYZE</command>.  The
+        function takes a <literal>SHARE UPDATE EXCLUSIVE</literal> lock on
+        the table, as <command>ANALYZE</command> does, and holds it until
+        the end of the transaction.  It fails if a query or cursor of the
+        same session is using the table.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_toast_dictionary_usage</primary>
+        </indexterm>
+        <function>pg_toast_dictionary_usage</function> ( <parameter>rel</parameter> <type>regclass</type> )
+        <returnvalue>setof record</returnvalue>
+        ( <parameter>attnum</parameter> <type>smallint</type>,
+        <parameter>attname</parameter> <type>name</type>,
+        <parameter>dictid</parameter> <type>oid</type>,
+        <parameter>is_current</parameter> <type>boolean</type>,
+        <parameter>is_retired</parameter> <type>boolean</type>,
+        <parameter>nvalues</parameter> <type>bigint</type>,
+        <parameter>raw_bytes</parameter> <type>bigint</type>,
+        <parameter>stored_bytes</parameter> <type>bigint</type> )
+       </para>
+       <para>
+        Returns a row for each compression dictionary of a table or
+        materialized view: the column it belongs to
+        (<parameter>attname</parameter> is <literal>NULL</literal> for a
+        dropped column), whether it is the column's current dictionary,
+        whether it is retired, and the number of values of the column
+        compressed with it, with their total size uncompressed and as
+        stored.  Dictionaries that no value uses are included.  This reads
+        the whole table, but decompresses nothing.
+       </para>
+       <para>
+        The caller must have the <literal>SELECT</literal> privilege on the
+        table.  The function fails if row-level security applies to the
+        caller for the table, since the counts would cover rows that the
+        caller cannot see.
        </para></entry>
       </row>
      </tbody>

@@ -399,6 +399,15 @@ fill_val(CompactAttribute *att,
 			data = (char *) att_nominal_alignby(data, att->attalignby);
 			data_length = VARSIZE(val);
 			memcpy(data, val, data_length);
+
+			/*
+			 * A value compressed with a dictionary is not self-contained, so
+			 * flag the tuple as for a TOAST pointer.  The code that makes a
+			 * composite datum of a tuple, and the code that decides whether a
+			 * tuple needs the toaster, look only at this flag.
+			 */
+			if (VARATT_IS_COMPRESSED_DICT(val))
+				*infomask |= HEAP_HASEXTERNAL;
 		}
 	}
 	else if (att->attlen == -2)

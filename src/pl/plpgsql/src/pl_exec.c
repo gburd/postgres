@@ -454,8 +454,9 @@ static void exec_init_tuple_store(PLpgSQL_execstate *estate);
 static void exec_set_found(PLpgSQL_execstate *estate, bool state);
 static void plpgsql_create_econtext(PLpgSQL_execstate *estate);
 static void plpgsql_destroy_econtext(PLpgSQL_execstate *estate);
-static void assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
-							  Datum newvalue, bool isnull, bool freeable);
+static inline void assign_simple_var(PLpgSQL_execstate *estate,
+									 PLpgSQL_var *var, Datum newvalue,
+									 bool isnull, bool freeable);
 static void assign_text_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 							const char *str);
 static void assign_record_var(PLpgSQL_execstate *estate, PLpgSQL_rec *rec,
@@ -9008,8 +9009,11 @@ plpgsql_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
  * This should be the only mechanism for assignment to simple variables,
  * lest we do the release of the old value incorrectly (not to mention
  * the detoasting business).
+ *
+ * This is marked inline because exec_assign_value() calls it for every
+ * assignment to a scalar variable.
  */
-static void
+static inline void
 assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 				  Datum newvalue, bool isnull, bool freeable)
 {
