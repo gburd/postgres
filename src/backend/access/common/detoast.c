@@ -17,6 +17,7 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/toast_compression.h"
+#include "access/toast_dictionary.h"
 #include "access/toast_internals.h"
 #include "common/int.h"
 #include "common/pg_lzcompress.h"
@@ -41,6 +42,9 @@ static varlena *toast_decompress_datum_slice(varlena *attr, int32 slicelength);
  * relying on external storage or memory, but it can still be compressed or
  * have a short header.  Note some callers assume that if the input is an
  * EXTERNAL datum, the result will be a pfree'able chunk.
+ *
+ * A value compressed with a dictionary relies on its dictionary, so it is
+ * decompressed, whether it is stored in line or out of line.
  * ----------
  */
 varlena *
@@ -62,6 +66,15 @@ detoast_external_attr(varlena *attr)
 		 * This is an external stored plain value
 		 */
 		result = toast_fetch_datum(attr);
+
+		/* decompress it if it is compressed with a dictionary */
+		if (VARATT_IS_COMPRESSED_DICT(result))
+		{
+			varlena    *tmp = result;
+
+			result = toast_decompress_datum(tmp);
+			pfree(tmp);
+		}
 	}
 	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
 	{
@@ -79,6 +92,10 @@ detoast_external_attr(varlena *attr)
 		/* recurse if value is still external in some other way */
 		if (VARATT_IS_OUT_OF_LINE(attr))
 			return detoast_external_attr(attr);
+
+		/* decompress it if it is compressed with a dictionary */
+		if (VARATT_IS_COMPRESSED_DICT(attr))
+			return toast_decompress_datum(attr);
 
 		/*
 		 * Copy into the caller's memory context, in case caller tries to
@@ -99,6 +116,13 @@ detoast_external_attr(varlena *attr)
 		resultsize = EOH_get_flat_size(eoh);
 		result = (varlena *) palloc(resultsize);
 		EOH_flatten_into(eoh, result, resultsize);
+	}
+	else if (VARATT_IS_COMPRESSED_DICT(attr))
+	{
+		/*
+		 * This is a value compressed with a dictionary --- decompress it
+		 */
+		result = toast_decompress_datum(attr);
 	}
 	else
 	{
@@ -365,6 +389,37 @@ toast_check_external_form(const toast_external_data *toast_ext_data)
 }
 
 /* ----------
+ * toast_get_dictionary_id -
+ *
+ *	Return the OID of the compression dictionary that a varlena value, in
+ *	line or on disk, is compressed with, or InvalidOid if it is not
+ *	compressed with one.  For a value on disk, only the start of its
+ *	compressed data, which holds the OID, is fetched; nothing is
+ *	decompressed.
+ * ----------
+ */
+Oid
+toast_get_dictionary_id(varlena *attr)
+{
+	varlena    *head;
+	Oid			dictid;
+
+	if (!toast_compression_id_uses_dict(toast_get_compression_id(attr)))
+		return InvalidOid;
+	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
+		return toast_inline_dictionary_id(attr);
+
+	/*
+	 * The OID follows the compressed header, which toast_fetch_datum_slice()
+	 * fetches in addition to the bytes asked for.
+	 */
+	head = toast_fetch_datum_slice(attr, 0, sizeof(Oid));
+	dictid = toast_inline_dictionary_id(head);
+	pfree(head);
+	return dictid;
+}
+
+/* ----------
  * toast_fetch_datum -
  *
  *	Reconstruct an in memory Datum from the chunks saved
@@ -465,9 +520,11 @@ toast_fetch_datum_slice(varlena *attr, int32 sliceoffset,
 	/*
 	 * When fetching a prefix of a compressed external datum, account for the
 	 * compressed header stored at its beginning: va_tcinfo, followed in the
-	 * long form by the compression method ID byte.  (Today only pglz asks for
-	 * a true prefix, see detoast_attr_slice(); other methods ask for the
-	 * whole value, and the request is clamped to it below.)
+	 * long form by the compression method ID byte.  (detoast_attr_slice()
+	 * asks for a true prefix only of a pglz value, and
+	 * toast_get_dictionary_id() for the dictionary OID that follows the
+	 * header; otherwise the whole value is asked for, and the request is
+	 * clamped to it below.)
 	 */
 	if (is_compressed && slicelength > 0)
 		slicelength += (VARTAG_IS_ONDISK_LONG(toast_ext_data.tag) ?
@@ -475,9 +532,9 @@ toast_fetch_datum_slice(varlena *attr, int32 sliceoffset,
 			VARHDRSZ;
 
 	/*
-	 * Adjust length request if needed.  (Note: our sole caller,
-	 * detoast_attr_slice, protects us against sliceoffset + slicelength
-	 * overflowing.)
+	 * Adjust length request if needed.  (Note: our callers protect us against
+	 * sliceoffset + slicelength overflowing: detoast_attr_slice checks for
+	 * it, and toast_get_dictionary_id passes small constants.)
 	 */
 	if (((sliceoffset + slicelength) > attrsize) || slicelength < 0)
 		slicelength = attrsize - sliceoffset;
@@ -535,6 +592,8 @@ toast_decompress_datum(varlena *attr)
 			return lz4_decompress_datum(attr);
 		case TOAST_ZSTD_COMPRESSION_ID:
 			return zstd_decompress_datum(attr);
+		case TOAST_ZSTD_DICT_COMPRESSION_ID:
+			return zstd_dict_decompress_datum(attr);
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 			return NULL;		/* keep compiler quiet */
@@ -589,6 +648,9 @@ toast_decompress_datum_slice(varlena *attr, int32 slicelength)
 			return lz4_decompress_datum_slice(attr, slicelength);
 		case TOAST_ZSTD_COMPRESSION_ID:
 			return zstd_decompress_datum_slice(attr, slicelength);
+		case TOAST_ZSTD_DICT_COMPRESSION_ID:
+			/* there is no routine to decompress only a prefix of these */
+			return toast_decompress_datum(attr);
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 			return NULL;		/* keep compiler quiet */

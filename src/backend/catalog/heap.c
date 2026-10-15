@@ -34,6 +34,7 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/toast_dictionary.h"
 #include "access/xlog.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
@@ -2221,6 +2222,11 @@ heap_drop_with_catalog(Oid relid)
 	 * delete statistics
 	 */
 	RemoveStatistics(relid, 0);
+
+	/*
+	 * delete compression dictionaries
+	 */
+	RemoveToastDictionaries(relid);
 
 	/*
 	 * delete attribute tuples

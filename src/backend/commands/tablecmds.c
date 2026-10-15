@@ -25,6 +25,7 @@
 #include "access/sysattr.h"
 #include "access/tableam.h"
 #include "access/toast_compression.h"
+#include "access/toast_dictionary.h"
 #include "access/tupconvert.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -2294,6 +2295,9 @@ ExecuteTruncateGuts(List *explicit_rels,
 			reindex_relation(NULL, heap_relid, REINDEX_REL_PROCESS_TOAST,
 							 &reindex_params);
 		}
+
+		/* No value is left that uses a compression dictionary */
+		toast_dictionary_prune(RelationGetRelid(rel));
 
 		pgstat_count_truncate(rel);
 	}

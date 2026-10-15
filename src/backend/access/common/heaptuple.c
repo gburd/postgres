@@ -399,6 +399,15 @@ fill_val(CompactAttribute *att,
 			data = (char *) att_nominal_alignby(data, att->attalignby);
 			data_length = VARSIZE(val);
 			memcpy(data, val, data_length);
+
+			/*
+			 * A value compressed with a dictionary is not self-contained, so
+			 * flag it as we flag a TOAST pointer.  The flag gets the tuple
+			 * flattened before it can outlive its source, and passed to the
+			 * toaster before it is stored.
+			 */
+			if (VARATT_IS_COMPRESSED_DICT(val))
+				*infomask |= HEAP_HASEXTERNAL;
 		}
 	}
 	else if (att->attlen == -2)
