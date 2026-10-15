@@ -675,6 +675,7 @@ DependencyGeneratorData
 DependencyType
 DeserialIOData
 DestReceiver
+DictCacheEntry
 DictISpell
 DictInt
 DictSimple
@@ -682,6 +683,7 @@ DictSnowball
 DictSubState
 DictSyn
 DictThesaurus
+DictUsage
 DimensionInfo
 DirectoryMethodData
 DirectoryMethodFile
@@ -914,6 +916,7 @@ FormData_pg_database
 FormData_pg_db_role_setting
 FormData_pg_default_acl
 FormData_pg_depend
+FormData_pg_dictionary
 FormData_pg_enum
 FormData_pg_event_trigger
 FormData_pg_extension
@@ -974,6 +977,7 @@ Form_pg_database
 Form_pg_db_role_setting
 Form_pg_default_acl
 Form_pg_depend
+Form_pg_dictionary
 Form_pg_enum
 Form_pg_event_trigger
 Form_pg_extension
@@ -3547,8 +3551,10 @@ YYLTYPE
 YYSTYPE
 YY_BUFFER_STATE
 ZSTD_CCtx
+ZSTD_CDict
 ZSTD_CStream
 ZSTD_DCtx
+ZSTD_DDict
 ZSTD_DStream
 ZSTD_cParameter
 ZSTD_inBuffer

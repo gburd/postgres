@@ -130,6 +130,24 @@ my_tableam_handler(PG_FUNCTION_ARGS)
  </para>
 
  <para>
+  A value handed to a table access method for storage may be compressed
+  with a compression dictionary that belongs to a column of some table (see
+  <link linkend="catalog-pg-dictionary"><structname>pg_dictionary</structname></link>),
+  and can then be read only while that dictionary exists.  An AM must not
+  store such a value as it is, except into the column that owns the
+  dictionary, and only while that is the dictionary with which the column
+  compresses its new values.  <function>toast_tuple_init</function>, which
+  the <literal>heap</literal> AM uses, takes care of this.  An AM that does
+  not use it must test each varlena value with
+  <function>VARATT_IS_COMPRESSED_DICT</function> and, unless
+  <function>toast_dictionary_can_keep</function> allows the value to be
+  stored, decompress it first with
+  <function>detoast_external_attr</function>.  That includes every value
+  that the AM copies when it rewrites a table, since each rewrite retires
+  all dictionaries of the table but the current ones.
+ </para>
+
+ <para>
   Table access methods must support index scans that are driven by index
   access methods implementing the <function>amgetbatch</function> interface.
   See <xref linkend="index-batch-scans"/> for details on consuming

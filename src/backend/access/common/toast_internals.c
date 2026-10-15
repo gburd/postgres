@@ -19,6 +19,7 @@
 #include "access/heaptoast.h"
 #include "access/table.h"
 #include "access/toast_compression.h"
+#include "access/toast_dictionary.h"
 #include "access/toast_internals.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
@@ -67,7 +68,7 @@ toast_pointer_build(vartag_external tag, const void *ptr,
 }
 
 /* ----------
- * toast_compress_datum -
+ * toast_compress_datum_rel -
  *
  *	Create a compressed version of a varlena datum
  *
@@ -77,14 +78,21 @@ toast_pointer_build(vartag_external tag, const void *ptr,
  *
  *	We use VAR{SIZE,DATA}_ANY so we can handle short varlenas here without
  *	copying them.  But we can't handle external or compressed datums.
+ *
+ *	The value is to be stored in column attnum of rel, or somewhere else if
+ *	rel is NULL.  Only a value stored in a table column can be compressed
+ *	with a dictionary, and only once the column has a usable one; otherwise
+ *	a zstd_dict value is stored as a zstd value.
  * ----------
  */
 Datum
-toast_compress_datum(Datum value, char cmethod)
+toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
+						 AttrNumber attnum)
 {
 	varlena    *tmp = NULL;
 	int32		valsize;
 	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
+	Oid			dictid;
 
 	Assert(!VARATT_IS_OUT_OF_LINE(DatumGetPointer(value)));
 	Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(value)));
@@ -111,6 +119,20 @@ toast_compress_datum(Datum value, char cmethod)
 		case TOAST_ZSTD_COMPRESSION:
 			tmp = zstd_compress_datum((const varlena *) DatumGetPointer(value));
 			cmid = TOAST_ZSTD_COMPRESSION_ID;
+			break;
+		case TOAST_ZSTD_DICT_COMPRESSION:
+			dictid = toast_dictionary_current(rel, attnum);
+			if (OidIsValid(dictid))
+			{
+				tmp = zstd_dict_compress_datum((const varlena *) DatumGetPointer(value),
+											   dictid);
+				cmid = TOAST_ZSTD_DICT_COMPRESSION_ID;
+			}
+			else
+			{
+				tmp = zstd_compress_datum((const varlena *) DatumGetPointer(value));
+				cmid = TOAST_ZSTD_COMPRESSION_ID;
+			}
 			break;
 		default:
 			elog(ERROR, "invalid compression method %c", cmethod);
@@ -148,6 +170,16 @@ toast_compress_datum(Datum value, char cmethod)
 		pfree(tmp);
 		return PointerGetDatum(NULL);
 	}
+}
+
+/*
+ * toast_compress_datum_rel() for a value that is not stored in a table
+ * column.
+ */
+Datum
+toast_compress_datum(Datum value, char cmethod)
+{
+	return toast_compress_datum_rel(value, cmethod, NULL, 0);
 }
 
 /* ----------

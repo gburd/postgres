@@ -1342,6 +1342,18 @@ pg_cursors| SELECT name,
     is_scrollable,
     creation_time
    FROM pg_cursor() c(name, statement, is_holdable, is_binary, is_scrollable, creation_time);
+pg_dict| SELECT d.oid AS dictid,
+    n.nspname AS schemaname,
+    c.relname AS tablename,
+    a.attname,
+    d.tdcurrent AS is_current,
+    d.tdretired AS is_retired,
+    octet_length(d.tddict) AS dict_size
+   FROM (((pg_dictionary d
+     JOIN pg_class c ON ((c.oid = d.tdrelid)))
+     JOIN pg_attribute a ON (((c.oid = a.attrelid) AND (a.attnum = d.tdattnum))))
+     LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)))
+  WHERE ((NOT a.attisdropped) AND has_column_privilege(c.oid, a.attnum, 'select'::text) AND ((c.relrowsecurity = false) OR (NOT row_security_active(c.oid))));
 pg_dsm_registry_allocations| SELECT name,
     type,
     size

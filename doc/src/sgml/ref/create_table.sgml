@@ -364,7 +364,8 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       has no direct effect, because such tables have no storage of their own,
       but the configured value will be inherited by newly-created partitions.
       The supported compression methods are <literal>pglz</literal>,
-      <literal>lz4</literal>, and <literal>zstd</literal>.
+      <literal>lz4</literal>, <literal>zstd</literal>, and
+      <literal>zstd_dict</literal> (described below).
       (<literal>lz4</literal> and <literal>zstd</literal> are available only
       if <option>--with-lz4</option> or <option>--with-zstd</option>,
       respectively, was used when building
@@ -374,6 +375,28 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       behavior, which is to consult the
       <xref linkend="guc-default-toast-compression"/> setting at the time of
       data insertion to determine the method to use.
+     </para>
+     <para>
+      <literal>zstd_dict</literal> is <literal>zstd</literal> with a
+      compression dictionary trained for the column by
+      <function>pg_train_toast_dictionary</function>; until one is trained,
+      and the transaction that trained it has committed, it behaves like
+      <literal>zstd</literal>, and it is available only if
+      <literal>zstd</literal> is.  A value compressed with a dictionary is
+      stored only in the column that the dictionary belongs to: copying it
+      to any other column or table decompresses it, and compresses it again
+      as that column requires, which is slower than copying a value
+      compressed without a dictionary.  Reading part of such a value, as
+      <function>substr</function> does, decompresses all of it.  Updating a
+      row that holds such a value, even without changing the value, is
+      handled like updating a row that has values stored out of line: unless
+      the new row version has to go to another page anyway, this writes one
+      more WAL record than updating a row that has neither.
+      Dictionaries are not part of a dump (except for
+      <application>pg_upgrade</application>), nor replicated by logical
+      replication, so a restored or subscribing table compresses with plain
+      <literal>zstd</literal> until a dictionary is trained for it.
+      See <link linkend="catalog-pg-dictionary"><structname>pg_dictionary</structname></link>.
      </para>
     </listitem>
    </varlistentry>

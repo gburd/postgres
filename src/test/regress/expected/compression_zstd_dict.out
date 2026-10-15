@@ -1,0 +1,996 @@
+-- Tests for zstd TOAST compression with dictionaries, and their lifecycle:
+-- dictionaries belong to one column, values compressed with them never leave
+-- that column in compressed form, a rewrite retires old dictionaries and
+-- those of dropped columns, and dropping the table drops them.
+SELECT NOT(enumvals @> '{zstd}') AS skip_test FROM pg_settings WHERE
+  name = 'default_toast_compression' \gset
+\if :skip_test
+   \echo '*** skipping TOAST tests with zstd dictionaries (not supported) ***'
+   \quit
+\endif
+CREATE SCHEMA zstd_dict;
+SET search_path TO zstd_dict, public;
+\set HIDE_TOAST_COMPRESSION false
+-- Many similar JSON documents: the case dictionaries are made for.  The
+-- notes field pads each one past the TOAST threshold, so that the heap
+-- tries to compress it.
+CREATE FUNCTION doc(i int) RETURNS text LANGUAGE SQL AS $$
+  SELECT format('{"customer_id": %s, "status": "active", "region": "us-east", '
+                '"plan": "enterprise", "features": ["sso", "audit", "backup"], '
+                '"tags": ["%s", "priority-%s"], "notes": "%s"}',
+                i, fipshash(i::text), i % 5, repeat('lorem ipsum dolor sit amet ', 80))
+$$;
+-- The dictionaries of a table: how many, how many current, how many retired.
+CREATE FUNCTION dicts(rel oid, OUT ndicts bigint, OUT ncurrent bigint,
+                      OUT nretired bigint) LANGUAGE SQL AS $$
+  SELECT count(*), count(*) FILTER (WHERE tdcurrent),
+         count(*) FILTER (WHERE tdretired)
+    FROM pg_dictionary WHERE tdrelid = rel
+$$;
+CREATE TABLE cmdict (id int, f1 text COMPRESSION zstd_dict);
+\d+ cmdict
+                                        Table "zstd_dict.cmdict"
+ Column |  Type   | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+--------+---------+-----------+----------+---------+----------+-------------+--------------+-------------
+ id     | integer |           |          |         | plain    |             |              | 
+ f1     | text    |           |          |         | extended | zstd_dict   |              | 
+
+-- before a dictionary is trained, zstd_dict compresses with plain zstd
+INSERT INTO cmdict SELECT g, doc(g) FROM generate_series(1, 200) g;
+SELECT pg_column_compression(f1), count(*) FROM cmdict GROUP BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ zstd                  |   200
+(1 row)
+
+-- training needs the MAINTAIN privilege, as ANALYZE does
+CREATE ROLE regress_dict_user;
+GRANT USAGE ON SCHEMA zstd_dict TO regress_dict_user;
+GRANT SELECT ON cmdict TO regress_dict_user;
+SET ROLE regress_dict_user;
+SELECT pg_train_toast_dictionary('zstd_dict.cmdict', 'f1');
+ERROR:  permission denied for table cmdict
+RESET ROLE;
+-- a view cannot have dictionaries
+CREATE VIEW cmview AS SELECT 'x'::text AS f1;
+SELECT pg_train_toast_dictionary('cmview', 'f1');
+ERROR:  cannot train a compression dictionary for relation "cmview"
+DETAIL:  This operation is not supported for views.
+-- also refused: a column that compresses without a dictionary, a column
+-- that does not exist, a dictionary size out of range, a system catalog
+CREATE TABLE cmplain (f1 text COMPRESSION zstd);
+SELECT pg_train_toast_dictionary('cmplain', 'f1');
+ERROR:  column "f1" does not use a dictionary compression method
+SELECT pg_train_toast_dictionary('cmdict', 'nosuchcol');
+ERROR:  column "nosuchcol" of relation "cmdict" does not exist
+SELECT pg_train_toast_dictionary('cmdict', 'f1', 10);
+ERROR:  dictionary size must be between 256 and 1048576 bytes
+SELECT pg_train_toast_dictionary('pg_class', 'relname');
+ERROR:  cannot use compression dictionaries on a system catalog
+-- a table with no values to train from gets no dictionary
+CREATE TABLE cmempty (f1 text COMPRESSION zstd_dict);
+SELECT pg_train_toast_dictionary('cmempty', 'f1');
+NOTICE:  could not train a compression dictionary for column "f1" from 0 values
+ pg_train_toast_dictionary 
+---------------------------
+                          
+(1 row)
+
+DROP TABLE cmempty;
+-- one value wider than the whole sample budget does not use it up
+CREATE TABLE cmwide (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmwide VALUES (0, repeat(fipshash('wide'), 8000));
+INSERT INTO cmwide SELECT g, doc(g) FROM generate_series(1, 300) g;
+SELECT pg_train_toast_dictionary('cmwide', 'f1', 1024) IS NOT NULL AS trained_small;
+ trained_small 
+---------------
+ t
+(1 row)
+
+DROP TABLE cmwide;
+-- the catalog is not readable by ordinary users
+SET ROLE regress_dict_user;
+SELECT count(*) FROM pg_dictionary;
+ERROR:  permission denied for table pg_dictionary
+RESET ROLE;
+GRANT MAINTAIN ON cmdict TO regress_dict_user;
+SET ROLE regress_dict_user;
+SELECT pg_train_toast_dictionary('zstd_dict.cmdict', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+RESET ROLE;
+REVOKE MAINTAIN ON cmdict FROM regress_dict_user;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        1 |        0
+(1 row)
+
+-- pg_dict shows them, without their contents, to those who
+-- can read the column
+SELECT tablename, attname, is_current, dict_size BETWEEN 256 AND 4096 AS size_ok
+  FROM pg_dict WHERE schemaname = 'zstd_dict' AND tablename = 'cmdict';
+ tablename | attname | is_current | size_ok 
+-----------+---------+------------+---------
+ cmdict    | f1      | t          | t
+(1 row)
+
+SET ROLE regress_dict_user;
+SELECT count(*) AS visible_with_select FROM pg_dict
+  WHERE schemaname = 'zstd_dict' AND tablename = 'cmdict';
+ visible_with_select 
+---------------------
+                   1
+(1 row)
+
+RESET ROLE;
+REVOKE SELECT ON cmdict FROM regress_dict_user;
+SET ROLE regress_dict_user;
+SELECT count(*) AS visible_without_select FROM pg_dict
+  WHERE schemaname = 'zstd_dict' AND tablename = 'cmdict';
+ visible_without_select 
+------------------------
+                      0
+(1 row)
+
+RESET ROLE;
+GRANT SELECT ON cmdict TO regress_dict_user;
+-- new values use the dictionary, and read back correctly, whole and sliced
+INSERT INTO cmdict SELECT g, doc(g) FROM generate_series(201, 400) g;
+SELECT pg_column_compression(f1), count(*) FROM cmdict GROUP BY 1 ORDER BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ zstd                  |   200
+ zstd_dict             |   200
+(2 rows)
+
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmdict;
+ all_equal 
+-----------
+ t
+(1 row)
+
+SELECT bool_and(substr(f1, 10, 30) = substr(doc(id), 10, 30)) AS slices_ok
+  FROM cmdict WHERE id > 200;
+ slices_ok 
+-----------
+ t
+(1 row)
+
+-- the dictionary pays off: similar data, smaller than without it
+SELECT avg(pg_column_size(f1)) FILTER (WHERE pg_column_compression(f1) = 'zstd_dict') <
+       avg(pg_column_size(f1)) FILTER (WHERE pg_column_compression(f1) = 'zstd')
+       AS dict_smaller FROM cmdict;
+ dict_smaller 
+--------------
+ t
+(1 row)
+
+-- large values are compressed with the dictionary and stored out of line
+INSERT INTO cmdict SELECT 1000 + g / 100, string_agg(doc(g), ',' ORDER BY g)
+  FROM generate_series(1, 299) g GROUP BY g / 100;
+SELECT DISTINCT pg_column_compression(f1),
+       pg_column_toast_chunk_id(f1) IS NOT NULL AS external
+  FROM cmdict WHERE id >= 1000;
+ pg_column_compression | external 
+-----------------------+----------
+ zstd_dict             | t
+(1 row)
+
+SELECT f1 = s.whole AS whole_ok,
+       substr(f1, 5000, 100) = substr(s.whole, 5000, 100) AS slice_ok
+  FROM cmdict,
+       (SELECT string_agg(doc(g), ',' ORDER BY g) AS whole
+          FROM generate_series(1, 99) g) s
+  WHERE id = 1000;
+ whole_ok | slice_ok 
+----------+----------
+ t        | t
+(1 row)
+
+-- introspection: the dictionary of each value, in line or out of line, and
+-- the values of each dictionary
+SELECT pg_column_dictionary(f1) = (SELECT oid FROM pg_dictionary
+         WHERE tdrelid = 'cmdict'::regclass AND tdcurrent) AS current_dict,
+       pg_column_toast_chunk_id(f1) IS NOT NULL AS external, count(*)
+  FROM cmdict GROUP BY 1, 2 ORDER BY 1, 2;
+ current_dict | external | count 
+--------------+----------+-------
+ t            | f        |   200
+ t            | t        |     3
+              | f        |   200
+(3 rows)
+
+SELECT pg_column_dictionary(42) AS not_varlena,
+       pg_column_dictionary('short'::text) AS not_compressed,
+       pg_column_dictionary(NULL::text) AS null_value;
+ not_varlena | not_compressed | null_value 
+-------------+----------------+------------
+             |                |           
+(1 row)
+
+SELECT attnum, attname, is_current, is_retired, nvalues,
+       raw_bytes = (SELECT sum(octet_length(f1)) FROM cmdict
+                    WHERE pg_column_dictionary(f1) IS NOT NULL) AS raw_ok,
+       stored_bytes = (SELECT sum(pg_column_size(f1)) FROM cmdict
+                       WHERE pg_column_dictionary(f1) IS NOT NULL) AS stored_ok
+  FROM pg_toast_dictionary_usage('cmdict');
+ attnum | attname | is_current | is_retired | nvalues | raw_ok | stored_ok 
+--------+---------+------------+------------+---------+--------+-----------
+      2 | f1      | t          | f          |     203 | t      | t
+(1 row)
+
+-- it needs SELECT on the table
+SET ROLE regress_dict_user;
+SELECT attname, nvalues FROM pg_toast_dictionary_usage('zstd_dict.cmdict');
+ attname | nvalues 
+---------+---------
+ f1      |     203
+(1 row)
+
+RESET ROLE;
+REVOKE SELECT ON cmdict FROM regress_dict_user;
+SET ROLE regress_dict_user;
+SELECT attname, nvalues FROM pg_toast_dictionary_usage('zstd_dict.cmdict');
+ERROR:  permission denied for table cmdict
+RESET ROLE;
+GRANT SELECT ON cmdict TO regress_dict_user;
+-- neither it nor pg_dict shows anything of a table whose
+-- rows row-level security hides
+ALTER TABLE cmdict ENABLE ROW LEVEL SECURITY;
+CREATE POLICY cmdict_none ON cmdict FOR SELECT TO regress_dict_user USING (false);
+SET ROLE regress_dict_user;
+SELECT attname, nvalues FROM pg_toast_dictionary_usage('zstd_dict.cmdict');
+ERROR:  pg_toast_dictionary_usage() is not supported for tables with row-level security enabled for the current user
+SELECT count(*) FROM pg_dict
+  WHERE schemaname = 'zstd_dict' AND tablename = 'cmdict';
+ count 
+-------
+     0
+(1 row)
+
+RESET ROLE;
+DROP POLICY cmdict_none ON cmdict;
+ALTER TABLE cmdict DISABLE ROW LEVEL SECURITY;
+-- pg_toast_dictionary_usage() accepts only a table or a materialized view
+SELECT * FROM pg_toast_dictionary_usage('cmview');
+ERROR:  relation "cmview" cannot have compression dictionaries
+DETAIL:  This operation is not supported for views.
+DROP VIEW cmview;
+----------------------------------------------------------------------
+-- Containment: dictionary-compressed values do not leave their column
+----------------------------------------------------------------------
+-- copied into another table, even one whose column uses dictionaries too,
+-- the values are no longer compressed with cmdict's dictionary
+CREATE TABLE cmcopy2 (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmcopy2 SELECT * FROM cmdict;
+SELECT count(*) FILTER (WHERE pg_column_compression(f1) = 'zstd_dict') AS dict_values
+  FROM cmcopy2;
+ dict_values 
+-------------
+           0
+(1 row)
+
+-- another column of the same table does not own the dictionary either
+ALTER TABLE cmdict ADD COLUMN f2 text COMPRESSION zstd_dict;
+UPDATE cmdict SET f2 = f1 WHERE id <= 400;
+SELECT count(*) FILTER (WHERE pg_column_compression(f2) = 'zstd_dict') AS dict_values
+  FROM cmdict;
+ dict_values 
+-------------
+           0
+(1 row)
+
+ALTER TABLE cmdict DROP COLUMN f2;
+-- values nested in containers: rows, arrays, ranges of text are flattened
+CREATE TYPE cmpair AS (a text, b text);
+CREATE TABLE cmnest (p cmpair, arr text[], r textrange);
+INSERT INTO cmnest SELECT ROW(f1, f1)::cmpair, ARRAY[f1, f1], textrange(f1, f1, '[]')
+  FROM cmdict WHERE id BETWEEN 201 AND 210;
+SELECT DISTINCT pg_column_compression((p).a) AS in_row,
+       pg_column_compression(arr[1]) AS in_array,
+       pg_column_compression(lower(r)) AS in_range
+  FROM cmnest;
+ in_row | in_array | in_range 
+--------+----------+----------
+        |          | 
+(1 row)
+
+SELECT bool_and(lower(r) = (p).a) AS range_ok FROM cmnest;
+ range_ok 
+----------
+ t
+(1 row)
+
+-- An index has its own copy of each value, compressed without the
+-- dictionary.  An index-only scan returns that copy, a sequential scan the
+-- heap's.
+CREATE TABLE cmidx (f1 text COMPRESSION zstd_dict);
+INSERT INTO cmidx SELECT doc(g) FROM generate_series(1, 200) g;
+SELECT pg_train_toast_dictionary('cmidx', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO cmidx SELECT doc(g) FROM generate_series(201, 250) g;
+CREATE INDEX cmidx_f1 ON cmidx (f1);
+SELECT count(*) FILTER (WHERE pg_column_compression(f1) = 'zstd_dict') AS in_heap
+  FROM cmidx;
+ in_heap 
+---------
+      50
+(1 row)
+
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (WHERE pg_column_compression(f1) = 'zstd_dict') AS in_index
+  FROM cmidx;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Aggregate
+   ->  Index Only Scan using cmidx_f1 on cmidx
+(2 rows)
+
+SELECT count(*) FILTER (WHERE pg_column_compression(f1) = 'zstd_dict') AS in_index
+  FROM cmidx;
+ in_index 
+----------
+        0
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+DROP TABLE cmidx;
+-- A table cannot get a new dictionary while a statement of the same session
+-- is using it.  A rewrite in that position would otherwise retire the
+-- previous dictionary with rows it had already copied still using it.
+CREATE TABLE cmsub (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmsub SELECT g, doc(g) FROM generate_series(1, 200) g;
+SELECT pg_train_toast_dictionary('cmsub', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+CREATE FUNCTION cmsub_retrain(int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_train_toast_dictionary('cmsub', 'f1', 4096);
+  RETURN $1;
+END $$;
+ALTER TABLE cmsub ALTER COLUMN id TYPE bigint USING cmsub_retrain(id);
+ERROR:  cannot train a compression dictionary for relation "cmsub" because it is being used by active queries in this session
+CONTEXT:  SQL statement "SELECT pg_train_toast_dictionary('cmsub', 'f1', 4096)"
+PL/pgSQL function cmsub_retrain(integer) line 3 at PERFORM
+SELECT * FROM dicts('cmsub'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        1 |        0
+(1 row)
+
+DROP TABLE cmsub;
+DROP FUNCTION cmsub_retrain(int);
+-- a domain check on a PL/pgSQL record field sees the value flattened too
+CREATE TABLE cmsink (p cmpair);
+CREATE FUNCTION cmcapture(v cmpair) RETURNS bool LANGUAGE sql AS
+  $$ INSERT INTO cmsink VALUES (v) RETURNING true $$;
+CREATE DOMAIN cmdom AS cmpair CHECK (cmcapture(VALUE));
+DO $$
+DECLARE v cmdom;
+BEGIN
+  v.a := (SELECT f1 FROM cmdict WHERE id = 300);
+END $$;
+SELECT count(*) AS captured,
+       count(*) FILTER (WHERE pg_column_compression((p).a) = 'zstd_dict') AS leaked
+  FROM cmsink;
+ captured | leaked 
+----------+--------
+        2 |      0
+(1 row)
+
+-- A holdable cursor and a procedure's variable outlive the transaction
+-- that read their values, so they must not depend on the dictionary: here
+-- it is deleted, by retraining and two rewrites, before they are read.
+CREATE TABLE cmhold (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmhold SELECT g, doc(g) FROM generate_series(1, 200) g;
+SELECT pg_train_toast_dictionary('cmhold', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO cmhold VALUES (1001, doc(1001)), (1002, doc(1002));
+SELECT id, pg_column_compression(f1) FROM cmhold WHERE id > 1000 ORDER BY id;
+  id  | pg_column_compression 
+------+-----------------------
+ 1001 | zstd_dict
+ 1002 | zstd_dict
+(2 rows)
+
+BEGIN;
+DECLARE c CURSOR WITH HOLD FOR SELECT f1 AS held FROM cmhold WHERE id = 1001;
+COMMIT;
+CREATE PROCEDURE cmproc() LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  SELECT f1 INTO v FROM cmhold WHERE id = 1002;
+  COMMIT;
+  PERFORM pg_train_toast_dictionary('cmhold', 'f1', 4096);
+  COMMIT;
+  REPACK cmhold;
+  COMMIT;
+  REPACK cmhold;
+  COMMIT;
+  RAISE NOTICE 'dictionaries %, variable ok %',
+    (SELECT count(*) FROM pg_dictionary WHERE tdrelid = 'cmhold'::regclass),
+    v = doc(1002);
+END $$;
+CALL cmproc();
+NOTICE:  dictionaries 1, variable ok t
+FETCH 1 FROM c \gset
+SELECT :'held' = doc(1001) AS cursor_ok;
+ cursor_ok 
+-----------
+ t
+(1 row)
+
+CLOSE c;
+DROP PROCEDURE cmproc();
+DROP TABLE cmhold;
+----------------------------------------------------------------------
+-- Commit before use: a dictionary compresses nothing until the
+-- transaction that trained it has committed
+----------------------------------------------------------------------
+CREATE TABLE cmcbu (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmcbu SELECT g, doc(g) FROM generate_series(1, 200) g;
+BEGIN;
+SELECT pg_train_toast_dictionary('cmcbu', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO cmcbu VALUES (1001, doc(1001));
+SELECT pg_column_compression(f1) FROM cmcbu WHERE id = 1001;
+ pg_column_compression 
+-----------------------
+ zstd
+(1 row)
+
+COMMIT;
+-- the next transaction of the same session uses it
+INSERT INTO cmcbu VALUES (1002, doc(1002));
+SELECT pg_column_compression(f1) FROM cmcbu WHERE id = 1002;
+ pg_column_compression 
+-----------------------
+ zstd_dict
+(1 row)
+
+-- nor does a subtransaction, released or rolled back, make it usable
+CREATE TABLE cmsp (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmsp SELECT g, doc(g) FROM generate_series(1, 200) g;
+BEGIN;
+SAVEPOINT s1;
+SELECT pg_train_toast_dictionary('cmsp', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO cmsp VALUES (1001, doc(1001));
+SELECT pg_column_compression(f1) FROM cmsp WHERE id = 1001;
+ pg_column_compression 
+-----------------------
+ zstd
+(1 row)
+
+ROLLBACK TO s1;
+SELECT * FROM dicts('cmsp'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      0 |        0 |        0
+(1 row)
+
+SAVEPOINT s2;
+SELECT pg_train_toast_dictionary('cmsp', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+RELEASE s2;
+INSERT INTO cmsp VALUES (1002, doc(1002));
+SELECT pg_column_compression(f1) FROM cmsp WHERE id = 1002;
+ pg_column_compression 
+-----------------------
+ zstd
+(1 row)
+
+COMMIT;
+INSERT INTO cmsp VALUES (1003, doc(1003));
+SELECT pg_column_compression(f1) FROM cmsp WHERE id = 1003;
+ pg_column_compression 
+-----------------------
+ zstd_dict
+(1 row)
+
+DROP TABLE cmsp;
+----------------------------------------------------------------------
+-- A rewrite retires dictionaries; a later transaction deletes them
+----------------------------------------------------------------------
+-- Values held in a function's record across a rewrite of their table in the
+-- same transaction still read back: the rewrite retires their dictionary
+-- rather than deleting it, also when it runs twice.  cmcbu has values of its
+-- first dictionary; a second one, committed, makes the first non-current.
+SELECT pg_train_toast_dictionary('cmcbu', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+UPDATE cmcbu SET f1 = f1 || '' WHERE id = 8;
+CREATE FUNCTION cmrecfn(how text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  rec record;
+  row cmcbu;
+  res text;
+BEGIN
+  SELECT * INTO rec FROM cmcbu WHERE id = 1002;
+  SELECT * INTO row FROM cmcbu WHERE id = 8;
+  res := format('%s %s', pg_column_compression(rec.f1),
+                pg_column_compression(row.f1));
+  IF how = 'drop' THEN
+    DROP TABLE cmcbu;
+  ELSE
+    REPACK cmcbu;
+    res := res || format(' %s', rec.f1 = doc(1002) AND row.f1 = doc(8));
+    REPACK cmcbu;
+  END IF;
+  RETURN res || format(' %s', rec.f1 = doc(1002) AND row.f1 = doc(8));
+EXCEPTION WHEN undefined_object THEN
+  RETURN res || ' ' || regexp_replace(SQLERRM, '[0-9]+', 'N');
+END $$;
+SELECT cmrecfn('rewrite') AS rec_after_rewrite;
+    rec_after_rewrite    
+-------------------------
+ zstd_dict zstd_dict t t
+(1 row)
+
+SELECT * FROM dicts('cmcbu'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+SELECT pg_column_compression(f1), count(*) FROM cmcbu GROUP BY 1 ORDER BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ zstd                  |   200
+ zstd_dict             |     2
+(2 rows)
+
+-- the retired dictionary has no values left
+SELECT attname, is_current, is_retired, nvalues
+  FROM pg_toast_dictionary_usage('cmcbu')
+  ORDER BY is_retired;
+ attname | is_current | is_retired | nvalues 
+---------+------------+------------+---------
+ f1      | t          | f          |       2
+ f1      | f          | t          |       0
+(2 rows)
+
+-- the next rewrite, in a later transaction, deletes the retired dictionary
+VACUUM FULL cmcbu;
+SELECT * FROM dicts('cmcbu'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        1 |        0
+(1 row)
+
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmcbu;
+ all_equal 
+-----------
+ t
+(1 row)
+
+-- A table dropped in the transaction that holds its values takes their
+-- dictionaries with it, and reading such a value then fails, as reading a
+-- TOAST pointer of the dropped table would.
+SELECT cmrecfn('drop') AS rec_after_drop;
+                       rec_after_drop                        
+-------------------------------------------------------------
+ zstd_dict zstd_dict compression dictionary N does not exist
+(1 row)
+
+DROP FUNCTION cmrecfn(text);
+DROP TABLE cmcbu;
+----------------------------------------------------------------------
+-- Retirement
+----------------------------------------------------------------------
+-- retraining makes a new current dictionary; the old one stays readable
+SELECT pg_train_toast_dictionary('cmdict', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        0
+(1 row)
+
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+-- an update of another column leaves the value alone, with its old
+-- dictionary; an update of the column compresses with the current one
+UPDATE cmdict SET id = id WHERE id = 250;
+UPDATE cmdict SET f1 = f1 || '' WHERE id = 251;
+SELECT id, pg_column_dictionary(f1) = (SELECT oid FROM pg_dictionary
+         WHERE tdrelid = 'cmdict'::regclass AND tdcurrent) AS current_dict
+  FROM cmdict WHERE id IN (250, 251) ORDER BY id;
+ id  | current_dict 
+-----+--------------
+ 250 | f
+ 251 | t
+(2 rows)
+
+-- a rewrite recompresses with the current dictionary and retires the rest;
+-- each rewrite also deletes what an earlier transaction retired
+VACUUM FULL cmdict;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+SELECT pg_column_compression(f1), count(*) FROM cmdict WHERE id <= 400
+  GROUP BY 1 ORDER BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ zstd                  |   200
+ zstd_dict             |   200
+(2 rows)
+
+-- the same for a rewriting ALTER TABLE
+SELECT pg_train_toast_dictionary('cmdict', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+ALTER TABLE cmdict ALTER COLUMN id TYPE bigint;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+SELECT bool_and(f1 = doc(id::int)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+-- switching the column away from zstd_dict: existing values keep their
+-- dictionary until the next rewrite, which recompresses them and retires
+-- it
+ALTER TABLE cmdict ALTER COLUMN f1 SET COMPRESSION pglz;
+SELECT bool_and(f1 = doc(id::int)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+VACUUM FULL cmdict;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        0 |        1
+(1 row)
+
+SELECT pg_column_compression(f1), count(*) FROM cmdict WHERE id <= 400
+  GROUP BY 1 ORDER BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ pglz                  |   200
+ zstd                  |   200
+(2 rows)
+
+SELECT bool_and(f1 = doc(id::int)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+ALTER TABLE cmdict ALTER COLUMN f1 SET COMPRESSION zstd_dict;
+SELECT pg_train_toast_dictionary('cmdict', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+-- the same for a storage mode without compression, which also refuses to
+-- train
+UPDATE cmdict SET f1 = f1 || '' WHERE id <= 400;
+SELECT count(*) FILTER (WHERE pg_column_dictionary(f1) IS NOT NULL) AS dict_values
+  FROM cmdict;
+ dict_values 
+-------------
+         400
+(1 row)
+
+ALTER TABLE cmdict ALTER COLUMN f1 SET STORAGE EXTERNAL;
+SELECT pg_train_toast_dictionary('cmdict', 'f1', 4096);
+ERROR:  column "f1" does not compress its values
+DETAIL:  Dictionaries are used only with storage EXTENDED or MAIN.
+VACUUM FULL cmdict;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        0 |        1
+(1 row)
+
+SELECT count(*) FILTER (WHERE pg_column_dictionary(f1) IS NOT NULL) AS dict_values
+  FROM cmdict;
+ dict_values 
+-------------
+           0
+(1 row)
+
+SELECT bool_and(f1 = doc(id::int)) AS all_equal FROM cmdict WHERE id <= 400;
+ all_equal 
+-----------
+ t
+(1 row)
+
+ALTER TABLE cmdict ALTER COLUMN f1 SET STORAGE EXTENDED;
+----------------------------------------------------------------------
+-- Cleanup with the owning objects
+----------------------------------------------------------------------
+ALTER TABLE cmdict ADD COLUMN f3 text COMPRESSION zstd_dict;
+UPDATE cmdict SET f3 = f1 WHERE id <= 400;
+SELECT pg_train_toast_dictionary('cmdict', 'f3', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+UPDATE cmdict SET f3 = f3 || '' WHERE id <= 400;
+SELECT count(*) FILTER (WHERE pg_column_dictionary(f3) IS NOT NULL) AS f3_dict_values
+  FROM cmdict;
+ f3_dict_values 
+----------------
+            400
+(1 row)
+
+-- DROP COLUMN leaves the values on disk until a rewrite, and a whole-row
+-- reference still reads them, so the dictionary stays until then
+ALTER TABLE cmdict DROP COLUMN f3;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+SELECT count(t) AS wholerow FROM cmdict t;
+ wholerow 
+----------
+      403
+(1 row)
+
+VACUUM FULL cmdict;
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        0 |        1
+(1 row)
+
+-- two trainings in one command: only the last one stays current
+SELECT count(*) FROM (SELECT pg_train_toast_dictionary('cmdict', 'f1', 4096)
+  FROM generate_series(1, 2)) s;
+ count 
+-------
+     2
+(1 row)
+
+SELECT * FROM dicts('cmdict'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      3 |        1 |        1
+(1 row)
+
+-- TRUNCATE retires old dictionaries too, and the next one deletes them
+CREATE TABLE cmtrunc (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO cmtrunc SELECT g, doc(g) FROM generate_series(1, 200) g;
+SELECT pg_train_toast_dictionary('cmtrunc', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+SELECT pg_train_toast_dictionary('cmtrunc', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+TRUNCATE cmtrunc;
+SELECT * FROM dicts('cmtrunc'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+TRUNCATE cmtrunc;
+SELECT * FROM dicts('cmtrunc'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      1 |        1 |        0
+(1 row)
+
+DROP TABLE cmtrunc;
+-- but emptying an ON COMMIT DELETE ROWS table at commit does not
+CREATE TEMP TABLE cmtrunc (id int, f1 text COMPRESSION zstd_dict)
+  ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO cmtrunc SELECT g, doc(g) FROM generate_series(1, 200) g;
+SELECT pg_train_toast_dictionary('cmtrunc', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+SELECT pg_train_toast_dictionary('cmtrunc', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+COMMIT;
+SELECT * FROM dicts('cmtrunc'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        0
+(1 row)
+
+DROP TABLE cmtrunc;
+-- a materialized view's columns can have dictionaries as well, and
+-- refreshing it is a rewrite
+CREATE MATERIALIZED VIEW cmmv AS
+  SELECT id, f1 || '' AS f1 FROM cmcopy2 WHERE id <= 200;
+ALTER MATERIALIZED VIEW cmmv ALTER COLUMN f1 SET COMPRESSION zstd_dict;
+SELECT pg_train_toast_dictionary('cmmv', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+SELECT pg_train_toast_dictionary('cmmv', 'f1', 4096) IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+REFRESH MATERIALIZED VIEW cmmv;
+SELECT * FROM dicts('cmmv'::regclass);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      2 |        1 |        1
+(1 row)
+
+SELECT attname, is_current, is_retired, nvalues
+  FROM pg_toast_dictionary_usage('cmmv') ORDER BY is_retired;
+ attname | is_current | is_retired | nvalues 
+---------+------------+------------+---------
+ f1      | t          | f          |     200
+ f1      | f          | t          |       0
+(2 rows)
+
+DROP MATERIALIZED VIEW cmmv;
+-- the copies made above survive their source being dropped
+SELECT 'cmdict'::regclass::oid AS cmdict_oid \gset
+DROP TABLE cmdict;
+SELECT * FROM dicts(:cmdict_oid);
+ ndicts | ncurrent | nretired 
+--------+----------+----------
+      0 |        0 |        0
+(1 row)
+
+SELECT bool_and(f1 = doc(id)) AS copies_ok FROM cmcopy2 WHERE id <= 400;
+ copies_ok 
+-----------
+ t
+(1 row)
+
+SELECT bool_and((p).a = arr[1]) AS nested_ok FROM cmnest;
+ nested_ok 
+-----------
+ t
+(1 row)
+
+-- the function pg_upgrade restores dictionaries with is for it alone
+SELECT binary_upgrade_add_toast_dictionary('cmcopy2', 2::int2, 9999::oid,
+                                           true, false, '\x00');
+ERROR:  function can only be called when server is in binary upgrade mode
+-- Leave a table with a current, a non-current, and a retired dictionary
+-- behind, so that the pg_upgrade test carries dictionaries over.
+CREATE TABLE public.zstd_dict_upgrade (id int, f1 text COMPRESSION zstd_dict);
+INSERT INTO public.zstd_dict_upgrade SELECT g, doc(g) FROM generate_series(1, 100) g;
+SELECT pg_train_toast_dictionary('public.zstd_dict_upgrade', 'f1', 4096)
+  IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO public.zstd_dict_upgrade SELECT g, doc(g) FROM generate_series(101, 150) g;
+SELECT pg_train_toast_dictionary('public.zstd_dict_upgrade', 'f1', 4096)
+  IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+VACUUM FULL public.zstd_dict_upgrade;
+INSERT INTO public.zstd_dict_upgrade SELECT g, doc(g) FROM generate_series(151, 200) g;
+SELECT pg_train_toast_dictionary('public.zstd_dict_upgrade', 'f1', 4096)
+  IS NOT NULL AS trained;
+ trained 
+---------
+ t
+(1 row)
+
+INSERT INTO public.zstd_dict_upgrade SELECT g, repeat(doc(g), 3)
+  FROM generate_series(201, 210) g;
+SELECT pg_column_compression(f1), count(*) FROM public.zstd_dict_upgrade
+  GROUP BY 1 ORDER BY 1;
+ pg_column_compression | count 
+-----------------------+-------
+ zstd                  |   100
+ zstd_dict             |   110
+(2 rows)
+
+SELECT tdcurrent, tdretired, count(*) FROM pg_dictionary
+  WHERE tdrelid = 'public.zstd_dict_upgrade'::regclass GROUP BY 1, 2 ORDER BY 1, 2;
+ tdcurrent | tdretired | count 
+-----------+-----------+-------
+ f         | f         |     1
+ f         | t         |     1
+ t         | f         |     1
+(3 rows)
+
+\set HIDE_TOAST_COMPRESSION true
+RESET search_path;
+DROP SCHEMA zstd_dict CASCADE;
+NOTICE:  drop cascades to 9 other objects
+DETAIL:  drop cascades to function zstd_dict.doc(integer)
+drop cascades to function zstd_dict.dicts(oid)
+drop cascades to table zstd_dict.cmplain
+drop cascades to table zstd_dict.cmcopy2
+drop cascades to type zstd_dict.cmpair
+drop cascades to table zstd_dict.cmnest
+drop cascades to table zstd_dict.cmsink
+drop cascades to function zstd_dict.cmcapture(zstd_dict.cmpair)
+drop cascades to type zstd_dict.cmdom
+DROP ROLE regress_dict_user;
