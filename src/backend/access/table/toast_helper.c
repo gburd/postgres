@@ -15,6 +15,7 @@
 #include "postgres.h"
 
 #include "access/detoast.h"
+#include "access/toast_dictionary.h"
 #include "access/toast_helper.h"
 #include "access/toast_internals.h"
 #include "catalog/pg_type_d.h"
@@ -49,7 +50,7 @@ toast_tuple_init(ToastTupleContext *ttc)
 	for (i = 0; i < numAttrs; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
-		varlena    *old_value;
+		varlena    *old_value = NULL;
 		varlena    *new_value;
 
 		ttc->ttc_attr[i].tai_colflags = 0;
@@ -135,8 +136,9 @@ toast_tuple_init(ToastTupleContext *ttc)
 			 * still in the tuple must be someone else's that we cannot reuse
 			 * (this includes the case of an out-of-line in-memory datum).
 			 * Fetch it back (without decompression, unless we are forcing
-			 * PLAIN storage).  If necessary, we'll push it out as a new
-			 * external value below.
+			 * PLAIN storage, or it is compressed with a dictionary, which
+			 * detoast_external_attr() always decompresses).  If necessary,
+			 * we'll push it out as a new external value below.
 			 */
 			if (VARATT_IS_OUT_OF_LINE(new_value))
 			{
@@ -148,6 +150,51 @@ toast_tuple_init(ToastTupleContext *ttc)
 				ttc->ttc_values[i] = PointerGetDatum(new_value);
 				ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
 				ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
+			}
+
+			/*
+			 * A value compressed with a dictionary can be stored as it is
+			 * only if that is the dictionary with which this column
+			 * compresses its new values.
+			 */
+			if (VARATT_IS_COMPRESSED_DICT(new_value) &&
+				!toast_dictionary_can_keep(ttc->ttc_rel, att->attnum, new_value))
+			{
+				bool		unchanged;
+
+				/*
+				 * An UPDATE that does not change the value keeps it even so,
+				 * as it keeps an unchanged TOAST pointer above.  The value's
+				 * dictionary stays until a rewrite of the table, which stores
+				 * the value anew.
+				 *
+				 * The new heap of a rewrite must hold no such value, because
+				 * toast_dictionary_prune() retires every dictionary but the
+				 * current ones when the rewrite is done.  Every tuple there
+				 * was stored through here, so no old tuple should have one,
+				 * but REPACK CONCURRENTLY replays UPDATEs there, so make
+				 * sure.
+				 */
+				unchanged = (ttc->ttc_oldvalues != NULL &&
+							 !ttc->ttc_oldisnull[i] &&
+							 !OidIsValid(ttc->ttc_rel->rd_rel->relrewrite) &&
+							 VARATT_IS_COMPRESSED_DICT(old_value) &&
+							 VARSIZE(old_value) == VARSIZE(new_value) &&
+							 memcmp(old_value, new_value, VARSIZE(new_value)) == 0);
+
+				/*
+				 * Otherwise decompress it; if necessary, we'll compress it
+				 * again below.  The fetch above never returns such a value,
+				 * so new_value is not ours to free.
+				 */
+				if (!unchanged)
+				{
+					Assert((ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE) == 0);
+					new_value = detoast_attr(new_value);
+					ttc->ttc_values[i] = PointerGetDatum(new_value);
+					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
+					ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
+				}
 			}
 
 			/*
@@ -246,7 +293,8 @@ toast_tuple_try_compression(ToastTupleContext *ttc, int attribute)
 	Datum		new_value;
 	ToastAttrInfo *attr = &ttc->ttc_attr[attribute];
 
-	new_value = toast_compress_datum(*value, attr->tai_compression);
+	new_value = toast_compress_datum_rel(*value, attr->tai_compression,
+										 ttc->ttc_rel, attribute + 1);
 
 	if (DatumGetPointer(new_value) != NULL)
 	{

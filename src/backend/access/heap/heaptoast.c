@@ -341,20 +341,18 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
 }
 
 
-/* ----------
- * toast_flatten_tuple -
- *
- *	"Flatten" a tuple to contain no out-of-line toasted fields.
- *	(This does not eliminate compressed or short-header datums.)
- *
- *	Note: we expect the caller already checked HeapTupleHasExternal(tup),
- *	so there is no need for a short-circuit path.
- * ----------
+/*
+ * Workhorse for toast_flatten_tuple() and toast_flatten_tuple_for_wal().
+ * With keep_dict, in-line fields compressed with a dictionary are left
+ * alone, and NULL is returned if that leaves the tuple with no field to
+ * change.
  */
-HeapTuple
-toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
+static HeapTuple
+toast_flatten_tuple_internal(HeapTuple tup, TupleDesc tupleDesc,
+							 bool keep_dict)
 {
 	HeapTuple	new_tuple;
+	bool		changed = false;
 	int			numAttrs = tupleDesc->natts;
 	int			i;
 	Datum		toast_values[MaxTupleAttributeNumber];
@@ -379,14 +377,19 @@ toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 			varlena    *new_value;
 
 			new_value = (varlena *) DatumGetPointer(toast_values[i]);
-			if (VARATT_HAS_EXTERNAL_REFS(new_value))
+			if (VARATT_IS_OUT_OF_LINE(new_value) ||
+				(!keep_dict && VARATT_IS_COMPRESSED_DICT(new_value)))
 			{
 				new_value = detoast_external_attr(new_value);
 				toast_values[i] = PointerGetDatum(new_value);
 				toast_free[i] = true;
+				changed = true;
 			}
 		}
 	}
+
+	if (keep_dict && !changed)
+		return NULL;
 
 	/*
 	 * Form the reconfigured tuple.
@@ -429,6 +432,43 @@ toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 			pfree(DatumGetPointer(toast_values[i]));
 
 	return new_tuple;
+}
+
+/* ----------
+ * toast_flatten_tuple -
+ *
+ *	"Flatten" a tuple to contain no out-of-line toasted fields, nor fields
+ *	compressed with a dictionary, which can be decompressed only while that
+ *	dictionary exists.  (This does not eliminate other compressed or
+ *	short-header datums.)
+ *
+ *	Note: we expect the caller already checked HeapTupleHasExternal(tup),
+ *	so there is no need for a short-circuit path.
+ * ----------
+ */
+HeapTuple
+toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
+{
+	return toast_flatten_tuple_internal(tup, tupleDesc, false);
+}
+
+/* ----------
+ * toast_flatten_tuple_for_wal -
+ *
+ *	Like toast_flatten_tuple(), for an old tuple to be WAL-logged for logical
+ *	decoding, but in-line fields compressed with a dictionary are left as
+ *	they are: logical decoding reads those with the catalog as it was when
+ *	the tuple was logged, which has their dictionary.
+ *
+ *	Returns NULL if the tuple needs no change, which the caller cannot tell
+ *	from HeapTupleHasExternal(): that is true also of a tuple whose only such
+ *	fields are the ones left as they are here.
+ * ----------
+ */
+HeapTuple
+toast_flatten_tuple_for_wal(HeapTuple tup, TupleDesc tupleDesc)
+{
+	return toast_flatten_tuple_internal(tup, tupleDesc, true);
 }
 
 

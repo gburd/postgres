@@ -615,7 +615,8 @@ raw_heap_insert(RewriteState state, HeapTuple tup)
 
 	/*
 	 * If the new tuple is too big for storage or contains already toasted
-	 * out-of-line attributes from some other relation, invoke the toaster.
+	 * out-of-line attributes from some other relation, or attributes
+	 * compressed with a dictionary, invoke the toaster.
 	 *
 	 * Note: below this point, heaptup is the data we actually intend to store
 	 * into the relation; tup is the caller's original untoasted data.
