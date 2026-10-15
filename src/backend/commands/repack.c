@@ -38,6 +38,7 @@
 #include "access/multixact.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/toast_dictionary.h"
 #include "access/toast_internals.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -2153,6 +2154,13 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 
 		table_close(relRelation, RowExclusiveLock);
 	}
+
+	/*
+	 * Every value has been stored anew, which leaves none compressed with a
+	 * dictionary other than its column's current one.  Retire the others, and
+	 * delete those that an earlier transaction retired.
+	 */
+	toast_dictionary_prune(OIDOldHeap);
 
 	/* Destroy new heap with old filenumber */
 	object.classId = RelationRelationId;

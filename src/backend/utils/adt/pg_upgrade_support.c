@@ -13,6 +13,7 @@
 
 #include "access/relation.h"
 #include "access/table.h"
+#include "access/toast_dictionary.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/heap.h"
 #include "catalog/namespace.h"
@@ -335,6 +336,28 @@ binary_upgrade_set_missing_value(PG_FUNCTION_ARGS)
 
 	CHECK_IS_BINARY_UPGRADE;
 	SetAttrMissing(table_id, cattname, cvalue);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * binary_upgrade_add_toast_dictionary
+ *
+ * Add a TOAST compression dictionary of a table's column, with the OID that
+ * the values compressed with it record.
+ */
+Datum
+binary_upgrade_add_toast_dictionary(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	AttrNumber	attnum = PG_GETARG_INT16(1);
+	Oid			dictid = PG_GETARG_OID(2);
+	bool		current = PG_GETARG_BOOL(3);
+	bool		retired = PG_GETARG_BOOL(4);
+	bytea	   *dict = PG_GETARG_BYTEA_PP(5);
+
+	CHECK_IS_BINARY_UPGRADE;
+	toast_dictionary_restore(relid, attnum, dictid, current, retired, dict);
 
 	PG_RETURN_VOID();
 }
