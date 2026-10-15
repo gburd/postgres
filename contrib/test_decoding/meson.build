@@ -51,6 +51,7 @@ tests += {
       'xact',
       'rewrite',
       'toast',
+      'toast_dict',
       'permissions',
       'decoding_in_xact',
       'decoding_into_rel',

@@ -157,6 +157,11 @@ typedef struct RelationData
 	/* data managed by RelationGetStatExtList: */
 	List	   *rd_statlist;	/* list of OIDs of extended stats */
 
+	/* data managed by toast_dictionary_current: */
+	Oid		   *rd_toastdictoids;	/* current dictionary of each column, or
+									 * NULL if none is known yet */
+	Bitmapset  *rd_toastdictvalid;	/* attnums whose entry above is valid */
+
 	/* data managed by RelationGetIndexAttrBitmap: */
 	bool		rd_attrsvalid;	/* are bitmaps of attrs valid? */
 	Bitmapset  *rd_keyattr;		/* cols that can be ref'd by foreign keys */
