@@ -59,6 +59,7 @@
 
 #include "access/heaptoast.h"
 #include "access/sysattr.h"
+#include "access/toast_compression.h"
 #include "access/tupdesc_details.h"
 #include "access/xlogdefs.h"
 #include "catalog/pg_type_d.h"
@@ -399,6 +400,13 @@ fill_val(CompactAttribute *att,
 			data = (char *) att_nominal_alignby(data, att->attalignby);
 			data_length = VARSIZE(val);
 			memcpy(data, val, data_length);
+
+			/*
+			 * A value compressed with a dictionary is not self-contained, so
+			 * flag it as we flag a TOAST pointer.
+			 */
+			if (VARATT_IS_COMPRESSED_DICT(val))
+				*infomask |= HEAP_HASEXTERNAL;
 		}
 	}
 	else if (att->attlen == -2)
