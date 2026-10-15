@@ -97,6 +97,13 @@ VARATT_EXTERNAL_OID8_SET_VALUEID(varatt_external_oid8 *toast_pointer, Oid8 id)
 #define VARLENA_COMPRESS_METHOD_LONG	3
 
 /*
+ * Does a compression method ID (a value of va_cmid) stand for a method that
+ * compresses with a dictionary from pg_dictionary?  toast_compression.h,
+ * which defines the IDs, checks this against them.
+ */
+#define VARLENA_CMID_USES_DICT(cmid)	((cmid) == 4)
+
+/*
  * Size of the compression method ID byte that the VARTAG_ONDISK_*_LONG TOAST
  * pointers append to a varatt_external_oid or varatt_external_oid8.  No
  * struct is declared for those pointers, because a struct containing that
@@ -463,6 +470,25 @@ VARATT_IS_COMPRESSED(const void *PTR)
 }
 
 /*
+ * Is varlena datum compressed in line with a dictionary?  Such a datum can
+ * be decompressed only while its dictionary exists.
+ *
+ * A corrupt datum too short for the long form it claims is not taken to
+ * have a dictionary; decompressing it reports the corruption.
+ */
+static inline bool
+VARATT_IS_COMPRESSED_DICT(const void *PTR)
+{
+	const varattrib_4b_long *va = (const varattrib_4b_long *) PTR;
+
+	if (!VARATT_IS_4B_C(PTR) ||
+		VARSIZE_4B(PTR) < VARHDRSZ_COMPRESSED_LONG ||
+		(va->va_tcinfo >> VARLENA_EXTSIZE_BITS) != VARLENA_COMPRESS_METHOD_LONG)
+		return false;
+	return VARLENA_CMID_USES_DICT(va->va_cmid);
+}
+
+/*
  * Is varlena datum stored in the out-of-line form as would be the case for a
  * "TOAST pointer" datum?  Code that must not let a value depend on anything
  * outside itself, because the value may outlive its source, should ask
@@ -481,15 +507,15 @@ VARATT_IS_OUT_OF_LINE(const void *PTR)
  * stored into a composite, a tuplestore, an index tuple, a variable, or
  * anything that may live longer than the tuple it came from.
  *
- * Every TOAST pointer depends on outside state, so this is true whenever
- * VARATT_IS_OUT_OF_LINE() is.  It may be true for other datums too: callers
- * asking "may I keep this value as is?" must use this test, and callers asking
- * "is this datum a pointer?" must use VARATT_IS_OUT_OF_LINE().
+ * That is true of every TOAST pointer, and of a datum compressed with a
+ * dictionary.  Callers asking "may I keep this value as is?" must use this
+ * test, and callers asking "is this datum a pointer?" must use
+ * VARATT_IS_OUT_OF_LINE().
  */
 static inline bool
 VARATT_HAS_EXTERNAL_REFS(const void *PTR)
 {
-	return VARATT_IS_1B_E(PTR);
+	return VARATT_IS_1B_E(PTR) || VARATT_IS_COMPRESSED_DICT(PTR);
 }
 
 /* Is varlena datum a pointer to on-disk toasted data? */
