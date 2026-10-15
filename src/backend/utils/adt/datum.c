@@ -43,6 +43,7 @@
 #include "postgres.h"
 
 #include "access/detoast.h"
+#include "access/toast_compression.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "utils/datum.h"
@@ -196,6 +197,13 @@ datumTransfer(Datum value, bool typByVal, int typLen)
 	if (!typByVal && typLen == -1 &&
 		VARATT_IS_EXTERNAL_EXPANDED_RW(DatumGetPointer(value)))
 		value = TransferExpandedObject(value, CurrentMemoryContext);
+	else if (!typByVal && typLen == -1 &&
+			 VARATT_IS_COMPRESSED_DICT(DatumGetPointer(value)))
+	{
+		/* the result may outlive the transaction, and so the dictionary */
+		value = PointerGetDatum(detoast_external_attr((varlena *)
+													  DatumGetPointer(value)));
+	}
 	else
 		value = datumCopy(value, typByVal, typLen);
 	return value;
