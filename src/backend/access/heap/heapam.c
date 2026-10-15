@@ -2269,7 +2269,8 @@ heap_prepare_insert(Relation relation, HeapTuple tup, TransactionId xid,
 
 	/*
 	 * If the new tuple is too big for storage or contains already toasted
-	 * out-of-line attributes from some other relation, invoke the toaster.
+	 * out-of-line attributes from some other relation, or attributes
+	 * compressed with a dictionary, invoke the toaster.
 	 */
 	if (relation->rd_rel->relkind != RELKIND_RELATION &&
 		relation->rd_rel->relkind != RELKIND_MATVIEW)
@@ -3856,7 +3857,8 @@ l2:
 	 * themselves.
 	 *
 	 * We need to invoke the toaster if there are already any out-of-line
-	 * toasted values present, or if the new tuple is over-threshold.
+	 * toasted values present, or values compressed with a dictionary, or if
+	 * the new tuple is over-threshold.
 	 */
 	if (relation->rd_rel->relkind != RELKIND_RELATION &&
 		relation->rd_rel->relkind != RELKIND_MATVIEW)
@@ -9393,15 +9395,23 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 	{
 		/*
 		 * When logging the entire old tuple, it very well could contain
-		 * toasted columns. If so, force them to be inlined.
+		 * toasted columns. If so, force them to be inlined.  In-line values
+		 * compressed with a dictionary stay as they are; see
+		 * toast_flatten_tuple_for_wal(), which returns NULL if the tuple had
+		 * nothing else.
 		 */
 		if (HeapTupleHasExternal(tp))
 		{
-			*copy = true;
-			tp = toast_flatten_tuple(tp, desc);
+			HeapTuple	flat = toast_flatten_tuple_for_wal(tp, desc);
 
-			/* see below */
-			Assert(!HeapTupleHeaderIsDatum(tp->t_data));
+			if (flat != NULL)
+			{
+				*copy = true;
+				tp = flat;
+
+				/* see below */
+				Assert(!HeapTupleHeaderIsDatum(tp->t_data));
+			}
 		}
 		return tp;
 	}
@@ -9453,10 +9463,13 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 	 */
 	if (HeapTupleHasExternal(key_tuple))
 	{
-		HeapTuple	oldtup = key_tuple;
+		HeapTuple	flat = toast_flatten_tuple_for_wal(key_tuple, desc);
 
-		key_tuple = toast_flatten_tuple(oldtup, desc);
-		heap_freetuple(oldtup);
+		if (flat != NULL)
+		{
+			heap_freetuple(key_tuple);
+			key_tuple = flat;
+		}
 	}
 
 	/*
