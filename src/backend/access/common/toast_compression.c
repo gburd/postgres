@@ -109,12 +109,6 @@ zstd_get_cctx(void)
 }
 #endif
 
-#define NO_COMPRESSION_SUPPORT(method) \
-	ereport(ERROR, \
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
-			 errmsg("compression method %s not supported", method), \
-			 errdetail("This functionality requires the server to be built with %s support.", method)))
-
 /*
  * Compress a varlena using PGLZ.
  *
@@ -660,6 +654,13 @@ CompressionNameToMethod(const char *compression)
 #endif
 		return TOAST_ZSTD_COMPRESSION;
 	}
+	else if (strcmp(compression, "zstd_dict") == 0)
+	{
+#ifndef USE_ZSTD
+		NO_COMPRESSION_SUPPORT("zstd");
+#endif
+		return TOAST_ZSTD_DICT_COMPRESSION;
+	}
 
 	return InvalidCompressionMethod;
 }
@@ -678,6 +679,8 @@ GetCompressionMethodName(char method)
 			return "lz4";
 		case TOAST_ZSTD_COMPRESSION:
 			return "zstd";
+		case TOAST_ZSTD_DICT_COMPRESSION:
+			return "zstd_dict";
 		default:
 			elog(ERROR, "invalid compression method %c", method);
 			return NULL;		/* keep compiler quiet */
