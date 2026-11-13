@@ -1,7 +1,7 @@
 # Incremental maintenance of materialized views, in core
 
-Status: plan for review, revision 3.  Nothing is implemented.  Branch
-`ivmdf` on `gburd/postgres`.  Line references are to `origin/master` at
+Status: plan for review, revision 3, with partial implementation described
+in section 9.  Branch `ivmdf` on `gburd/postgres`.  Line references are to `origin/master` at
 `84b53981825`.
 
 Revision 2 followed an independent review of revision 1 against the
@@ -764,8 +764,23 @@ From an independent review against the source (2026-10-29):
 
 1. **SSI and the commit pass's later snapshot.**  Under SERIALIZABLE the
    commit pass reads base tables with a snapshot later than the
-   transaction's and writes the view.  Find a dangerous-structure
-   example or an argument that the view's predicate locks cover it.
+   transaction's and writes the view.  Keep its read-side SSI checks:
+   the indexed late-reader permutation in `matview-ivm-serializable.spec`
+   demonstrates why view write-side checks alone do not suffice.  A
+   diagnostic build suppressing maintenance read checks lets every
+   transaction commit despite observations requiring a serialization
+   cycle.  The final view still equals its defining query, so that
+   equality alone does not test serializability.
+
+   The reader delays its indexed view read until two maintainers finish.
+   Its visible old tuple identifies only the first maintainer as deleter;
+   the second maintainer participates in the cycle through another table.
+   The reader acquires its view predicate locks after both writes, and
+   the index scan does not visit the replacement tuples.  Any class 1
+   path must address these dependencies too.  The current recompute
+   path rejects this schedule, but three concurrent blind inserters can
+   also incur a serialization failure.  Reducing those aborts without
+   admitting anomalies remains open.
 2. **Overlay node cost.**  `IvmOverlay` (section 5.5) probes a hash
    table per child row.  For a selective index scan of a large view with
    a small overlay that is cheap; for a sequential scan with a large
