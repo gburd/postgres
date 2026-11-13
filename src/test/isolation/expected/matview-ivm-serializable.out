@@ -1,4 +1,4 @@
-Parsed test spec with 3 sessions
+Parsed test spec with 4 sessions
 
 starting permutation: s1_ins s2_ins s1_commit s2_commit s3_show s3_check
 step s1_ins: INSERT INTO ivm_ser VALUES (1, 10);
@@ -155,6 +155,69 @@ step s2_ins1: INSERT INTO ivm_ser VALUES (1, 20);
 step s2_commit: COMMIT;
 step s1_commit: COMMIT;
 ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|2
+(1 row)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+
+
+starting permutation: s1_flag s1_ins s2_flag s2_commit s3_snapshot s4_insert s1_commit s3_plan s3_old s3_commit s3_show s3_check
+step s1_flag: SELECT * FROM ivm_flag;
+v
+-
+0
+(1 row)
+
+step s1_ins: INSERT INTO ivm_ser VALUES (1, 10);
+step s2_flag: UPDATE ivm_flag SET v = 1;
+step s2_commit: COMMIT;
+step s3_snapshot: 
+  BEGIN ISOLATION LEVEL SERIALIZABLE;
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SET LOCAL enable_indexonlyscan = off;
+  SELECT * FROM ivm_flag;
+
+v
+-
+1
+(1 row)
+
+step s4_insert: 
+  BEGIN ISOLATION LEVEL SERIALIZABLE;
+  INSERT INTO ivm_ser VALUES (1, 30);
+  COMMIT;
+
+step s1_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_plan: EXPLAIN (COSTS OFF) SELECT n FROM ivm_serv WHERE n = 1;
+QUERY PLAN                                 
+-------------------------------------------
+Index Scan using ivm_serv_n_idx on ivm_serv
+  Index Cond: (n = 1)                      
+(2 rows)
+
+step s3_old: SELECT n FROM ivm_serv WHERE n = 1;
+n
+-
+1
+(1 row)
+
+step s3_commit: COMMIT;
 step s3_show: SELECT * FROM ivm_serv ORDER BY k;
 k|n
 -+-
