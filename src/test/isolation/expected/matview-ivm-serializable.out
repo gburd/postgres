@@ -1,0 +1,176 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_ins s2_ins s1_commit s2_commit s3_show s3_check
+step s1_ins: INSERT INTO ivm_ser VALUES (1, 10);
+step s2_ins: INSERT INTO ivm_ser VALUES (1, 20);
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|3
+(1 row)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+
+
+starting permutation: s1_read s2_read s1_ins2 s2_ins1 s1_commit s2_commit s3_show s3_check
+step s1_read: SELECT n FROM ivm_serv WHERE k = 1;
+n
+-
+1
+(1 row)
+
+step s2_read: SELECT n FROM ivm_serv WHERE k = 2;
+n
+-
+(0 rows)
+
+step s1_ins2: INSERT INTO ivm_ser VALUES (2, 10);
+step s2_ins1: INSERT INTO ivm_ser VALUES (1, 20);
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|1
+2|1
+(2 rows)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+
+
+starting permutation: s1_read s2_read s1_ins2 s2_ins1 s2_commit s1_commit s3_show s3_check
+step s1_read: SELECT n FROM ivm_serv WHERE k = 1;
+n
+-
+1
+(1 row)
+
+step s2_read: SELECT n FROM ivm_serv WHERE k = 2;
+n
+-
+(0 rows)
+
+step s1_ins2: INSERT INTO ivm_ser VALUES (2, 10);
+step s2_ins1: INSERT INTO ivm_ser VALUES (1, 20);
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|2
+(1 row)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+
+
+starting permutation: s1_base s2_read s1_ins2 s2_ins1 s1_commit s2_commit s3_show s3_check
+step s1_base: SELECT count(*) FROM ivm_ser WHERE k = 1;
+count
+-----
+    1
+(1 row)
+
+step s2_read: SELECT n FROM ivm_serv WHERE k = 2;
+n
+-
+(0 rows)
+
+step s1_ins2: INSERT INTO ivm_ser VALUES (2, 10);
+step s2_ins1: INSERT INTO ivm_ser VALUES (1, 20);
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|1
+2|1
+(2 rows)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+
+
+starting permutation: s1_base s2_read s1_ins2 s2_ins1 s2_commit s1_commit s3_show s3_check
+step s1_base: SELECT count(*) FROM ivm_ser WHERE k = 1;
+count
+-----
+    1
+(1 row)
+
+step s2_read: SELECT n FROM ivm_serv WHERE k = 2;
+n
+-
+(0 rows)
+
+step s1_ins2: INSERT INTO ivm_ser VALUES (2, 10);
+step s2_ins1: INSERT INTO ivm_ser VALUES (1, 20);
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_show: SELECT * FROM ivm_serv ORDER BY k;
+k|n
+-+-
+1|2
+(1 row)
+
+step s3_check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ivm_serv EXCEPT ALL
+     SELECT k, count(*) FROM ivm_ser GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ivm_ser GROUP BY k EXCEPT ALL
+     SELECT * FROM ivm_serv)) AS consistent;
+
+consistent
+----------
+t         
+(1 row)
+

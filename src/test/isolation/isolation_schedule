@@ -135,6 +135,7 @@ test: matview-ivm-create
 test: matview-ivm-maintain
 test: matview-ivm-lockorder
 test: matview-ivm-refresh
+test: matview-ivm-serializable
 test: lock-nowait
 test: ddl-dependency-locking
 test: tablespace-dependency-locking
