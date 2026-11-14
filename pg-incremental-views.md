@@ -54,21 +54,24 @@ The reloption name matches Nagata's v40 patch (commitfest 4337), which
 also chose a reloption over new syntax.  In the first version it can't
 be changed after CREATE.
 
-New catalog `pg_matview_ivm`, one row per incremental view:
+The planned catalog `pg_matview_ivm` has one row per incremental view.
+`ivmrelid`, `ivmclass`, `ivmprogram`, `ivmbaserels`, and `ivmkeyidx` are
+implemented; `ivmstateversion` and `ivmstale` remain planned:
 
 | column | contents |
 |---|---|
 | `ivmrelid` | the view |
 | `ivmclass` | 1 or 2, section 6 |
 | `ivmprogram` | `pg_node_tree`: the compiled maintenance program |
-| `ivmbaserels` | `oid[]`: base relations, sorted |
+| `ivmbaserels` | `oidvector`: base relations, sorted |
 | `ivmkeyidx` | the view's key index |
 | `ivmstateversion` | format version of the stored aggregate states (section 3) |
 | `ivmstale` | true when the view must be refreshed before use (section 8) |
 
-`pg_depend` records the view's dependency on each base relation, on
-every function, operator, view and policy its program uses (via
-`recordDependencyOnExpr`, `dependency.c:1572`), and on each owned index.
+The view's `_RETURN` rule carries dependencies on the base relation and
+query objects.  Each owned index has an internal dependency on its view.
+Broader query support must preserve dependencies on every object used by
+the maintenance program without duplicating the rule's dependencies.
 
 `pg_class` gets `relhasivm` on every base relation of an incremental
 view, in the style of `relhastriggers`.  The relcache keeps the list of
@@ -672,14 +675,63 @@ it would.
 Patches 1-3 are the first usable slice: incremental `GROUP BY` views
 over one table, maintained at commit.  Patch 4 adds read-your-writes.
 
-**Status (2026-11-12).**  Patches 1 and 2 are done.  Patch 3 is done in
-a first form, 3a: every view is maintained by the class 2 protocol, as a
-recompute of the groups the transaction touched, under the view lock.
-That is correct for every accepted aggregate, including min/max and
-numeric, but costs a read of each touched group and serialises writers
-to one view.  3b adds incremental state (internal columns, inverse
-transition functions) and the lock-free class 1 path for invertible
-aggregates.
+**Implemented through `593f9b0801c`.**  The first usable slice maintains
+accepted single-table aggregate views at commit.  Patch 1's catalog,
+compiler, permissions, CREATE locking, and dependency work is present,
+but its internal columns and stale-state machinery are not.  Patch 2's
+transactional capture is present, including COPY, subtransactions, and
+rollback.  The table above describes the intended series, not completed
+commit boundaries.
+
+Patch 3a batches affected-group recomputation under an `ExclusiveLock`
+on the view.  It supports every accepted aggregate, including min/max
+and numeric, and full recomputation after TRUNCATE or for scalar views.
+This covers part of patch 5, but not its broader query and DDL scope.
+
+The first part of 3b applies captured deltas to grouped `count(*)`, using
+the visible bigint counts as state.  It creates an owned unique
+`NULLS NOT DISTINCT` grouping-key index for bounded fixed-width keys.
+Maintainers take `RowExclusiveLock` on the view and lock changed group
+rows in key order; this is fine-grained locking, not a lock-free path.
+SERIALIZABLE transactions, additional live unique indexes, TRUNCATE,
+and population in the current transaction retain recomputation.
+Unsupported key widths and aggregate shapes also retain recomputation.
+Index eligibility is rechecked after locking; conflicting concurrent
+index DDL can require a transaction retry.
+
+The count slice includes owned-index rename and reindex handling,
+metadata-preserving dump/restore, and binary-upgrade identity handling.
+Tests cover speculative insertion retries, disjoint group writers,
+concurrent index changes, revoked query privileges, and population after
+captured changes.  Regression, isolation, injection, dump/upgrade, and
+IVM replication/recovery tests passed at this revision.  A moved index's
+nondefault-tablespace identity was checked by binary schema restore, not
+by a full physical upgrade across catalog versions.
+
+**Remaining milestones, in dependency order:**
+
+1. Finish 3b's aggregate-state design and implementation: internal
+   columns with a consumer, moving transition/inverse/final calls,
+   state lifetime and persistence, and correct empty/all-NULL groups.
+   Preserve recomputation for unsupported or unsafe cases.  The count
+   path does not settle the aggregate-context or composite-type design.
+2. Add patch 4's private read-time `IvmOverlay`.  Until then, a writer
+   reads the old materialized result before commit; the north-star
+   statement-snapshot contract in section 1 is not yet implemented.
+3. Complete invalidation and recomputation for already accepted queries
+   and each newly admitted shape, including replacement of functions
+   used by the maintenance program.  Then add joins and their cross-term
+   isolation tests (6 and 7).
+4. Add duplicate/set semantics (8), outer joins and existence tests
+   (9), and the stateful query shapes in 10.  Hidden reads (0), RLS,
+   and coordination with the other core IVM proposal remain deferred.
+
+Each milestone includes lifecycle tests, independent review, and a
+buildable commit.  The general randomized/property oracle, use of
+libdtfl as a second algebra oracle, and the broader performance matrix
+remain planned.  Existing tests and earlier recompute measurements do
+not establish those results.  Reducing SERIALIZABLE aborts remains a
+separate correctness-constrained task, not a reason to omit SSI reads.
 
 ## 10. Testing
 
