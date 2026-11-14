@@ -1,0 +1,138 @@
+Parsed test spec with 3 sessions
+
+starting permutation: hold a_begin b_begin a_add b_add a_commit b_commit release check
+step hold: BEGIN; REFRESH MATERIALIZED VIEW ic_hold;
+step a_begin: BEGIN;
+step b_begin: BEGIN;
+step a_add: INSERT INTO ic_base VALUES (1, 2), (3, 2), (NULL, 2);
+step b_add: INSERT INTO ic_base VALUES (1, 3), (3, 3), (NULL, 3);
+step a_commit: COMMIT; <waiting ...>
+step b_commit: COMMIT; <waiting ...>
+step release: COMMIT;
+step a_commit: <... completed>
+step b_commit: <... completed>
+step check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ic_view EXCEPT ALL SELECT k, count(*) FROM ic_base GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ic_base GROUP BY k EXCEPT ALL SELECT * FROM ic_view)) AS correct;
+  SELECT * FROM ic_view ORDER BY k;
+
+correct
+-------
+t      
+(1 row)
+
+k|n
+-+-
+1|3
+2|1
+3|2
+ |3
+(4 rows)
+
+
+starting permutation: hold a_begin b_begin a_del b_add a_commit b_commit release check
+step hold: BEGIN; REFRESH MATERIALIZED VIEW ic_hold;
+step a_begin: BEGIN;
+step b_begin: BEGIN;
+step a_del: DELETE FROM ic_base WHERE k = 1 OR k IS NULL;
+step b_add: INSERT INTO ic_base VALUES (1, 3), (3, 3), (NULL, 3);
+step a_commit: COMMIT; <waiting ...>
+step b_commit: COMMIT; <waiting ...>
+step release: COMMIT;
+step a_commit: <... completed>
+step b_commit: <... completed>
+step check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ic_view EXCEPT ALL SELECT k, count(*) FROM ic_base GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ic_base GROUP BY k EXCEPT ALL SELECT * FROM ic_view)) AS correct;
+  SELECT * FROM ic_view ORDER BY k;
+
+correct
+-------
+t      
+(1 row)
+
+k|n
+-+-
+1|1
+2|1
+3|1
+ |1
+(4 rows)
+
+
+starting permutation: hold a_rr b_rr a_add b_add a_commit b_commit release check
+step hold: BEGIN; REFRESH MATERIALIZED VIEW ic_hold;
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step b_rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_add: INSERT INTO ic_base VALUES (1, 2), (3, 2), (NULL, 2);
+step b_add: INSERT INTO ic_base VALUES (1, 3), (3, 3), (NULL, 3);
+step a_commit: COMMIT; <waiting ...>
+step b_commit: COMMIT; <waiting ...>
+step release: COMMIT;
+step a_commit: <... completed>
+step b_commit: <... completed>
+step check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ic_view EXCEPT ALL SELECT k, count(*) FROM ic_base GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ic_base GROUP BY k EXCEPT ALL SELECT * FROM ic_view)) AS correct;
+  SELECT * FROM ic_view ORDER BY k;
+
+correct
+-------
+t      
+(1 row)
+
+k|n
+-+-
+1|3
+2|1
+3|2
+ |3
+(4 rows)
+
+
+starting permutation: hold a_begin b_begin a_order b_order a_commit b_commit release check
+step hold: BEGIN; REFRESH MATERIALIZED VIEW ic_hold;
+step a_begin: BEGIN;
+step b_begin: BEGIN;
+step a_order: INSERT INTO ic_base VALUES (2, 2), (1, 2);
+step b_order: INSERT INTO ic_base VALUES (1, 3), (2, 3);
+step a_commit: COMMIT; <waiting ...>
+step b_commit: COMMIT; <waiting ...>
+step release: COMMIT;
+step a_commit: <... completed>
+step b_commit: <... completed>
+step check: 
+  SELECT NOT EXISTS (
+    (SELECT * FROM ic_view EXCEPT ALL SELECT k, count(*) FROM ic_base GROUP BY k)
+    UNION ALL
+    (SELECT k, count(*) FROM ic_base GROUP BY k EXCEPT ALL SELECT * FROM ic_view)) AS correct;
+  SELECT * FROM ic_view ORDER BY k;
+
+correct
+-------
+t      
+(1 row)
+
+k|n
+-+-
+1|3
+2|3
+ |1
+(3 rows)
+

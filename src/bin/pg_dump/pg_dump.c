@@ -103,6 +103,7 @@ typedef struct
 	Oid			oid;			/* object OID */
 	char		relkind;		/* object kind */
 	RelFileNumber relfilenumber;	/* object filenode */
+	Oid			tablespace;		/* object tablespace */
 	Oid			toast_oid;		/* toast table OID */
 	RelFileNumber toast_relfilenumber;	/* toast table filenode */
 	Oid			toast_chunk_id_typoid;	/* type of chunk_id attribute */
@@ -5879,7 +5880,7 @@ collectBinaryUpgradeClassOids(Archive *fout)
 		"ct.relfilenode, i.indexrelid, cti.relfilenode, "
 		"(SELECT a.atttypid FROM pg_attribute AS a "
 		"  WHERE a.attrelid = c.reltoastrelid AND attname = 'chunk_id'::text) "
-		"  AS toastchunktypid "
+		"  AS toastchunktypid, c.reltablespace "
 		"FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_index i "
 		"ON (c.reltoastrelid = i.indrelid AND i.indisvalid) "
 		"LEFT JOIN pg_catalog.pg_class ct ON (c.reltoastrelid = ct.oid) "
@@ -5902,6 +5903,7 @@ collectBinaryUpgradeClassOids(Archive *fout)
 		binaryUpgradeClassOids[i].toast_index_oid = atooid(PQgetvalue(res, i, 5));
 		binaryUpgradeClassOids[i].toast_index_relfilenumber = atooid(PQgetvalue(res, i, 6));
 		binaryUpgradeClassOids[i].toast_chunk_id_typoid = atooid(PQgetvalue(res, i, 7));
+		binaryUpgradeClassOids[i].tablespace = atooid(PQgetvalue(res, i, 8));
 	}
 
 	PQclear(res);
@@ -7831,6 +7833,7 @@ getIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 				i_indisclustered,
 				i_indisreplident,
 				i_indnullsnotdistinct,
+				i_ivmowned,
 				i_contype,
 				i_conname,
 				i_condeferrable,
@@ -7925,6 +7928,13 @@ getIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 							 "'' AS indstatcols, "
 							 "'' AS indstatvals, ");
 
+	if (fout->remoteVersion >= 190000)
+		appendPQExpBufferStr(query,
+							 "EXISTS (SELECT FROM pg_catalog.pg_matview_ivm m "
+							 "WHERE m.ivmrelid = i.indrelid AND m.ivmkeyidx = i.indexrelid) AS ivmowned, ");
+	else
+		appendPQExpBufferStr(query, "false AS ivmowned, ");
+
 	if (fout->remoteVersion >= 150000)
 		appendPQExpBufferStr(query,
 							 "i.indnullsnotdistinct, ");
@@ -8005,6 +8015,7 @@ getIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 	i_indisclustered = PQfnumber(res, "indisclustered");
 	i_indisreplident = PQfnumber(res, "indisreplident");
 	i_indnullsnotdistinct = PQfnumber(res, "indnullsnotdistinct");
+	i_ivmowned = PQfnumber(res, "ivmowned");
 	i_contype = PQfnumber(res, "contype");
 	i_conname = PQfnumber(res, "conname");
 	i_condeferrable = PQfnumber(res, "condeferrable");
@@ -8089,6 +8100,7 @@ getIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 												indxinfo[j].indnattrs);
 			indxinfo[j].indisclustered = (PQgetvalue(res, j, i_indisclustered)[0] == 't');
 			indxinfo[j].indisreplident = (PQgetvalue(res, j, i_indisreplident)[0] == 't');
+			indxinfo[j].ivmowned = PQgetvalue(res, j, i_ivmowned)[0] == 't';
 			indxinfo[j].indnullsnotdistinct = (PQgetvalue(res, j, i_indnullsnotdistinct)[0] == 't');
 			indxinfo[j].parentidx = atooid(PQgetvalue(res, j, i_parentidx));
 			indxinfo[j].partattaches = (SimplePtrList)
@@ -17160,6 +17172,25 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 	if (dopt->binary_upgrade)
 	{
 		binary_upgrade_set_type_oids_by_rel(fout, q, tbinfo);
+		for (int i = 0; i < tbinfo->numIndexes; i++)
+		{
+			IndxInfo   *index = &tbinfo->indexes[i];
+
+			if (index->ivmowned)
+			{
+				BinaryUpgradeClassOidItem key = {0};
+				BinaryUpgradeClassOidItem *entry;
+
+				key.oid = index->dobj.catId.oid;
+				entry = bsearch(&key, binaryUpgradeClassOids, nbinaryUpgradeClassOids,
+								sizeof(BinaryUpgradeClassOidItem), BinaryUpgradeClassOidItemCmp);
+				if (entry == NULL)
+					pg_fatal("could not find binary upgrade identity for index %u", key.oid);
+				appendPQExpBuffer(q,
+								  "SELECT pg_catalog.binary_upgrade_set_next_ivm_index('%u', '%u', '%u');\n",
+								  key.oid, entry->relfilenumber, entry->tablespace);
+			}
+		}
 
 		/* only relations with a row type have versioned attributes */
 		if (RELKIND_HAS_ROWTYPE(tbinfo->relkind))
@@ -17558,6 +17589,20 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 			appendPQExpBuffer(q, " AS\n%s\n  WITH NO DATA;\n",
 							  result->data);
 			destroyPQExpBuffer(result);
+
+			/* Free generated names before another relation can claim them. */
+			for (int i = 0; i < tbinfo->numIndexes; i++)
+			{
+				IndxInfo   *index = &tbinfo->indexes[i];
+
+				if (!index->ivmowned)
+					continue;
+				appendPQExpBufferStr(q, "SELECT pg_catalog.pg_restore_matview_ivm_index(");
+				appendStringLiteralAH(q, qualrelname, fout);
+				appendPQExpBufferStr(q, "::pg_catalog.regclass, ");
+				appendStringLiteralAH(q, index->dobj.name, fout);
+				appendPQExpBufferStr(q, ");\n");
+			}
 		}
 		else
 			appendPQExpBufferStr(q, ";\n");
@@ -18383,12 +18428,23 @@ dumpIndex(Archive *fout, const IndxInfo *indxinfo)
 	 */
 	if (!is_constraint)
 	{
-		if (dopt->binary_upgrade)
-			binary_upgrade_set_pg_class_oids(fout, q,
-											 indxinfo->dobj.catId.oid);
-
-		/* Plain secondary index */
-		appendPQExpBuffer(q, "%s;\n", indxinfo->indexdef);
+		if (!indxinfo->ivmowned)
+		{
+			if (dopt->binary_upgrade)
+				binary_upgrade_set_pg_class_oids(fout, q, indxinfo->dobj.catId.oid);
+			appendPQExpBuffer(q, "%s;\n", indxinfo->indexdef);
+		}
+		else
+		{
+			/* Keep a selectable parent for comments and other metadata. */
+			appendPQExpBufferStr(q, "-- Index created with its materialized view.\n");
+			if (nonemptyReloptions(indxinfo->indreloptions))
+			{
+				appendPQExpBuffer(q, "ALTER INDEX %s SET (", qqindxname);
+				appendReloptionsArrayAH(q, indxinfo->indreloptions, "", fout);
+				appendPQExpBufferStr(q, ");\n");
+			}
+		}
 
 		/*
 		 * Append ALTER TABLE commands as needed to set properties that we
@@ -18433,7 +18489,7 @@ dumpIndex(Archive *fout, const IndxInfo *indxinfo)
 		 * But that's fine, and even if you think it's not, the backend won't
 		 * let us do differently.)
 		 */
-		if (indxinfo->parentidx == 0)
+		if (indxinfo->parentidx == 0 && !indxinfo->ivmowned)
 			appendPQExpBuffer(delq, "DROP INDEX %s;\n", qqindxname);
 
 		if (indxinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
@@ -18446,6 +18502,41 @@ dumpIndex(Archive *fout, const IndxInfo *indxinfo)
 									  .section = SECTION_POST_DATA,
 									  .createStmt = q->data,
 									  .dropStmt = delq->data));
+	}
+
+	/*
+	 * CREATE made this index in the view's tablespace, not necessarily its
+	 * own.
+	 */
+	if (indxinfo->ivmowned && !dopt->binary_upgrade &&
+		strcmp(indxinfo->tablespace, tbinfo->reltablespace) != 0 &&
+		(indxinfo->dobj.dump & DUMP_COMPONENT_DEFINITION))
+	{
+		PGresult   *res = NULL;
+		const char *tablespace = indxinfo->tablespace;
+
+		if (tablespace[0] == '\0')
+		{
+			res = ExecuteSqlQueryForSingleRow(fout,
+											  "SELECT spcname FROM pg_catalog.pg_tablespace t "
+											  "JOIN pg_catalog.pg_database d ON t.oid = d.dattablespace "
+											  "WHERE d.datname = pg_catalog.current_database()");
+			tablespace = PQgetvalue(res, 0, 0);
+		}
+		resetPQExpBuffer(q);
+		appendPQExpBuffer(q, "ALTER INDEX %s SET TABLESPACE %s;\n",
+						  qqindxname, fmtId(tablespace));
+		if (res)
+			PQclear(res);
+		ArchiveEntry(fout, nilCatalogId, createDumpId(),
+					 ARCHIVE_OPTS(.tag = indxinfo->dobj.name,
+								  .namespace = tbinfo->dobj.namespace->dobj.name,
+								  .owner = tbinfo->rolname,
+								  .description = "INDEX TABLESPACE",
+								  .section = SECTION_POST_DATA,
+								  .createStmt = q->data,
+								  .deps = &indxinfo->dobj.dumpId,
+								  .nDeps = 1));
 	}
 
 	/* Dump Index Comments */

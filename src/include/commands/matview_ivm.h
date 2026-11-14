@@ -53,5 +53,7 @@ extern List *IvmTakeCapturedChanges(void);
 
 /* the commit pass, matview_ivm_maintain.c */
 extern bool PreCommit_MaintainMatViews(void);
+extern void IvmRememberPopulation(Oid viewoid);
+extern bool IvmWasPopulated(Oid viewoid);
 
 #endif							/* MATVIEW_IVM_H */

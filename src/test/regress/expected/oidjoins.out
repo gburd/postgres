@@ -170,6 +170,7 @@ NOTICE:  checking pg_statistic_ext {stxrelid,stxkeys} => pg_attribute {attrelid,
 NOTICE:  checking pg_statistic_ext_data {stxoid} => pg_statistic_ext {oid}
 NOTICE:  checking pg_rewrite {ev_class} => pg_class {oid}
 NOTICE:  checking pg_matview_ivm {ivmrelid} => pg_class {oid}
+NOTICE:  checking pg_matview_ivm {ivmkeyidx} => pg_class {oid}
 NOTICE:  checking pg_matview_ivm {ivmbaserels} => pg_class {oid}
 NOTICE:  checking pg_trigger {tgrelid} => pg_class {oid}
 NOTICE:  checking pg_trigger {tgparentid} => pg_trigger {oid}

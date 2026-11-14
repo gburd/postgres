@@ -6,8 +6,10 @@
  *
  * At commit, for each base table this transaction changed, every
  * incrementally maintained view over it is brought up to date before the
- * commit record is written.  This first version maintains each view by
- * recomputing only the groups the transaction touched: it collects the
+ * commit record is written.  Grouped count(*) views with an owned key index
+ * apply signed count deltas to the latest locked group rows, without reading
+ * the base table.  Other views are maintained by recomputing only the groups
+ * the transaction touched: maintenance collects the
  * distinct group keys of the captured rows that pass the view's WHERE
  * clause, deletes the view's rows for those keys, and inserts the rows the
  * view's query now produces for them.  A table changed outside the
@@ -22,8 +24,10 @@
  *
  * Recomputing reads the base table, so concurrent maintainers of one view
  * must be ordered: each takes ExclusiveLock on the view, held until its
- * commit is visible, and reads with a snapshot taken after the lock.  Plain
- * readers of the view are not blocked.
+ * commit is visible, and reads with a snapshot taken after the lock.  Count
+ * deltas instead use RowExclusiveLock and key-ordered row locks.  SERIALIZABLE,
+ * TRUNCATE, and additional unique indexes retain recomputation.  Plain readers
+ * of the view are not blocked.
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -44,13 +48,14 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_matview_ivm.h"
 #include "catalog/pg_type.h"
-#include "common/hashfn.h"
-#include "common/int.h"
 #include "commands/defrem.h"
 #include "commands/matview.h"
 #include "commands/matview_ivm.h"
+#include "common/hashfn.h"
+#include "common/int.h"
 #include "executor/executor.h"
 #include "executor/tstoreReceiver.h"
 #include "miscadmin.h"
@@ -58,21 +63,26 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_node.h"
+#include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/injection_point.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/queryenvironment.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
 
 
@@ -96,6 +106,7 @@ typedef struct IvmViewWork
 	Oid			viewoid;
 	IvmProgram *program;
 	bool		recompute;		/* recompute all of it */
+	IvmCapturedTable *captured;
 	List	   *keys;			/* list of IvmGroupKey *, without duplicates */
 	HTAB	   *keyhash;		/* IvmKeyBucket by key hash, for deduplication */
 } IvmViewWork;
@@ -108,6 +119,8 @@ static IvmProgram *load_program(Oid viewoid);
 static void collect_keys(IvmViewWork *work, Relation baserel,
 						 Tuplestorestate *rows);
 static void maintain_view(IvmViewWork *work);
+static void maintain_count(Relation viewrel, IvmViewWork *work, Oid keyindex);
+static Oid	count_key_index(Oid viewoid);
 
 
 /*
@@ -680,6 +693,41 @@ recompute_keys(Relation viewrel, IvmProgram *program, TupleDesc basedesc,
 	tuplestore_end(rows);
 }
 
+/* Lock for count deltas or recomputation, rechecking concurrent index DDL. */
+static Relation
+lock_view(IvmViewWork *work, Oid *keyindex)
+{
+	Relation	viewrel;
+
+	if (!work->recompute && !IsolationIsSerializable())
+		*keyindex = count_key_index(work->viewoid);
+	INJECTION_POINT("matview-ivm-count-before-lock", NULL);
+
+	/*
+	 * Recomputing must follow every earlier maintainer.  Count deltas can
+	 * proceed concurrently, with conflicts resolved by the owned key index.
+	 */
+	viewrel = table_open(work->viewoid, OidIsValid(*keyindex) ?
+						 RowExclusiveLock : ExclusiveLock);
+	AcceptInvalidationMessages();
+	if (OidIsValid(*keyindex))
+	{
+		*keyindex = count_key_index(work->viewoid);
+		if (!OidIsValid(*keyindex))
+		{
+			table_close(viewrel, RowExclusiveLock);
+			if (!ConditionalLockRelationOid(work->viewoid, ExclusiveLock))
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("incremental view index set changed during maintenance"),
+						 errhint("Retry the transaction.")));
+			viewrel = table_open(work->viewoid, NoLock);
+		}
+	}
+
+	return viewrel;
+}
+
 /*
  * Bring one view up to date.
  */
@@ -692,12 +740,9 @@ maintain_view(IvmViewWork *work)
 	Oid			save_userid;
 	int			save_sec_context;
 	int			save_nestlevel;
+	Oid			keyindex = InvalidOid;
 
-	/*
-	 * Order this maintainer after every earlier one: the lock is held until
-	 * our commit is visible, and the snapshot taken below sees theirs.
-	 */
-	viewrel = table_open(work->viewoid, ExclusiveLock);
+	viewrel = lock_view(work, &keyindex);
 
 	/* an unpopulated view is filled by REFRESH, not maintained */
 	if (!RelationIsPopulated(viewrel))
@@ -719,29 +764,46 @@ maintain_view(IvmViewWork *work)
 	CommandCounterIncrement();
 	PushActiveSnapshot(GetLatestSnapshot());
 
-	if (work->recompute || work->program->groupcols == NIL)
+	/* Capture projection bypasses ExecutorStart, but not its ACL checks. */
 	{
-		/* the whole view, which is a single group if there's no GROUP BY */
-		if (work->recompute || work->keys != NIL)
-			recompute_keys(viewrel, work->program, basedesc, NULL, NULL);
+		RewriteRule *rule = viewrel->rd_rules->rules[0];
+		Query	   *query = linitial_node(Query, rule->actions);
+
+		ExecCheckPermissions(query->rtable, query->rteperminfos, true);
 	}
-	else if (work->keys != NIL)
+
+	if (OidIsValid(keyindex))
+		maintain_count(viewrel, work, keyindex);
+	else
 	{
-		int			nkeys = list_length(work->program->groupcols);
-		QueryEnvironment *env = make_key_env(work, basedesc);
-		ListCell   *lc;
-
-		if (env)
-			recompute_keys(viewrel, work->program, basedesc, env, NULL);
-		foreach(lc, work->keys)
+		if (!work->recompute)
 		{
-			IvmGroupKey *key = lfirst(lc);
+			collect_keys(work, baserel, work->captured->olds);
+			collect_keys(work, baserel, work->captured->news);
+		}
+		if (work->recompute || work->program->groupcols == NIL)
+		{
+			/* the whole view, which is a single group if there's no GROUP BY */
+			if (work->recompute || work->keys != NIL)
+				recompute_keys(viewrel, work->program, basedesc, NULL, NULL);
+		}
+		else if (work->keys != NIL)
+		{
+			int			nkeys = list_length(work->program->groupcols);
+			QueryEnvironment *env = make_key_env(work, basedesc);
+			ListCell   *lc;
 
-			if (key_has_null(key, nkeys))
-				recompute_keys(viewrel, work->program, basedesc, NULL, key);
+			if (env)
+				recompute_keys(viewrel, work->program, basedesc, env, NULL);
+			foreach(lc, work->keys)
+			{
+				IvmGroupKey *key = lfirst(lc);
+
+				if (key_has_null(key, nkeys))
+					recompute_keys(viewrel, work->program, basedesc, NULL, key);
+			}
 		}
 	}
-
 	PopActiveSnapshot();
 
 	INJECTION_POINT("matview-ivm-maintained", NULL);
@@ -826,12 +888,8 @@ PreCommit_MaintainMatViews(void)
 
 			work->viewoid = lfirst_oid(vc);
 			work->program = load_program(work->viewoid);
-			work->recompute = ct->recompute;
-			if (!work->recompute)
-			{
-				collect_keys(work, baserel, ct->olds);
-				collect_keys(work, baserel, ct->news);
-			}
+			work->recompute = ct->recompute || IvmWasPopulated(work->viewoid);
+			work->captured = ct;
 			works = lappend(works, work);
 		}
 		table_close(baserel, NoLock);
@@ -859,4 +917,308 @@ PreCommit_MaintainMatViews(void)
 	}
 
 	return works != NIL;
+}
+
+/* Read eligibility without opening the view with a weaker relation lock. */
+static Oid
+count_key_index(Oid viewoid)
+{
+	HeapTuple	tuple;
+	Oid			result;
+	Relation	indexes;
+	SysScanDesc scan;
+	ScanKeyData key;
+
+	tuple = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(viewoid));
+	if (!HeapTupleIsValid(tuple))
+		return InvalidOid;
+	result = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmkeyidx;
+	ReleaseSysCache(tuple);
+	if (!OidIsValid(result))
+		return InvalidOid;
+
+	/* Include indexes not yet ready: concurrent builds publish them first. */
+	indexes = table_open(IndexRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_index_indrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(viewoid));
+	scan = systable_beginscan(indexes, IndexIndrelidIndexId, true, NULL, 1, &key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_index form = (Form_pg_index) GETSTRUCT(tuple);
+
+		if (form->indexrelid != result && form->indislive && form->indisunique)
+		{
+			result = InvalidOid;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(indexes, AccessShareLock);
+	return result;
+}
+
+/* Project qualifying captured rows to view keys and a signed count. */
+static void
+count_sort_rows(IvmViewWork *work, Tuplestorestate *rows, int64 weight,
+				EState *estate, Tuplesortstate *sort)
+{
+	Relation	base = table_open(work->program->baserel, AccessShareLock);
+	TupleTableSlot *input = MakeSingleTupleTableSlot(RelationGetDescr(base),
+													 &TTSOpsMinimalTuple);
+	int			nkeys = list_length(work->program->groupcols);
+	TupleDesc	desc = CreateTemplateTupleDesc(nkeys + 1);
+	Datum		values[INDEX_MAX_KEYS + 1];
+	bool		nulls[INDEX_MAX_KEYS + 1];
+	ExprContext *context = GetPerTupleExprContext(estate);
+	ExprState  *qual = ExecPrepareQual(make_ands_implicit((Expr *) work->program->qual),
+									   estate);
+	TupleTableSlot *output;
+	ListCell   *lc;
+	int			i = 0;
+
+	foreach(lc, work->program->groupcols)
+	{
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(base), lfirst_int(lc) - 1);
+
+		TupleDescInitEntry(desc, ++i, NULL, att->atttypid, att->atttypmod, 0);
+	}
+	TupleDescInitEntry(desc, nkeys + 1, NULL, INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	output = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
+	if (rows)
+		tuplestore_rescan(rows);
+	while (rows && tuplestore_gettupleslot(rows, true, false, input))
+	{
+		CHECK_FOR_INTERRUPTS();
+		context->ecxt_scantuple = input;
+		if (ExecQual(qual, context))
+		{
+			i = 0;
+			foreach(lc, work->program->groupcols)
+			{
+				values[i] = slot_getattr(input, lfirst_int(lc), &nulls[i]);
+				i++;
+			}
+			values[nkeys] = Int64GetDatum(weight);
+			nulls[nkeys] = false;
+			ExecClearTuple(output);
+			memcpy(output->tts_values, values, sizeof(Datum) * (nkeys + 1));
+			memcpy(output->tts_isnull, nulls, sizeof(bool) * (nkeys + 1));
+			ExecStoreVirtualTuple(output);
+			tuplesort_puttupleslot(sort, output);
+		}
+		ResetExprContext(context);
+	}
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(output);
+	FreeTupleDesc(desc);
+	table_close(base, NoLock);
+}
+
+/* Update or remove the latest locked version, preserving all user indexes. */
+static void
+count_update(ResultRelInfo *rri, EState *estate, IvmProgram *program,
+			 TupleTableSlot *old, TupleTableSlot *slot)
+{
+	Relation	rel = rri->ri_RelationDesc;
+	int64		count = 0;
+	int64		delta = 0;
+	bool		isnull;
+	TU_UpdateIndexes update_indexes;
+	int			col;
+	ListCell   *lc;
+
+	col = 0;
+	foreach(lc, program->viewcols)
+	{
+		col++;
+		if (lfirst_int(lc) < 0)
+		{
+			delta = DatumGetInt64(slot_getattr(slot, col, &isnull));
+			count = DatumGetInt64(slot_getattr(old, col, &isnull));
+			Assert(!isnull);
+			break;
+		}
+	}
+	if (pg_add_s64_overflow(count, delta, &count))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("bigint out of range")));
+	if (count < 0)
+		elog(ERROR, "negative incremental group cardinality");
+	if (count == 0)
+		simple_table_tuple_delete(rel, &old->tts_tid, GetLatestSnapshot());
+	else
+	{
+		col = 0;
+		foreach(lc, program->viewcols)
+		{
+			if (lfirst_int(lc) < 0)
+				slot->tts_values[col] = Int64GetDatum(count);
+			col++;
+		}
+		simple_table_tuple_update(rel, &old->tts_tid, slot, GetLatestSnapshot(), &update_indexes);
+		if (update_indexes != TU_None)
+			list_free(ExecInsertIndexTuples(rri, estate,
+											EIIT_IS_UPDATE | (update_indexes == TU_Summarizing ? EIIT_ONLY_SUMMARIZING : 0),
+											slot, NIL, NULL));
+	}
+}
+
+/* Apply one nonzero net delta, retrying absent-key and deleted-row races. */
+static void
+count_apply(ResultRelInfo *rri, EState *estate, IvmProgram *program,
+			TupleTableSlot *key, int64 delta)
+{
+	Relation	rel = rri->ri_RelationDesc;
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	TupleTableSlot *old = table_slot_create(rel, NULL);
+	List	   *arbiters = rri->ri_onConflictArbiterIndexes;
+	ItemPointerData tid;
+	ItemPointerData invalid;
+	CommandId	cid = GetCurrentCommandId(true);
+	ListCell   *lc;
+	int			col = 0;
+
+
+	ItemPointerSetInvalid(&invalid);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		col = 0;
+		ExecClearTuple(slot);
+		foreach(lc, program->viewcols)
+		{
+			int			pos = lfirst_int(lc);
+
+			if (pos > 0)
+				slot->tts_values[col] = slot_getattr(key, pos, &slot->tts_isnull[col]);
+			else
+			{
+				slot->tts_values[col] = Int64GetDatum(delta);
+				slot->tts_isnull[col] = false;
+			}
+			col++;
+		}
+		ExecStoreVirtualTuple(slot);
+		ExecClearTuple(old);
+		if (!ExecCheckIndexConstraints(rri, slot, estate, &tid, &invalid, arbiters))
+		{
+			TM_FailureData failure;
+			TM_Result	status;
+
+			status = table_tuple_lock(rel, &tid, GetLatestSnapshot(), old, cid,
+									  LockTupleExclusive, LockWaitBlock,
+									  TUPLE_LOCK_FLAG_FIND_LAST_VERSION, &failure);
+			if (status == TM_Deleted || status == TM_Updated)
+				continue;
+			if (status != TM_Ok)
+				elog(ERROR, "unexpected incremental count tuple lock status: %u", status);
+			count_update(rri, estate, program, old, slot);
+			break;
+		}
+		else
+		{
+			uint32		token;
+			bool		conflict = false;
+			List	   *recheck;
+
+			if (delta < 0)
+				elog(ERROR, "missing incremental count group");
+			INJECTION_POINT("matview-ivm-count-before-insert", NULL);
+			token = SpeculativeInsertionLockAcquire(GetCurrentTransactionId());
+			table_tuple_insert_speculative(rel, slot, cid, 0, NULL, token);
+			recheck = ExecInsertIndexTuples(rri, estate, EIIT_NO_DUPE_ERROR,
+											slot, arbiters, &conflict);
+			table_tuple_complete_speculative(rel, slot, token, !conflict);
+			SpeculativeInsertionLockRelease(GetCurrentTransactionId());
+			list_free(recheck);
+			if (!conflict)
+				break;
+		}
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	ExecDropSingleTupleTableSlot(old);
+}
+
+/* Sort by btree key order, net adjacent deltas, and touch only changed groups. */
+static void
+maintain_count(Relation viewrel, IvmViewWork *work, Oid keyindex)
+{
+	Relation	index = index_open(keyindex, RowExclusiveLock);
+	int			nkeys = list_length(work->program->groupcols);
+	TupleDesc	desc = CreateTemplateTupleDesc(nkeys + 1);
+	AttrNumber	attrs[INDEX_MAX_KEYS];
+	Oid			operators[INDEX_MAX_KEYS];
+	Oid			collations[INDEX_MAX_KEYS];
+	bool		nullsfirst[INDEX_MAX_KEYS] = {false};
+	Tuplesortstate *sort;
+	TupleTableSlot *slot;
+	TupleTableSlot *previous;
+	EState	   *estate = CreateExecutorState();
+	ResultRelInfo *rri = makeNode(ResultRelInfo);
+	int64		delta = 0;
+	bool		have_previous = false;
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(index), i);
+
+		attrs[i] = i + 1;
+		collations[i] = att->attcollation;
+		get_sort_group_operators(att->atttypid, true, false, false,
+								 &operators[i], NULL, NULL, NULL);
+		TupleDescInitEntry(desc, i + 1, NULL, att->atttypid, att->atttypmod, 0);
+		TupleDescInitEntryCollation(desc, i + 1, att->attcollation);
+	}
+	TupleDescInitEntry(desc, nkeys + 1, NULL, INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	sort = tuplesort_begin_heap(desc, nkeys, attrs, operators, collations,
+								nullsfirst, work_mem, NULL, TUPLESORT_NONE);
+	count_sort_rows(work, work->captured->olds, -1, estate, sort);
+	count_sort_rows(work, work->captured->news, 1, estate, sort);
+	tuplesort_performsort(sort);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	previous = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	InitResultRelInfo(rri, viewrel, 0, NULL, 0);
+	rri->ri_onConflictArbiterIndexes = list_make1_oid(keyindex);
+	ExecOpenIndices(rri, true);
+	while (tuplesort_gettupleslot(sort, true, false, slot, NULL))
+	{
+		bool		same = have_previous;
+		bool		isnull;
+		int64		weight;
+
+		slot_getallattrs(slot);
+		for (int i = 0; same && i < nkeys; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(desc, i);
+
+			same = slot->tts_isnull[i] == previous->tts_isnull[i] &&
+				(slot->tts_isnull[i] || datum_image_eq(slot->tts_values[i],
+													   previous->tts_values[i], att->attbyval, att->attlen));
+		}
+		if (!same)
+		{
+			if (have_previous && delta != 0)
+				count_apply(rri, estate, work->program, previous, delta);
+			ExecCopySlot(previous, slot);
+			slot_getallattrs(previous);
+			delta = 0;
+			have_previous = true;
+		}
+		weight = DatumGetInt64(slot_getattr(slot, nkeys + 1, &isnull));
+		if (pg_add_s64_overflow(delta, weight, &delta))
+			ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							errmsg("bigint out of range")));
+	}
+	if (have_previous && delta != 0)
+		count_apply(rri, estate, work->program, previous, delta);
+	ExecCloseIndices(rri);
+	list_free(rri->ri_onConflictArbiterIndexes);
+	ExecDropSingleTupleTableSlot(slot);
+	ExecDropSingleTupleTableSlot(previous);
+	tuplesort_end(sort);
+	FreeTupleDesc(desc);
+	FreeExecutorState(estate);
+	index_close(index, NoLock);
 }

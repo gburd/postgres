@@ -392,6 +392,8 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 			pgstat_count_heap_insert(matviewRel, processed);
 	}
 
+	if (IsIncrementalMatView(matviewOid))
+		IvmRememberPopulation(matviewOid);
 	table_close(matviewRel, NoLock);
 
 	/* Roll back any GUC changes */

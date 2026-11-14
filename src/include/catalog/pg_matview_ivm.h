@@ -37,6 +37,9 @@ CATALOG(pg_matview_ivm,9853,MatViewIvmRelationId)
 	/* the materialized view */
 	Oid			ivmrelid BKI_LOOKUP(pg_class);
 
+	/* owned group key index, or zero for recomputed views */
+	Oid			ivmkeyidx BKI_DEFAULT(0) BKI_LOOKUP_OPT(pg_class);
+
 	/* maintenance class, IVM_CLASS_xxx below */
 	int16		ivmclass;
 

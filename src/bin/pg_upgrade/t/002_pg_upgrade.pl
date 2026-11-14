@@ -466,6 +466,38 @@ SKIP:
 		'dump outputs from original and restored regression databases match');
 }
 
+# Compare physical identities, not just dump text, for owned indexes and TOAST.
+my $ivm_identity;
+my $ivm_identity_query = q{
+	SELECT c.oid, c.relfilenode, c.reltablespace, c.reltoastrelid,
+	 t.relfilenode, ti.indexrelid, tic.relfilenode,
+	 m.ivmkeyidx, k.relfilenode, k.reltablespace
+	FROM pg_class c LEFT JOIN pg_matview_ivm m ON m.ivmrelid = c.oid
+	LEFT JOIN pg_class k ON k.oid = m.ivmkeyidx
+	LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+	LEFT JOIN pg_index ti ON ti.indrelid = t.oid
+	LEFT JOIN pg_class tic ON tic.oid = ti.indexrelid
+	WHERE c.relname IN ('ivm_count_key', 'ivm_count_key_m', 'ivm_toast_upgrade_m')
+	ORDER BY c.relname
+};
+if (!defined($ENV{oldinstall}) && !defined($ENV{olddump}))
+{
+	$oldnode->safe_psql(
+		'regression', q{
+		CREATE MATERIALIZED VIEW ivm_toast_upgrade_m
+		 WITH (incremental_view_maintenance) AS
+		 SELECT v, count(*) AS n FROM ivm_count_key GROUP BY v;
+	});
+	$ivm_identity = $oldnode->safe_psql('regression', $ivm_identity_query);
+	is( $oldnode->safe_psql(
+			'regression', q{
+		SELECT bool_and(reltoastrelid <> 0) FROM pg_class
+		WHERE relname IN ('ivm_count_key', 'ivm_toast_upgrade_m')
+	}),
+		't',
+		'upgrade fixture has base and materialized view TOAST identities');
+}
+
 # Take a dump before performing the upgrade as a base comparison. Note
 # that we need to use pg_dumpall from the new node here.
 my @dump_command = (
@@ -618,6 +650,14 @@ ok( !-d $newnode->data_dir . "/pg_upgrade_output.d",
 	"pg_upgrade_output.d/ removed after pg_upgrade success");
 
 $newnode->start;
+
+if (defined($ivm_identity))
+{
+	is( $newnode->safe_psql('regression', $ivm_identity_query),
+		$ivm_identity,
+		'upgrade preserves view, owned index, tablespace, and TOAST identities'
+	);
+}
 
 # The 8-byte OID has been carried.
 if (!defined($ENV{oldinstall}))

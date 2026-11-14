@@ -246,3 +246,91 @@ SELECT mnt_ok();
 DROP FUNCTION mnt_ok();
 DROP TABLE mnt_trig, mnt_c, mnt_c2, mnt_p CASCADE;
 DROP FUNCTION mnt_trigf();
+
+-- A count delta must not evaluate unchanged base rows.
+CREATE FUNCTION ivm_count_filter(i int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF i = 0 AND current_setting('ivm.count_fail', true) = 'on' THEN
+    RAISE EXCEPTION 'unchanged row read';
+  END IF;
+  RETURN true;
+END
+$$;
+CREATE TABLE ivm_count_fast (k int, v int);
+INSERT INTO ivm_count_fast VALUES (1, 0), (NULL, 2);
+CREATE MATERIALIZED VIEW ivm_count_fast_m WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n, count(*) AS n2 FROM ivm_count_fast
+ WHERE ivm_count_filter(v) GROUP BY k;
+SET ivm.count_fail = 'on';
+INSERT INTO ivm_count_fast VALUES (1, 1), (NULL, 1), (2, 1);
+SELECT * FROM ivm_count_fast_m ORDER BY k;
+RESET ivm.count_fail;
+BEGIN;
+INSERT INTO ivm_count_fast VALUES (1, 3);
+REFRESH MATERIALIZED VIEW ivm_count_fast_m;
+COMMIT;
+SELECT * FROM ivm_count_fast_m ORDER BY k;
+DROP TABLE ivm_count_fast CASCADE;
+DROP FUNCTION ivm_count_filter(int);
+
+-- A new view's initial population already includes the pending capture.
+CREATE TABLE ic_epoch (k int);
+INSERT INTO ic_epoch VALUES (1), (2), (2);
+CREATE MATERIALIZED VIEW ic_epoch_a WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ic_epoch GROUP BY k;
+BEGIN;
+INSERT INTO ic_epoch VALUES (1);
+CREATE MATERIALIZED VIEW ic_epoch_b WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ic_epoch GROUP BY k;
+COMMIT;
+SELECT * FROM ic_epoch_a ORDER BY k;
+SELECT * FROM ic_epoch_b ORDER BY k;
+-- Additional unique indexes require replacing all touched groups together.
+DELETE FROM ic_epoch WHERE ctid IN (SELECT ctid FROM ic_epoch WHERE k = 1 LIMIT 1);
+CREATE UNIQUE INDEX ic_epoch_n ON ic_epoch_a ((n + 0)) WHERE n > 0;
+BEGIN;
+INSERT INTO ic_epoch VALUES (1);
+DELETE FROM ic_epoch WHERE ctid IN (SELECT ctid FROM ic_epoch WHERE k = 2 LIMIT 1);
+COMMIT;
+SELECT * FROM ic_epoch_a ORDER BY k;
+SELECT * FROM ic_epoch_b ORDER BY k;
+-- A nonunique count index must receive normal index updates.
+DROP INDEX ic_epoch_n;
+CREATE INDEX ON ic_epoch_a (n);
+INSERT INTO ic_epoch VALUES (2), (2);
+SET enable_seqscan = off;
+SELECT * FROM ic_epoch_a WHERE n = 3;
+RESET enable_seqscan;
+-- Net zero keys and a spilling sort leave the same counts.
+SET work_mem = '64kB';
+BEGIN;
+INSERT INTO ic_epoch SELECT 10 + i FROM generate_series(1, 10000) i;
+DELETE FROM ic_epoch WHERE k > 10;
+COMMIT;
+RESET work_mem;
+SELECT * FROM ic_epoch_a ORDER BY k;
+DROP TABLE ic_epoch CASCADE;
+
+-- Captured rows still require the view owner's current SELECT permissions.
+CREATE ROLE regress_ivm_count_owner;
+GRANT CREATE ON SCHEMA public TO regress_ivm_count_owner;
+CREATE TABLE ic_acl (k int, unused int);
+GRANT SELECT, MAINTAIN ON ic_acl TO regress_ivm_count_owner;
+SET ROLE regress_ivm_count_owner;
+CREATE MATERIALIZED VIEW ic_acl_m WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ic_acl GROUP BY k;
+RESET ROLE;
+REVOKE SELECT ON ic_acl FROM regress_ivm_count_owner;
+INSERT INTO ic_acl VALUES (1, 10);
+SELECT * FROM ic_acl;
+GRANT SELECT(k) ON ic_acl TO regress_ivm_count_owner;
+INSERT INTO ic_acl VALUES (2, 20);
+SELECT * FROM ic_acl_m;
+REVOKE SELECT(k) ON ic_acl FROM regress_ivm_count_owner;
+BEGIN;
+INSERT INTO ic_acl VALUES (3, 30);
+COMMIT;
+SELECT * FROM ic_acl_m;
+DROP TABLE ic_acl CASCADE;
+REVOKE CREATE ON SCHEMA public FROM regress_ivm_count_owner;
+DROP ROLE regress_ivm_count_owner;

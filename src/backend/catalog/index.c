@@ -20,6 +20,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "catalog/pg_matview_ivm.h"
 
 #include <unistd.h>
 
@@ -1600,6 +1601,7 @@ index_concurrently_swap(Oid newIndexId, Oid oldIndexId, const char *oldName)
 				newIndexForm;
 	bool		isPartition;
 	Oid			indexConstraintOid;
+	Oid			heapOid = IndexGetRelation(oldIndexId, false);
 	List	   *constraintOids = NIL;
 	ListCell   *lc;
 
@@ -1826,6 +1828,27 @@ index_concurrently_swap(Oid newIndexId, Oid oldIndexId, const char *oldName)
 
 	changeDependenciesOf(RelationRelationId, oldIndexId, newIndexId);
 	changeDependenciesOn(RelationRelationId, oldIndexId, newIndexId);
+
+	/* Keep the maintenance program's owned-index reference with the index. */
+	{
+		HeapTuple	tuple = SearchSysCacheCopy1(MATVIEWIVMRELID,
+												ObjectIdGetDatum(heapOid));
+
+		if (HeapTupleIsValid(tuple))
+		{
+			Form_pg_matview_ivm form = (Form_pg_matview_ivm) GETSTRUCT(tuple);
+
+			if (form->ivmkeyidx == oldIndexId)
+			{
+				Relation	ivmrel = table_open(MatViewIvmRelationId, RowExclusiveLock);
+
+				form->ivmkeyidx = newIndexId;
+				CatalogTupleUpdate(ivmrel, &tuple->t_self, tuple);
+				table_close(ivmrel, RowExclusiveLock);
+			}
+			heap_freetuple(tuple);
+		}
+	}
 
 	/* copy over statistics from old to new index */
 	pgstat_copy_relation_stats(newClassRel, oldClassRel);

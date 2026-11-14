@@ -172,7 +172,7 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
         </para>
         <para>
          Each transaction that changes the base table brings the view up to
-         date before it commits: it recomputes the view's rows for the
+         date before it commits.  Normally, it recomputes the view's rows for the
          groups it changed, reading the base table with a snapshot that
          includes its own changes and every transaction that committed
          before.  It holds an <literal>EXCLUSIVE</literal> lock on the view
@@ -187,6 +187,34 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
          <command>REFRESH MATERIALIZED VIEW</command> populates it.  Changes
          to the base table are not visible in the view to the transaction
          that made them until it commits.
+        </para>
+        <para>
+         Views with grouping columns and only <literal>count(*)</literal>
+         aggregates can instead apply count changes without reading unchanged
+         base rows.  This requires fixed-width grouping keys, at most
+         <literal>INDEX_MAX_KEYS</literal> columns (normally 32), with a total
+         aligned width no greater than one eighth of a database block.
+         Such a view owns a unique <literal>NULLS NOT DISTINCT</literal> index
+         on its grouping columns.  The index cannot be dropped independently
+         of the view, but can be renamed, reindexed, and given storage options
+         or a different tablespace.
+         The function <function>pg_restore_matview_ivm_index</function>
+         (<parameter>view</parameter> <type>regclass</type>,
+         <parameter>index_name</parameter> <type>text</type>) returns
+         <type>void</type> and restores this index's name during a dump restore.
+         It requires ownership of the view and <literal>CREATE</literal>
+         privilege on its schema, and rejects empty names or names exceeding
+         the identifier length limit.
+        </para>
+        <para>
+         Count maintenance uses a <literal>ROW EXCLUSIVE</literal> view lock
+         and locks the changed groups in key order, allowing independent
+         groups to proceed concurrently.  It uses recomputation instead at
+         <literal>SERIALIZABLE</literal> isolation, after
+         <command>TRUNCATE</command>, when the view was populated in the same
+         transaction, or while another live unique index exists on the view.
+         A concurrent index change can require the modifying transaction to
+         retry with SQLSTATE <literal>40001</literal>.
         </para>
         <para>
          While such a view exists, its base table cannot be made unlogged,

@@ -63,6 +63,23 @@ CREATE TABLE view_base_table (key int PRIMARY KEY, data varchar(20));
 CREATE VIEW key_dependent_view AS
 	SELECT * FROM view_base_table GROUP BY key;
 
+-- Restore each owned index name before a later relation can claim it.
+CREATE TABLE ivm_base (k int);
+INSERT INTO ivm_base VALUES (1), (1), (NULL);
+CREATE MATERIALIZED VIEW ivm_a WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ivm_base GROUP BY k;
+CREATE MATERIALIZED VIEW ivm_b WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ivm_base GROUP BY k;
+ALTER INDEX ivm_a_ivm_key RENAME TO ivm_spare;
+ALTER INDEX ivm_b_ivm_key RENAME TO ivm_a_ivm_key;
+ALTER INDEX ivm_spare RENAME TO ivm_b_ivm_key;
+ALTER INDEX ivm_b_ivm_key SET (fillfactor = 75);
+COMMENT ON INDEX ivm_b_ivm_key IS 'owned index comment';
+CREATE MATERIALIZED VIEW ivm_c WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n FROM ivm_base GROUP BY k;
+ALTER INDEX ivm_c_ivm_key RENAME TO "quote'; SELECT 1; --";
+CREATE TABLE ivm_c_ivm_key (k int);
+
 -- Exercise pg_init_privs treatment of pg_language outside an extension.  The
 -- ALTER would be silly in a non-test database.
 ALTER EXTENSION plpgsql DROP LANGUAGE plpgsql;
@@ -228,6 +245,85 @@ foreach my $case (@fmt_cases)
 		Test::More->builder->todo_end if $space_dextra =~ /inserts/;
 	}
 }
+
+# Owned indexes can live apart from their views, including in a nonstandard
+# database default tablespace.  Test metadata-only INDEX entries as well.
+my $space1 = PostgreSQL::Test::Utils::tempdir;
+my $space2 = PostgreSQL::Test::Utils::tempdir;
+$node->safe_psql('postgres',
+	"CREATE TABLESPACE ivm_space1 LOCATION '$space1'");
+$node->safe_psql('postgres',
+	"CREATE TABLESPACE ivm_space2 LOCATION '$space2'");
+$node->safe_psql('postgres',
+	'CREATE DATABASE ivm_spaces TABLESPACE ivm_space1');
+$node->safe_psql(
+	'ivm_spaces', q{
+	CREATE SCHEMA ivm;
+	CREATE TABLE ivm.base (k int);
+	INSERT INTO ivm.base VALUES (1), (1), (NULL);
+	CREATE MATERIALIZED VIEW ivm.mv WITH (incremental_view_maintenance)
+	 TABLESPACE ivm_space2 AS SELECT k, count(*) AS n FROM ivm.base GROUP BY k;
+	ALTER INDEX ivm.mv_ivm_key SET TABLESPACE ivm_space1;
+	COMMENT ON INDEX ivm.mv_ivm_key IS 'default space index';
+	CREATE MATERIALIZED VIEW ivm.mv2 WITH (incremental_view_maintenance) AS
+	 SELECT k, count(*) AS n FROM ivm.base GROUP BY k;
+	ALTER INDEX ivm.mv2_ivm_key SET TABLESPACE ivm_space2;
+});
+my $space_dump = "$backupdir/ivm-spaces.dump";
+$node->command_ok(
+	[ 'pg_dump', '-Fc', '-f', $space_dump, $node->connstr('ivm_spaces') ],
+	'dump owned indexes in separate tablespaces');
+my $space_query = q{
+	SELECT c.relname, t.spcname, obj_description(c.oid, 'pg_class')
+	FROM pg_matview_ivm m JOIN pg_class c ON c.oid = m.ivmkeyidx
+	JOIN pg_database d ON d.datname = current_database()
+	JOIN pg_tablespace t ON t.oid = CASE WHEN c.reltablespace = 0
+	 THEN d.dattablespace ELSE c.reltablespace END ORDER BY c.relname
+};
+for my $no_spaces (0, 1)
+{
+	$node->safe_psql('postgres',
+		'CREATE DATABASE ivm_restored TABLESPACE ivm_space1');
+	$node->safe_psql('ivm_restored', 'CREATE SCHEMA ivm');
+	$node->command_ok(
+		[
+			'pg_restore', '-n',
+			'ivm', '--exit-on-error',
+			($no_spaces ? ('--no-tablespaces') : ()), '-d',
+			$node->connstr('ivm_restored'), $space_dump
+		],
+		"selective restore of owned indexes, no-tablespaces=$no_spaces");
+	is( $node->safe_psql('ivm_restored', $space_query),
+		($no_spaces ? 'mv2_ivm_key|ivm_space1|' : 'mv2_ivm_key|ivm_space2|')
+		  . "\nmv_ivm_key|ivm_space1|default space index",
+		"owned index tablespaces and comments, no-tablespaces=$no_spaces");
+	$node->safe_psql('postgres', 'DROP DATABASE ivm_restored');
+}
+my $plain_spaces = "$backupdir/ivm-no-spaces.sql";
+$node->command_ok(
+	[
+		'pg_dump', '--no-tablespaces',
+		'-f', $plain_spaces,
+		$node->connstr('ivm_spaces')
+	],
+	'plain dump without tablespaces');
+$node->safe_psql('postgres',
+	'CREATE DATABASE ivm_restored TABLESPACE ivm_space1');
+$node->command_ok(
+	[
+		'psql', '-X',
+		'-v', 'ON_ERROR_STOP=1',
+		'-f', $plain_spaces,
+		'-d', $node->connstr('ivm_restored')
+	],
+	'restore plain dump without tablespaces');
+is( $node->safe_psql('ivm_restored', $space_query),
+	"mv2_ivm_key|ivm_space1|\nmv_ivm_key|ivm_space1|default space index",
+	'plain dump omits owned index relocation');
+$node->safe_psql('postgres', 'DROP DATABASE ivm_restored');
+$node->safe_psql('postgres', 'DROP DATABASE ivm_spaces');
+$node->safe_psql('postgres', 'DROP TABLESPACE ivm_space1');
+$node->safe_psql('postgres', 'DROP TABLESPACE ivm_space2');
 
 # Confirm that a "pg_dumpall --clean" can be restored cleanly.
 $node->safe_psql('postgres', 'CREATE USER other_super SUPERUSER;');

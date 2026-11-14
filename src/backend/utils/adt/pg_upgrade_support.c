@@ -492,3 +492,18 @@ binary_upgrade_create_conflict_detection_slot(PG_FUNCTION_ARGS)
 
 	PG_RETURN_VOID();
 }
+
+/* Dedicated slots leave CREATE's TOAST index identity untouched. */
+Oid			binary_upgrade_next_ivm_index_oid = InvalidOid;
+Oid			binary_upgrade_next_ivm_index_tablespace = InvalidOid;
+RelFileNumber binary_upgrade_next_ivm_index_relfilenumber = InvalidRelFileNumber;
+
+Datum
+binary_upgrade_set_next_ivm_index(PG_FUNCTION_ARGS)
+{
+	CHECK_IS_BINARY_UPGRADE;
+	binary_upgrade_next_ivm_index_oid = PG_GETARG_OID(0);
+	binary_upgrade_next_ivm_index_relfilenumber = PG_GETARG_OID(1);
+	binary_upgrade_next_ivm_index_tablespace = PG_GETARG_OID(2);
+	PG_RETURN_VOID();
+}

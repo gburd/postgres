@@ -1,0 +1,131 @@
+Parsed test spec with 3 sessions
+
+starting permutation: park_create insert_a create_index wake_a done_a wake_create done_b check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step park_create: SELECT injection_points_attach('define-index-before-set-valid', 'wait');
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert_a: INSERT INTO count_base VALUES (1); <waiting ...>
+step create_index: CREATE UNIQUE INDEX CONCURRENTLY count_extra ON count_view(n); <waiting ...>
+step wake_a: 
+  SELECT injection_points_detach('matview-ivm-count-before-lock');
+  SELECT injection_points_wakeup('matview-ivm-count-before-lock');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step insert_a: <... completed>
+ERROR:  incremental view index set changed during maintenance
+step done_a: 
+step wake_create: 
+  SELECT injection_points_detach('define-index-before-set-valid');
+  SELECT injection_points_wakeup('define-index-before-set-valid');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step create_index: <... completed>
+step done_b: 
+step check: SELECT * FROM count_view; SELECT count(*) FROM count_base;
+k|n
+-+-
+1|1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: park_reindex insert_a reindex wake_a done_a wake_reindex done_b check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step park_reindex: 
+  SELECT injection_points_attach('reindex-relation-concurrently-before-swap', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert_a: INSERT INTO count_base VALUES (1); <waiting ...>
+step reindex: REINDEX INDEX CONCURRENTLY count_view_ivm_key; <waiting ...>
+step wake_a: 
+  SELECT injection_points_detach('matview-ivm-count-before-lock');
+  SELECT injection_points_wakeup('matview-ivm-count-before-lock');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step insert_a: <... completed>
+ERROR:  incremental view index set changed during maintenance
+step done_a: 
+step wake_reindex: 
+  SELECT injection_points_detach('reindex-relation-concurrently-before-swap');
+  SELECT injection_points_wakeup('reindex-relation-concurrently-before-swap');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step reindex: <... completed>
+step done_b: 
+step check: SELECT * FROM count_view; SELECT count(*) FROM count_base;
+k|n
+-+-
+1|1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+

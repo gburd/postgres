@@ -47,6 +47,8 @@
 #include "utils/tuplestore.h"
 
 
+static List *ivm_populated_views = NIL;
+
 /*
  * The changes one (sub)transaction made to one base table.
  */
@@ -399,6 +401,7 @@ AtEOXact_IvmCapture(bool isCommit)
 {
 	ivm_changes = NULL;
 	ivm_context = NULL;
+	ivm_populated_views = NIL;
 }
 
 /*
@@ -468,4 +471,21 @@ IvmCapturedCounts(Oid relid, int64 *nold, int64 *nnew, bool *recompute)
 			*recompute = true;
 	}
 	return true;
+}
+
+/* Population already includes pending base changes; do not apply them twice. */
+void
+IvmRememberPopulation(Oid viewoid)
+{
+	MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
+
+	ivm_populated_views = list_append_unique_oid(ivm_populated_views, viewoid);
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/* Aborted subtransactions may leave a harmless extra recomputation request. */
+bool
+IvmWasPopulated(Oid viewoid)
+{
+	return list_member_oid(ivm_populated_views, viewoid);
 }

@@ -514,3 +514,191 @@ CREATE TABLE ivm_upgrade (k int, v int);
 INSERT INTO ivm_upgrade VALUES (1, 10), (1, 20), (2, 5);
 CREATE MATERIALIZED VIEW ivm_upgrade_m WITH (incremental_view_maintenance) AS
   SELECT k, count(*), sum(v) FROM ivm_upgrade GROUP BY k;
+-- Count-only views own their key index, including NULL groups.
+CREATE TABLE ivm_count_key (k int, v text);
+INSERT INTO ivm_count_key VALUES (1, 'a'), (1, 'b'), (NULL, 'c');
+CREATE MATERIALIZED VIEW ivm_count_key_m WITH (incremental_view_maintenance) AS
+  SELECT k, count(*) AS n, count(*) AS n2 FROM ivm_count_key GROUP BY k;
+SELECT i.indisunique, i.indnullsnotdistinct, i.indisvalid,
+       d.deptype
+  FROM pg_matview_ivm m JOIN pg_index i ON i.indexrelid = m.ivmkeyidx
+  JOIN pg_depend d ON d.classid = 'pg_class'::regclass
+    AND d.objid = m.ivmkeyidx AND d.refobjid = m.ivmrelid AND d.deptype = 'i'
+  WHERE m.ivmrelid = 'ivm_count_key_m'::regclass;
+ indisunique | indnullsnotdistinct | indisvalid | deptype 
+-------------+---------------------+------------+---------
+ t           | t                   | t          | i
+(1 row)
+
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM ivm_count_key_m WHERE k = 1;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Index Scan using ivm_count_key_m_ivm_key on ivm_count_key_m
+   Index Cond: (k = 1)
+(2 rows)
+
+SELECT * FROM ivm_count_key_m WHERE k = 1;
+ k | n | n2 
+---+---+----
+ 1 | 2 |  2
+(1 row)
+
+SELECT * FROM ivm_count_key_m WHERE k IS NULL;
+ k | n | n2 
+---+---+----
+   | 1 |  1
+(1 row)
+
+RESET enable_seqscan;
+DROP INDEX ivm_count_key_m_ivm_key;
+ERROR:  cannot drop index ivm_count_key_m_ivm_key because materialized view ivm_count_key_m requires it
+HINT:  You can drop materialized view ivm_count_key_m instead.
+DROP INDEX ivm_count_key_m_ivm_key CASCADE;
+ERROR:  cannot drop index ivm_count_key_m_ivm_key because materialized view ivm_count_key_m requires it
+HINT:  You can drop materialized view ivm_count_key_m instead.
+REINDEX INDEX CONCURRENTLY ivm_count_key_m_ivm_key;
+REINDEX TABLE CONCURRENTLY ivm_count_key_m;
+REINDEX INDEX ivm_count_key_m_ivm_key;
+REFRESH MATERIALIZED VIEW CONCURRENTLY ivm_count_key_m;
+SELECT * FROM ivm_count_key_m ORDER BY k;
+ k | n | n2 
+---+---+----
+ 1 | 2 |  2
+   | 1 |  1
+(2 rows)
+
+REFRESH MATERIALIZED VIEW ivm_count_key_m WITH NO DATA;
+REFRESH MATERIALIZED VIEW ivm_count_key_m;
+SELECT * FROM ivm_count_key_m ORDER BY k;
+ k | n | n2 
+---+---+----
+ 1 | 2 |  2
+   | 1 |  1
+(2 rows)
+
+-- Keep renamed and tuned index metadata for the upgrade test.
+ALTER INDEX ivm_count_key_m_ivm_key RENAME TO ivm_count_owned_renamed;
+ALTER INDEX ivm_count_owned_renamed SET (fillfactor = 75);
+ALTER MATERIALIZED VIEW ivm_count_key_m ALTER COLUMN k SET STATISTICS 150;
+COMMENT ON INDEX ivm_count_owned_renamed IS 'owned key index';
+-- Unbounded keys and excessive key counts retain the old accepted shape.
+CREATE TABLE ivm_count_text (k text);
+INSERT INTO ivm_count_text VALUES (repeat('x', 10000));
+CREATE MATERIALIZED VIEW ivm_count_text_m WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) FROM ivm_count_text GROUP BY k;
+SELECT ivmkeyidx = 0 AS recomputes FROM pg_matview_ivm
+ WHERE ivmrelid = 'ivm_count_text_m'::regclass;
+ recomputes 
+------------
+ t
+(1 row)
+
+INSERT INTO ivm_count_text VALUES (repeat('x', 10000));
+SELECT length(k), count FROM ivm_count_text_m;
+ length | count 
+--------+-------
+  10000 |     2
+(1 row)
+
+DROP TABLE ivm_count_text CASCADE;
+NOTICE:  drop cascades to materialized view ivm_count_text_m
+-- The restore helper has the same ownership and schema checks as RENAME.
+CREATE ROLE regress_ivm_rename;
+CREATE SCHEMA ivm_rename_schema;
+GRANT USAGE ON SCHEMA ivm_rename_schema TO regress_ivm_rename;
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'ivm_count_owned_renamed');
+ pg_restore_matview_ivm_index 
+------------------------------
+ 
+(1 row)
+
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', '');
+ERROR:  index name must contain between 1 and 63 bytes
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', repeat('x', 64));
+ERROR:  index name must contain between 1 and 63 bytes
+SELECT pg_restore_matview_ivm_index('ivm_count_key', 'not_an_index');
+ERROR:  "ivm_count_key" is not a materialized view
+SELECT pg_restore_matview_ivm_index('ivm_upgrade_m', 'no_owned_index');
+ERROR:  materialized view "ivm_upgrade_m" has no incremental maintenance index
+SELECT pg_restore_matview_ivm_index(0, 'missing_view');
+ERROR:  could not open relation with OID 0
+CREATE MATERIALIZED VIEW ivm_plain AS SELECT 1 AS k;
+SELECT pg_restore_matview_ivm_index('ivm_plain', 'ordinary_view');
+ERROR:  materialized view "ivm_plain" has no incremental maintenance index
+DROP MATERIALIZED VIEW ivm_plain;
+SET ROLE regress_ivm_rename;
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'not_yours');
+ERROR:  must be owner of materialized view ivm_count_key_m
+RESET ROLE;
+ALTER MATERIALIZED VIEW ivm_count_key_m OWNER TO regress_ivm_rename;
+ALTER MATERIALIZED VIEW ivm_count_key_m SET SCHEMA ivm_rename_schema;
+SET ROLE regress_ivm_rename;
+SELECT pg_restore_matview_ivm_index('ivm_rename_schema.ivm_count_key_m', 'no_schema_create');
+ERROR:  permission denied for schema ivm_rename_schema
+RESET ROLE;
+ALTER MATERIALIZED VIEW ivm_rename_schema.ivm_count_key_m SET SCHEMA public;
+DROP SCHEMA ivm_rename_schema;
+GRANT CREATE ON SCHEMA public TO regress_ivm_rename;
+SET ROLE regress_ivm_rename;
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'quote"; SELECT 1; --');
+ pg_restore_matview_ivm_index 
+------------------------------
+ 
+(1 row)
+
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'ivm_count_owned_renamed');
+ pg_restore_matview_ivm_index 
+------------------------------
+ 
+(1 row)
+
+BEGIN READ ONLY;
+SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'read_only');
+ERROR:  cannot execute pg_restore_matview_ivm_index() in a read-only transaction
+ROLLBACK;
+RESET ROLE;
+ALTER MATERIALIZED VIEW ivm_count_key_m OWNER TO CURRENT_USER;
+REVOKE CREATE ON SCHEMA public FROM regress_ivm_rename;
+DROP ROLE regress_ivm_rename;
+-- The maximum supported index key count is inclusive; wider keys recompute.
+SELECT format('CREATE TABLE ivm_key_limit (%s)',
+ string_agg(format('k%s int', i), ', ')) FROM generate_series(1, 33) i \gexec
+CREATE TABLE ivm_key_limit (k1 int, k2 int, k3 int, k4 int, k5 int, k6 int, k7 int, k8 int, k9 int, k10 int, k11 int, k12 int, k13 int, k14 int, k15 int, k16 int, k17 int, k18 int, k19 int, k20 int, k21 int, k22 int, k23 int, k24 int, k25 int, k26 int, k27 int, k28 int, k29 int, k30 int, k31 int, k32 int, k33 int)
+SELECT format('INSERT INTO ivm_key_limit VALUES (%s)',
+ string_agg('1', ', ')) FROM generate_series(1, 33) i \gexec
+INSERT INTO ivm_key_limit VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+SELECT format('CREATE MATERIALIZED VIEW ivm_key_limit_%s '
+ 'WITH (incremental_view_maintenance) AS SELECT %s, count(*) AS n '
+ 'FROM ivm_key_limit GROUP BY %s', n, cols, cols)
+ FROM (SELECT n, string_agg(format('k%s', i), ', ') AS cols
+ FROM generate_series(32, 33) n CROSS JOIN LATERAL generate_series(1, n) i
+ GROUP BY n) s ORDER BY n \gexec
+CREATE MATERIALIZED VIEW ivm_key_limit_32 WITH (incremental_view_maintenance) AS SELECT k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, k32, count(*) AS n FROM ivm_key_limit GROUP BY k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, k32
+CREATE MATERIALIZED VIEW ivm_key_limit_33 WITH (incremental_view_maintenance) AS SELECT k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, k32, k33, count(*) AS n FROM ivm_key_limit GROUP BY k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, k32, k33
+SELECT ivmrelid::regclass, ivmkeyidx <> 0 AS indexed FROM pg_matview_ivm
+ WHERE ivmrelid IN ('ivm_key_limit_32'::regclass, 'ivm_key_limit_33'::regclass)
+ ORDER BY ivmrelid::regclass::text;
+     ivmrelid     | indexed 
+------------------+---------
+ ivm_key_limit_32 | t
+ ivm_key_limit_33 | f
+(2 rows)
+
+INSERT INTO ivm_key_limit SELECT * FROM ivm_key_limit;
+SELECT n FROM ivm_key_limit_32;
+ n 
+---
+ 2
+(1 row)
+
+SELECT n FROM ivm_key_limit_33;
+ n 
+---
+ 2
+(1 row)
+
+DROP TABLE ivm_key_limit CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to materialized view ivm_key_limit_32
+drop cascades to materialized view ivm_key_limit_33

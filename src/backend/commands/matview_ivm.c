@@ -25,22 +25,26 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "catalog/binary_upgrade.h"
+#include "catalog/catalog.h"
 #include "catalog/dependency.h"
+#include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am.h"
-#include "access/genam.h"
-#include "catalog/catalog.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_matview_ivm.h"
+#include "catalog/pg_namespace_d.h"
 #include "commands/defrem.h"
 #include "commands/matview_ivm.h"
+#include "commands/tablecmds.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -66,7 +70,8 @@ static IvmProgram *build_program(Query *query, Oid baserel);
 static IvmAgg *build_agg(Aggref *aggref, bool *recomputes);
 static Oid	get_agg_sortop(Oid aggfnoid);
 static void check_group_key_type(Oid baserel, AttrNumber attno);
-static void store_program(Oid matviewOid, IvmProgram *program);
+static void store_program(Oid matviewOid, IvmProgram *program, Oid keyindex);
+static Oid	create_key_index(Oid matviewOid, IvmProgram *program);
 static void set_relhasivm(Oid relid);
 
 
@@ -126,7 +131,7 @@ CompileIncrementalMatView(Oid matviewOid, Query *viewQuery)
 
 	program = build_program(query, baserel);
 
-	store_program(matviewOid, program);
+	store_program(matviewOid, program, create_key_index(matviewOid, program));
 
 	/*
 	 * The program refers only to objects the view's _RETURN rule depends on
@@ -631,7 +636,7 @@ check_group_key_type(Oid baserel, AttrNumber attno)
  * Insert the pg_matview_ivm row of a new view.
  */
 static void
-store_program(Oid matviewOid, IvmProgram *program)
+store_program(Oid matviewOid, IvmProgram *program, Oid keyindex)
 {
 	Relation	rel;
 	HeapTuple	tuple;
@@ -652,6 +657,7 @@ store_program(Oid matviewOid, IvmProgram *program)
 #endif
 
 	values[Anum_pg_matview_ivm_ivmrelid - 1] = ObjectIdGetDatum(matviewOid);
+	values[Anum_pg_matview_ivm_ivmkeyidx - 1] = ObjectIdGetDatum(keyindex);
 	values[Anum_pg_matview_ivm_ivmclass - 1] = Int16GetDatum(program->ivmclass);
 	values[Anum_pg_matview_ivm_ivmbaserels - 1] =
 		PointerGetDatum(buildoidvector(&program->baserel, 1));
@@ -767,4 +773,175 @@ RemoveMatViewIvmEntry(Oid matviewOid)
 	CatalogTupleDelete(rel, &tuple->t_self);
 	ReleaseSysCache(tuple);
 	table_close(rel, RowExclusiveLock);
+}
+
+/* Return an index description only when fixed-width keys and counts suffice. */
+static IndexInfo *
+count_key_info(Relation rel, IvmProgram *program)
+{
+	int			nkeys = list_length(program->groupcols);
+	int			width = 0;
+	ListCell   *lc;
+	IndexInfo  *info;
+
+	if (nkeys == 0 || nkeys > INDEX_MAX_KEYS || program->aggs == NIL)
+		return NULL;
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+
+		if (agg->aggfnoid != F_COUNT_ || agg->arg != NULL)
+			return NULL;
+	}
+
+	info = makeIndexInfo(nkeys, nkeys, BTREE_AM_OID, NIL, NIL,
+						 true, true, true, false, false, false);
+	for (int key = 1; key <= nkeys; key++)
+	{
+		int			col = 0;
+		ListCell   *vc;
+		Form_pg_attribute att;
+
+		foreach(vc, program->viewcols)
+		{
+			col++;
+			if (lfirst_int(vc) == key)
+				break;
+		}
+		Assert(vc != NULL);
+		att = TupleDescAttr(RelationGetDescr(rel), col - 1);
+		/* A future input must not exceed btree's index tuple size limit. */
+		if (att->attlen <= 0 ||
+			(width += MAXALIGN(att->attlen)) > (BLCKSZ / 8))
+			return NULL;
+		info->ii_IndexAttrNumbers[key - 1] = col;
+	}
+	return info;
+}
+
+/*
+ * Build the owned index only when visible count outputs suffice as state.
+ * Other accepted queries retain recomputation and its existing type limits.
+ */
+static Oid
+create_key_index(Oid matviewOid, IvmProgram *program)
+{
+	Relation	rel;
+	IndexInfo  *info;
+	List	   *names = NIL;
+	Oid			collations[INDEX_MAX_KEYS];
+	Oid			opclasses[INDEX_MAX_KEYS];
+	int16		options[INDEX_MAX_KEYS] = {0};
+	Oid			indexoid;
+	Oid			tablespace;
+	ObjectAddress indexaddr;
+	ObjectAddress viewaddr;
+	char	   *name;
+
+	rel = table_open(matviewOid, NoLock);
+	info = count_key_info(rel, program);
+	if (info == NULL)
+	{
+		table_close(rel, NoLock);
+		return InvalidOid;
+	}
+	for (int i = 0; i < info->ii_NumIndexKeyAttrs; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel),
+											  info->ii_IndexAttrNumbers[i] - 1);
+
+		collations[i] = att->attcollation;
+		opclasses[i] = GetDefaultOpClass(att->atttypid, BTREE_AM_OID);
+		names = lappend(names, pstrdup(NameStr(att->attname)));
+	}
+	name = ChooseRelationName(RelationGetRelationName(rel), NULL, "ivm_key",
+							  RelationGetNamespace(rel), false);
+	tablespace = rel->rd_rel->reltablespace;
+	if (IsBinaryUpgrade)
+	{
+		if (!OidIsValid(binary_upgrade_next_ivm_index_oid) ||
+			!RelFileNumberIsValid(binary_upgrade_next_ivm_index_relfilenumber))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("incremental view index identity not set in binary upgrade mode")));
+
+		/*
+		 * TOAST has consumed its slots; index_create must still create
+		 * storage.
+		 */
+		binary_upgrade_next_index_pg_class_oid = binary_upgrade_next_ivm_index_oid;
+		binary_upgrade_next_index_pg_class_relfilenumber =
+			binary_upgrade_next_ivm_index_relfilenumber;
+		tablespace = binary_upgrade_next_ivm_index_tablespace;
+		binary_upgrade_next_ivm_index_oid = InvalidOid;
+		binary_upgrade_next_ivm_index_relfilenumber = InvalidRelFileNumber;
+		binary_upgrade_next_ivm_index_tablespace = InvalidOid;
+	}
+	indexoid = index_create(rel, name, InvalidOid, InvalidOid, InvalidOid,
+							InvalidRelFileNumber, info, names, BTREE_AM_OID, tablespace,
+							collations, opclasses, NULL, options, NULL, (Datum) 0,
+							0, 0, false, true, NULL);
+	ObjectAddressSet(indexaddr, RelationRelationId, indexoid);
+	ObjectAddressSet(viewaddr, RelationRelationId, matviewOid);
+	recordDependencyOn(&indexaddr, &viewaddr, DEPENDENCY_INTERNAL);
+	table_close(rel, NoLock);
+	return indexoid;
+}
+
+/*
+ * Restore the name of the index that CREATE MATERIALIZED VIEW made for us.
+ * Only the view's owner may rename that index, with the usual schema privilege.
+ */
+Datum
+pg_restore_matview_ivm_index(PG_FUNCTION_ARGS)
+{
+	Oid			viewoid = PG_GETARG_OID(0);
+	text	   *newname = PG_GETARG_TEXT_PP(1);
+	char	   *name;
+	Relation	viewrel;
+	Relation	indexrel;
+	HeapTuple	tuple;
+	Oid			indexoid = InvalidOid;
+	AclResult	aclresult;
+
+	PreventCommandIfReadOnly("pg_restore_matview_ivm_index()");
+	PreventCommandIfParallelMode("pg_restore_matview_ivm_index()");
+	if (VARSIZE_ANY_EXHDR(newname) == 0 || VARSIZE_ANY_EXHDR(newname) >= NAMEDATALEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("index name must contain between 1 and %d bytes", NAMEDATALEN - 1)));
+	name = text_to_cstring(newname);
+
+	/* Exclude concurrent reindex swaps before reading the catalog pointer. */
+	viewrel = table_open(viewoid, ShareUpdateExclusiveLock);
+	if (viewrel->rd_rel->relkind != RELKIND_MATVIEW)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a materialized view", RelationGetRelationName(viewrel))));
+	if (!object_ownercheck(RelationRelationId, viewoid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_MATVIEW, RelationGetRelationName(viewrel));
+	aclresult = object_aclcheck(NamespaceRelationId, RelationGetNamespace(viewrel),
+								GetUserId(), ACL_CREATE);
+	if (aclresult != ACLCHECK_OK)
+		aclcheck_error(aclresult, OBJECT_SCHEMA,
+					   get_namespace_name(RelationGetNamespace(viewrel)));
+
+	tuple = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(viewoid));
+	if (HeapTupleIsValid(tuple))
+	{
+		indexoid = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmkeyidx;
+		ReleaseSysCache(tuple);
+	}
+	if (!OidIsValid(indexoid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("materialized view \"%s\" has no incremental maintenance index",
+						RelationGetRelationName(viewrel))));
+	indexrel = index_open(indexoid, ShareUpdateExclusiveLock);
+	Assert(indexrel->rd_index->indrelid == viewoid);
+	if (strcmp(RelationGetRelationName(indexrel), name) != 0)
+		RenameRelationInternal(indexoid, name, false, true);
+	index_close(indexrel, NoLock);
+	table_close(viewrel, NoLock);
+	PG_RETURN_VOID();
 }
