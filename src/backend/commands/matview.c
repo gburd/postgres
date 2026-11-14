@@ -65,6 +65,7 @@ static void transientrel_shutdown(DestReceiver *self);
 static void transientrel_destroy(DestReceiver *self);
 static uint64 refresh_matview_datafill(DestReceiver *dest, Query *query,
 									   const char *queryString, bool is_create);
+static int	execute_repair_query(const char *query, Oid matviewOid);
 static void refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 								   int save_sec_context);
 static void refresh_by_state_diff(Relation matviewRel, Relation tempRel, Oid diffOid);
@@ -313,6 +314,8 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 	 * has not been scribbled on by the planner.
 	 */
 	dataQuery = linitial_node(Query, actions);
+	if (!is_create && !skipData && IsIncrementalMatView(matviewOid))
+		IvmRecompile(matviewRel, dataQuery);
 
 	/*
 	 * Check for active uses of the relation in the current transaction, such
@@ -401,7 +404,11 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 	}
 
 	if (IsIncrementalMatView(matviewOid))
+	{
+		if (!skipData)
+			IvmSetStale(matviewOid, false);
 		IvmRememberPopulation(matviewOid);
+	}
 	table_close(matviewRel, NoLock);
 
 	/* Roll back any GUC changes */
@@ -903,7 +910,7 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 							   "ORDER BY tid");
 
 	/* Populate the temporary "diff" table. */
-	if (SPI_exec(querybuf.data, 0) != SPI_OK_INSERT)
+	if (execute_repair_query(querybuf.data, matviewOid) != SPI_OK_INSERT)
 		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
 	/*
@@ -932,7 +939,7 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 						 "WHERE diff.tid IS NOT NULL "
 						 "AND diff.newdata IS NULL)",
 						 matviewname, diffname);
-		if (SPI_exec(querybuf.data, 0) != SPI_OK_DELETE)
+		if (execute_repair_query(querybuf.data, matviewOid) != SPI_OK_DELETE)
 			elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
 		/* Inserts go last. */
@@ -1147,4 +1154,39 @@ CloseMatViewIncrementalMaintenance(void)
 {
 	matview_maintenance_depth--;
 	Assert(matview_maintenance_depth >= 0);
+}
+
+/* Grant only the diff executor access to its old target rows, not nested SPI. */
+static int
+execute_repair_query(const char *query, Oid matviewOid)
+{
+	SPIPlanPtr	plan = SPI_prepare(query, 0, NULL);
+	Oid			saved = ivm_repair_target;
+	PlannedStmt *saved_plan = ivm_repair_plan;
+	CachedPlan *cached;
+	int			result;
+
+	if (plan == NULL)
+		elog(ERROR, "could not prepare materialized view repair query");
+	cached = SPI_plan_get_cached_plan(plan);
+	Assert(cached != NULL && list_length(cached->stmt_list) == 1);
+	PG_TRY();
+	{
+		ivm_repair_plan = linitial_node(PlannedStmt, cached->stmt_list);
+		ivm_repair_target = matviewOid;
+		result = SPI_execute_plan(plan, NULL, NULL, false, 0);
+		ivm_repair_target = saved;
+		ivm_repair_plan = saved_plan;
+	}
+	PG_CATCH();
+	{
+		ivm_repair_target = saved;
+		ivm_repair_plan = saved_plan;
+		ReleaseCachedPlan(cached, NULL);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	ReleaseCachedPlan(cached, NULL);
+	SPI_freeplan(plan);
+	return result;
 }

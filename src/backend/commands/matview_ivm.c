@@ -4,9 +4,9 @@
  *	  incremental maintenance of materialized views
  *
  * A materialized view created WITH (incremental_view_maintenance) is
- * compiled once, when it is created: its query is checked against what
- * incremental maintenance supports, and a maintenance program (an
- * IvmProgram node) is stored in pg_matview_ivm.  Later stages read that
+ * compiled when it is created or refreshed: its query is checked against
+ * what incremental maintenance supports, and a maintenance program (an
+ * IvmProgram node) is stored in pg_matview_ivm.  Maintenance reads that
  * program instead of analysing the query again.
  *
  * Supported so far: a single plain table, an optional WHERE clause, GROUP
@@ -43,6 +43,10 @@
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_operator_d.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_rewrite.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_matview_ivm.h"
 #include "catalog/pg_namespace_d.h"
@@ -65,16 +69,22 @@
 #include "utils/regproc.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/snapmgr.h"
 
+
+Oid			ivm_repair_target = InvalidOid;
+PlannedStmt *ivm_repair_plan = NULL;
 
 static Query *rewrite_view_query(Query *viewQuery);
 static bool relation_has_row_security(Oid relid);
-static Oid	check_view_query(Query *query);
+static Oid	check_view_query(Query *query, bool stale);
+static List *lock_view_functions(Oid matviewOid);
+static void check_function_volatility(List *objects, bool stale);
 static IvmProgram *build_program(Query *query, Oid baserel);
 static IvmAgg *build_agg(Aggref *aggref, bool *recomputes);
 static Oid	get_agg_sortop(Oid aggfnoid);
 static void check_group_key_type(Oid baserel, AttrNumber attno);
-static void store_program(Oid matviewOid, IvmProgram *program, Oid keyindex);
+static void store_program(Oid matviewOid, IvmProgram *program, Oid keyindex, bool stale);
 static Oid	create_key_index(Oid matviewOid, IvmProgram *program);
 static void set_relhasivm(Oid relid);
 static void install_aggregate_state(Oid matviewOid, IvmProgram *program);
@@ -99,15 +109,16 @@ static void install_aggregate_state(Oid matviewOid, IvmProgram *program);
  * rule.  Called while the view is being created, before it is populated.
  */
 void
-CompileIncrementalMatView(Oid matviewOid, Query *viewQuery)
+CompileIncrementalMatView(Oid matviewOid, Query *viewQuery, bool stale)
 {
 	Query	   *query;
 	Oid			baserel;
 	IvmProgram *program;
 	AclResult	aclresult;
+	List	   *functions = lock_view_functions(matviewOid);
 
 	query = rewrite_view_query(viewQuery);
-	baserel = check_view_query(query);
+	baserel = check_view_query(query, stale);
 
 	/*
 	 * Maintenance will run inside other users' transactions on the base
@@ -135,9 +146,10 @@ CompileIncrementalMatView(Oid matviewOid, Query *viewQuery)
 	LockRelationOid(baserel, ShareRowExclusiveLock);
 
 	program = build_program(query, baserel);
+	check_function_volatility(functions, stale);
 	install_aggregate_state(matviewOid, program);
 
-	store_program(matviewOid, program, create_key_index(matviewOid, program));
+	store_program(matviewOid, program, create_key_index(matviewOid, program), stale);
 
 	/*
 	 * The program refers only to objects the view's _RETURN rule depends on
@@ -174,7 +186,7 @@ rewrite_view_query(Query *viewQuery)
  * return its base relation.
  */
 static Oid
-check_view_query(Query *query)
+check_view_query(Query *query, bool stale)
 {
 	Oid			baserel = InvalidOid;
 	int			nrels = 0;
@@ -288,7 +300,7 @@ check_view_query(Query *query)
 		!IsA(linitial(query->jointree->fromlist), RangeTblRef))
 		ivm_unsupported("Incremental maintenance requires exactly one base table.");
 
-	if (contain_mutable_functions((Node *) query))
+	if (!stale && contain_mutable_functions((Node *) query))
 		ivm_unsupported("Functions in an incrementally maintained materialized view must be immutable.");
 
 	return baserel;
@@ -678,7 +690,7 @@ check_group_key_type(Oid baserel, AttrNumber attno)
  * Insert the pg_matview_ivm row of a new view.
  */
 static void
-store_program(Oid matviewOid, IvmProgram *program, Oid keyindex)
+store_program(Oid matviewOid, IvmProgram *program, Oid keyindex, bool stale)
 {
 	Relation	rel;
 	HeapTuple	tuple;
@@ -701,6 +713,7 @@ store_program(Oid matviewOid, IvmProgram *program, Oid keyindex)
 	values[Anum_pg_matview_ivm_ivmrelid - 1] = ObjectIdGetDatum(matviewOid);
 	values[Anum_pg_matview_ivm_ivmkeyidx - 1] = ObjectIdGetDatum(keyindex);
 	values[Anum_pg_matview_ivm_ivmclass - 1] = Int16GetDatum(program->ivmclass);
+	values[Anum_pg_matview_ivm_ivmstale - 1] = BoolGetDatum(stale);
 	values[Anum_pg_matview_ivm_ivmbaserels - 1] =
 		PointerGetDatum(buildoidvector(&program->baserel, 1));
 	values[Anum_pg_matview_ivm_ivmprogram - 1] =
@@ -708,7 +721,17 @@ store_program(Oid matviewOid, IvmProgram *program, Oid keyindex)
 
 	rel = table_open(MatViewIvmRelationId, RowExclusiveLock);
 	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
-	CatalogTupleInsert(rel, tuple);
+	{
+		HeapTuple	old = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(matviewOid));
+
+		if (HeapTupleIsValid(old))
+		{
+			CatalogTupleUpdate(rel, &old->t_self, tuple);
+			ReleaseSysCache(old);
+		}
+		else
+			CatalogTupleInsert(rel, tuple);
+	}
 	heap_freetuple(tuple);
 	table_close(rel, RowExclusiveLock);
 
@@ -1098,4 +1121,267 @@ pg_restore_matview_ivm_index(PG_FUNCTION_ARGS)
 	index_close(indexrel, NoLock);
 	table_close(viewrel, NoLock);
 	PG_RETURN_VOID();
+}
+
+/* Walk only recorded callable dependencies, not opaque procedural bodies. */
+static List *
+callable_dependencies(Oid classid, Oid objectid, bool reverse)
+{
+	List	   *objects = NIL;
+	ListCell   *lc;
+	ObjectAddresses *seen = new_object_addresses();
+	ObjectAddress *first = palloc_object(ObjectAddress);
+	Relation	dep = table_open(DependRelationId, AccessShareLock);
+
+	ObjectAddressSet(*first, classid, objectid);
+	objects = lappend(objects, first);
+	add_exact_object_address(first, seen);
+	foreach(lc, objects)
+	{
+		ObjectAddress *object = lfirst(lc);
+		SysScanDesc scan;
+		ScanKeyData keys[2];
+		HeapTuple	tuple;
+
+		if (!reverse && object->classId == ProcedureRelationId)
+		{
+			if (!ConditionalLockDatabaseObject(ProcedureRelationId, object->objectId,
+											   0, AccessShareLock))
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("function used by incremental view is being changed"),
+						 errhint("Retry the transaction.")));
+			AcceptInvalidationMessages();
+		}
+		ScanKeyInit(&keys[0], reverse ? Anum_pg_depend_refclassid : Anum_pg_depend_classid,
+					BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(object->classId));
+		ScanKeyInit(&keys[1], reverse ? Anum_pg_depend_refobjid : Anum_pg_depend_objid,
+					BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(object->objectId));
+		scan = systable_beginscan(dep,
+								  reverse ? DependReferenceIndexId : DependDependerIndexId,
+								  true, NULL, 2, keys);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			Form_pg_depend form = (Form_pg_depend) GETSTRUCT(tuple);
+			ObjectAddress next;
+			ObjectAddress *copy;
+
+			ObjectAddressSet(next, reverse ? form->classid : form->refclassid,
+							 reverse ? form->objid : form->refobjid);
+			if (next.classId != ProcedureRelationId &&
+				next.classId != OperatorRelationId &&
+				!(reverse && next.classId == RewriteRelationId))
+				continue;
+			if (object_address_present(&next, seen))
+				continue;
+			add_exact_object_address(&next, seen);
+			copy = palloc_object(ObjectAddress);
+			*copy = next;
+			objects = lappend(objects, copy);
+		}
+		systable_endscan(scan);
+	}
+	table_close(dep, AccessShareLock);
+	free_object_addresses(seen);
+	return objects;
+}
+
+/* Lock every recorded function before checking its current definition. */
+static List *
+lock_view_functions(Oid matviewOid)
+{
+	Relation	rel = table_open(matviewOid, NoLock);
+	Oid			ruleid = rel->rd_rules->rules[0]->ruleId;
+
+	table_close(rel, NoLock);
+	return callable_dependencies(RewriteRelationId, ruleid, false);
+}
+
+/* Check recorded callees too: a wrapper's IMMUTABLE flag does not certify them. */
+static void
+check_function_volatility(List *objects, bool stale)
+{
+	ListCell   *lc;
+
+	if (!stale)
+	{
+		foreach(lc, objects)
+		{
+			ObjectAddress *object = lfirst(lc);
+
+			if (object->classId == ProcedureRelationId &&
+				func_volatile(object->objectId) != PROVOLATILE_IMMUTABLE)
+				ivm_unsupported("Functions in an incrementally maintained materialized view must be immutable.");
+		}
+	}
+	list_free_deep(objects);
+}
+
+/* Replacement owns the function lock before inspecting the dependency graph. */
+void
+IvmInvalidateFunction(Oid functionOid)
+{
+	List	   *objects;
+	List	   *views = NIL;
+	ListCell   *lc;
+
+	AcceptInvalidationMessages();
+	objects = callable_dependencies(ProcedureRelationId, functionOid, true);
+	foreach(lc, objects)
+	{
+		ObjectAddress *object = lfirst(lc);
+		HeapTuple	tuple;
+		Oid			viewoid;
+
+		if (object->classId != RewriteRelationId)
+			continue;
+		{
+			Relation	rules = table_open(RewriteRelationId, AccessShareLock);
+			ScanKeyData key;
+			SysScanDesc scan;
+
+			ScanKeyInit(&key, Anum_pg_rewrite_oid, BTEqualStrategyNumber,
+						F_OIDEQ, ObjectIdGetDatum(object->objectId));
+			scan = systable_beginscan(rules, RewriteOidIndexId, true, NULL, 1, &key);
+			tuple = systable_getnext(scan);
+			viewoid = HeapTupleIsValid(tuple) ?
+				((Form_pg_rewrite) GETSTRUCT(tuple))->ev_class : InvalidOid;
+			systable_endscan(scan);
+			table_close(rules, AccessShareLock);
+		}
+		if (IsIncrementalMatView(viewoid))
+			views = list_append_unique_oid(views, viewoid);
+	}
+	list_sort(views, list_oid_cmp);
+	foreach(lc, views)
+	{
+		Oid			viewoid = lfirst_oid(lc);
+
+		/* CREATE and REFRESH already own relation locks, so never wait here. */
+		if (!ConditionalLockRelationOid(viewoid, AccessExclusiveLock))
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("incremental view is in use during function change"),
+					 errhint("Retry the transaction.")));
+		{
+			Relation	view = table_open(viewoid, NoLock);
+
+			CheckTableNotInUse(view, "change function used by incremental view");
+			table_close(view, NoLock);
+		}
+		IvmSetStale(viewoid, true);
+	}
+	list_free(views);
+	list_free_deep(objects);
+}
+
+/* Read the latest committed catalog state while holding the view lock. */
+bool
+IvmIsStale(Oid matviewOid)
+{
+	HeapTuple	tuple = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(matviewOid));
+	bool		stale;
+
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	stale = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmstale;
+	ReleaseSysCache(tuple);
+	return stale;
+}
+
+/* A new tuple certifies population even when the stale flag was already false. */
+void
+IvmSetStale(Oid matviewOid, bool stale)
+{
+	Relation	rel = table_open(MatViewIvmRelationId, RowExclusiveLock);
+	HeapTuple	tuple = SearchSysCacheCopy1(MATVIEWIVMRELID, ObjectIdGetDatum(matviewOid));
+
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for incremental view %u", matviewOid);
+	((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmstale = stale;
+	CatalogTupleUpdate(rel, &tuple->t_self, tuple);
+	heap_freetuple(tuple);
+	table_close(rel, RowExclusiveLock);
+	CacheInvalidateRelcacheByRelid(matviewOid);
+	CommandCounterIncrement();
+}
+
+/* Recompile without changing hidden attribute numbers or owned index identity. */
+void
+IvmRecompile(Relation matview, Query *viewQuery)
+{
+	Oid			viewoid = RelationGetRelid(matview);
+	HeapTuple	tuple;
+	IvmProgram *old;
+	IvmProgram *program;
+	Query	   *query;
+	ListCell   *lc;
+	ListCell   *oc;
+	Oid			keyindex;
+	bool		stale;
+	Datum		programdatum;
+	List	   *functions = lock_view_functions(viewoid);
+
+	query = rewrite_view_query(viewQuery);
+	program = build_program(query, check_view_query(query, false));
+	check_function_volatility(functions, false);
+	tuple = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(viewoid));
+	programdatum = SysCacheGetAttrNotNull(MATVIEWIVMRELID, tuple,
+										  Anum_pg_matview_ivm_ivmprogram);
+	old = castNode(IvmProgram, stringToNode(TextDatumGetCString(programdatum)));
+	keyindex = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmkeyidx;
+	stale = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmstale;
+	ReleaseSysCache(tuple);
+	if (old->baserel != program->baserel ||
+		!equal(old->groupcols, program->groupcols) ||
+		!equal(old->viewcols, program->viewcols) ||
+		list_length(old->aggs) != list_length(program->aggs))
+		ivm_unsupported("The stored aggregate layout has changed.");
+	program->cardinality = old->cardinality;
+	forboth(lc, program->aggs, oc, old->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+		IvmAgg	   *oldagg = lfirst_node(IvmAgg, oc);
+
+		if (agg->aggfnoid != oldagg->aggfnoid || agg->statetype != oldagg->statetype ||
+			agg->aggtype != oldagg->aggtype)
+			ivm_unsupported("The stored aggregate layout has changed.");
+		agg->statecol = oldagg->statecol;
+		agg->countcol = oldagg->countcol;
+	}
+	store_program(viewoid, program, keyindex, stale);
+	CommandCounterIncrement();
+}
+
+/*
+ * A fresh catalog row must also belong to the scan's snapshot.  Otherwise an
+ * old snapshot could see pre-replacement rows after a concurrent repair.
+ */
+void
+IvmCheckScannable(Relation matview, Snapshot snapshot)
+{
+	Relation	catalog;
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+	bool		valid;
+
+	if (!RelationIsIncrementalMatView(matview))
+		return;
+	catalog = table_open(MatViewIvmRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_matview_ivm_ivmrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(RelationGetRelid(matview)));
+	scan = systable_beginscan(catalog, MatViewIvmRelidIndexId, true, snapshot, 1, &key);
+	tuple = systable_getnext(scan);
+	valid = HeapTupleIsValid(tuple) &&
+		!((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmstale &&
+		systable_recheck_tuple(scan, tuple);
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	if (!valid)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("incremental materialized view \"%s\" is stale for this snapshot",
+						RelationGetRelationName(matview)),
+				 errhint("Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.")));
 }

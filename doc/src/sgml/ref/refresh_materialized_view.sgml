@@ -113,7 +113,19 @@ REFRESH MATERIALIZED VIEW [ CONCURRENTLY ] <replaceable class="parameter">name</
    so it includes every transaction that maintained the view before it.
    Such a view can therefore be refreshed only in a
    <literal>READ COMMITTED</literal> transaction, unless
-   <literal>WITH NO DATA</literal> is specified.
+   <literal>WITH NO DATA</literal> is specified.  Refreshing with data also
+   recompiles the maintenance program, checks current function definitions,
+   and clears the stale flag only after successful population.  Refreshing
+   without data does not clear that flag.
+  </para>
+
+  <para>
+   An incremental view scan requires the current maintenance catalog row to
+   be visible in the reader's snapshot.  A snapshot taken before refresh can
+   therefore require a retry even after another session has repaired the
+   view.  Catalog metadata changes, such as replacement of the owned index
+   during concurrent reindexing, can also require such a retry.  Ordinary
+   incremental maintenance does not change this catalog row.
   </para>
  </refsect1>
 

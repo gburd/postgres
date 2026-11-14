@@ -37,6 +37,8 @@
  */
 #include "postgres.h"
 
+#include "commands/matview_ivm.h"
+
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -175,6 +177,12 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * Build EState, switch into per-query memory context for startup.
 	 */
 	estate = CreateExecutorState();
+	if (queryDesc->plannedstmt == ivm_repair_plan)
+	{
+		estate->es_ivm_repair_target = ivm_repair_target;
+		ivm_repair_target = InvalidOid;
+		ivm_repair_plan = NULL;
+	}
 	queryDesc->estate = estate;
 
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);

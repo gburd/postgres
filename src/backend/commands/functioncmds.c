@@ -32,6 +32,9 @@
  */
 #include "postgres.h"
 
+#include "commands/matview_ivm.h"
+#include "storage/lmgr.h"
+
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/xact.h"
@@ -1397,6 +1400,7 @@ AlterFunction(ParseState *pstate, AlterFunctionStmt *stmt)
 	funcOid = LookupFuncWithArgs(stmt->objtype, stmt->func, false);
 
 	ObjectAddressSet(address, ProcedureRelationId, funcOid);
+	LockDatabaseObject(ProcedureRelationId, funcOid, 0, AccessExclusiveLock);
 
 	tup = SearchSysCacheCopy1(PROCOID, ObjectIdGetDatum(funcOid));
 	if (!HeapTupleIsValid(tup)) /* should not happen */
@@ -1536,6 +1540,7 @@ AlterFunction(ParseState *pstate, AlterFunctionStmt *stmt)
 	/* DO NOT put more touches of procForm below here; it's now dangling. */
 
 	/* Do the update */
+	IvmInvalidateFunction(funcOid);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
 
 	InvokeObjectPostAlterHook(ProcedureRelationId, funcOid, 0);

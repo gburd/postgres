@@ -751,12 +751,13 @@ maintain_view(IvmViewWork *work)
 	viewrel = lock_view(work, &keyindex);
 
 	/* an unpopulated view is filled by REFRESH, not maintained */
-	if (!RelationIsPopulated(viewrel))
+	if (!RelationIsPopulated(viewrel) || IvmIsStale(work->viewoid))
 	{
 		table_close(viewrel, NoLock);
 		return;
 	}
 
+	work->program = load_program(work->viewoid);
 	baserel = table_open(work->program->baserel, AccessShareLock);
 	basedesc = RelationGetDescr(baserel);
 
@@ -898,7 +899,6 @@ PreCommit_MaintainMatViews(void)
 			IvmViewWork *work = palloc0_object(IvmViewWork);
 
 			work->viewoid = lfirst_oid(vc);
-			work->program = load_program(work->viewoid);
 			work->recompute = ct->recompute || IvmWasPopulated(work->viewoid);
 			work->captured = ct;
 			works = lappend(works, work);

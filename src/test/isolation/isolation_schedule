@@ -144,3 +144,5 @@ test: type-ddl-locking
 test: drop-owned-grant
 test: matview-ivm-count
 test: matview-ivm-state
+
+test: matview-ivm-stale

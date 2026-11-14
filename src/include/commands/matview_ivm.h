@@ -16,8 +16,17 @@
 
 #include "nodes/parsenodes.h"
 #include "utils/relcache.h"
+#include "utils/snapshot.h"
 
-extern void CompileIncrementalMatView(Oid matviewOid, Query *viewQuery);
+extern void CompileIncrementalMatView(Oid matviewOid, Query *viewQuery, bool stale);
+extern void IvmInvalidateFunction(Oid functionOid);
+extern bool IvmIsStale(Oid matviewOid);
+extern void IvmSetStale(Oid matviewOid, bool stale);
+extern void IvmRecompile(Relation matview, Query *viewQuery);
+extern void IvmCheckScannable(Relation matview, Snapshot snapshot);
+extern PGDLLIMPORT Oid ivm_repair_target;
+struct PlannedStmt;
+extern PGDLLIMPORT struct PlannedStmt *ivm_repair_plan;
 extern bool IsIncrementalMatView(Oid matviewOid);
 struct _DestReceiver;
 extern bool IvmHasAggregateState(Oid viewoid);

@@ -566,6 +566,73 @@ if ($has_ivm)
 		'source aggregate has stateful or legacy public-only layout');
 }
 
+# Older development catalogs can have IVM without stale-state support.
+my $has_ivm_stale = $oldnode->safe_psql(
+	'postgres', q{
+	SELECT EXISTS (SELECT FROM pg_attribute
+	 WHERE attrelid = to_regclass('pg_catalog.pg_matview_ivm')
+	 AND attname = 'ivmstale' AND NOT attisdropped)
+}) eq 't';
+my (%stale_identity, %stale_layout, %stale_heap);
+my $stale_status_query = q{
+	SELECT relname, ivmstale, relispopulated
+	FROM pg_class JOIN pg_matview_ivm ON ivmrelid = oid
+	WHERE relname IN ('ivm_stale_immutable', 'ivm_stale_volatile')
+	ORDER BY relname
+};
+if ($has_ivm_stale)
+{
+	$oldnode->safe_psql(
+		'postgres', q{
+		CREATE TABLE ivm_stale_base (k text, v int);
+		INSERT INTO ivm_stale_base VALUES ('one', 2), ('one', 4);
+		CREATE FUNCTION ivm_stale_immutable(int) RETURNS bool
+		 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 0; END$$;
+		CREATE FUNCTION ivm_stale_volatile(int) RETURNS bool
+		 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 0; END$$;
+	});
+	for my $kind ('immutable', 'volatile')
+	{
+		my $view = "ivm_stale_$kind";
+		$oldnode->safe_psql(
+			'postgres', qq{
+			CREATE MATERIALIZED VIEW $view
+			 WITH (incremental_view_maintenance) AS
+			 SELECT k, count(v) AS n, sum(v) AS total, avg(v) AS mean
+			 FROM ivm_stale_base WHERE $view(v) GROUP BY k;
+		});
+		my $identity_query = $ivm_state_identity_query;
+		$identity_query =~ s/ivm_state_upgrade/$view/g;
+		$stale_identity{$kind} =
+		  $oldnode->safe_psql('postgres', $identity_query);
+		my $layout_query = $ivm_state_layout_query;
+		$layout_query =~ s/ivm_state_upgrade/$view/g;
+		$layout_query =~
+		  s/attisdropped/attisdropped, attisinternal, attversion/;
+		$stale_layout{$kind} = $oldnode->safe_psql('postgres', $layout_query);
+		$oldnode->safe_psql('postgres', 'CHECKPOINT');
+		$stale_heap{$kind} = $oldnode->safe_psql(
+			'postgres', qq{
+			SELECT md5(pg_read_binary_file(pg_relation_filepath('$view')))
+		});
+	}
+	$oldnode->safe_psql(
+		'postgres', q{
+		CREATE MATERIALIZED VIEW ivm_stale_dependent AS
+		 SELECT * FROM ivm_stale_volatile;
+	});
+	$oldnode->safe_psql(
+		'postgres', q{
+		CREATE OR REPLACE FUNCTION ivm_stale_immutable(int) RETURNS bool
+		 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 2; END$$;
+		CREATE OR REPLACE FUNCTION ivm_stale_volatile(int) RETURNS bool
+		 LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE EXCEPTION 'stale predicate ran'; END$$;
+	});
+	is( $oldnode->safe_psql('postgres', $stale_status_query),
+		"ivm_stale_immutable|t|t\nivm_stale_volatile|t|t",
+		'upgrade source has populated immutable and volatile stale views');
+}
+
 # Take a dump before performing the upgrade as a base comparison. Note
 # that we need to use pg_dumpall from the new node here.
 my @dump_command = (
@@ -754,6 +821,50 @@ if ($has_ivm)
 		'upgrade preserves internal attributes or legacy public-only shape');
 }
 
+if ($has_ivm_stale)
+{
+	is( $newnode->safe_psql('postgres', $stale_status_query),
+		"ivm_stale_immutable|t|t\nivm_stale_volatile|t|t",
+		'upgrade preserves stale and populated flags');
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT relispopulated FROM pg_class
+		WHERE oid = 'ivm_stale_dependent'::regclass
+	}),
+		't',
+		'upgrade preserves ordinary dependent populated flag');
+	is( $newnode->safe_psql(
+			'postgres', 'SELECT total FROM ivm_stale_dependent'),
+		'6',
+		'upgraded ordinary dependent reads its transferred contents');
+	for my $kind ('immutable', 'volatile')
+	{
+		my $view = "ivm_stale_$kind";
+		my $identity_query = $ivm_state_identity_query;
+		$identity_query =~ s/ivm_state_upgrade/$view/g;
+		is( $newnode->safe_psql('postgres', $identity_query),
+			$stale_identity{$kind},
+			"upgrade preserves stale $kind heap, TOAST, and index identities"
+		);
+		my $layout_query = $ivm_state_layout_query;
+		$layout_query =~ s/ivm_state_upgrade/$view/g;
+		$layout_query =~
+		  s/attisdropped/attisdropped, attisinternal, attversion/;
+		is( $newnode->safe_psql('postgres', $layout_query),
+			$stale_layout{$kind},
+			"upgrade preserves stale $kind physical attribute layout and versions"
+		);
+		is( $newnode->safe_psql(
+				'postgres', qq{
+			SELECT md5(pg_read_binary_file(pg_relation_filepath('$view')))
+		}),
+			$stale_heap{$kind},
+			"upgrade copies stale $kind heap contents unchanged");
+		my ($status, $out, $err) = $newnode->psql('postgres', "TABLE $view");
+		isnt($status, 0, "upgraded stale $kind view rejects reads");
+	}
+}
+
 # The 8-byte OID has been carried.
 if (!defined($ENV{oldinstall}))
 {
@@ -845,6 +956,30 @@ if ($has_ivm)
 	}),
 		'2|13|t',
 		'post-refresh write maintains upgraded aggregate');
+}
+
+if ($has_ivm_stale)
+{
+	# A raising predicate makes accidental maintenance observable.
+	$newnode->safe_psql(
+		'postgres', q{
+		INSERT INTO ivm_stale_base VALUES ('one', 9);
+		CREATE OR REPLACE FUNCTION ivm_stale_volatile(int) RETURNS bool
+		 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 2; END$$;
+		REFRESH MATERIALIZED VIEW ivm_stale_volatile;
+		REFRESH MATERIALIZED VIEW ivm_stale_immutable;
+		INSERT INTO ivm_stale_base VALUES ('one', 7);
+	});
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT n, total, mean = 20.0 / 3 FROM ivm_stale_immutable
+		UNION ALL SELECT n, total, mean = 20.0 / 3 FROM ivm_stale_volatile
+	}),
+		"3|20|t\n3|20|t",
+		'repair and next write maintain upgraded stale views');
+	is( $newnode->safe_psql('postgres', $stale_status_query),
+		"ivm_stale_immutable|f|t\nivm_stale_volatile|f|t",
+		'refresh clears upgraded stale state');
 }
 
 done_testing();

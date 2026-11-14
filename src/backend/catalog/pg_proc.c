@@ -14,6 +14,8 @@
  */
 #include "postgres.h"
 
+#include "commands/matview_ivm.h"
+
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/xact.h"
@@ -598,6 +600,7 @@ ProcedureCreate(const char *procedureName,
 
 		/* Okay, do it... */
 		tup = heap_modify_tuple(oldtup, tupDesc, values, nulls, replaces);
+		IvmInvalidateFunction(oldproc->oid);
 		CatalogTupleUpdate(rel, &tup->t_self, tup);
 
 		ReleaseSysCache(oldtup);

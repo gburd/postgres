@@ -1,0 +1,241 @@
+Parsed test spec with 3 sessions
+
+starting permutation: rr replace concurrent read rollback fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step concurrent: REFRESH MATERIALIZED VIEW CONCURRENTLY stale_view;
+step read: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+step rollback: ROLLBACK;
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|1|20
+(1 row)
+
+
+starting permutation: rr replace refresh read rollback fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step refresh: REFRESH MATERIALIZED VIEW stale_view;
+step read: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+step rollback: ROLLBACK;
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|1|20
+(1 row)
+
+
+starting permutation: rr replace concurrent freeze read rollback fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step concurrent: REFRESH MATERIALIZED VIEW CONCURRENTLY stale_view;
+step freeze: VACUUM FREEZE pg_matview_ivm;
+step read: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+step rollback: ROLLBACK;
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|1|20
+(1 row)
+
+
+starting permutation: rr write read rollback fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step write: INSERT INTO stale_base VALUES (1, 30);
+step read: TABLE stale_view;
+k|n| s
+-+-+--
+1|2|30
+(1 row)
+
+step rollback: ROLLBACK;
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|3|60
+(1 row)
+
+
+starting permutation: begin replace refresh fresh commit fresh
+step begin: BEGIN;
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step refresh: REFRESH MATERIALIZED VIEW stale_view;
+step fresh: TABLE stale_view; <waiting ...>
+step commit: COMMIT;
+step fresh: <... completed>
+k|n| s
+-+-+--
+1|1|20
+(1 row)
+
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|1|20
+(1 row)
+
+
+starting permutation: begin replace abort fresh
+step begin: BEGIN;
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step abort: ROLLBACK;
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|2|30
+(1 row)
+
+
+starting permutation: rr read replace rollback replace fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step read: TABLE stale_view;
+k|n| s
+-+-+--
+1|2|30
+(1 row)
+
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+ERROR:  incremental view is in use during function change
+step rollback: ROLLBACK;
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step fresh: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+
+starting permutation: begin create replace2 commit newread drop
+step begin: BEGIN;
+step create: 
+  CREATE MATERIALIZED VIEW stale_new WITH (incremental_view_maintenance) AS
+    SELECT k, count(*) FROM stale_base WHERE stale_keep(v) GROUP BY k;
+
+step replace2: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 15;
+ <waiting ...>
+step commit: COMMIT;
+step replace2: <... completed>
+step newread: TABLE stale_new;
+ERROR:  incremental materialized view "stale_new" is stale for this snapshot
+step drop: DROP MATERIALIZED VIEW stale_new;
+
+starting permutation: begin refresh alter2 commit fresh
+step begin: BEGIN;
+step refresh: REFRESH MATERIALIZED VIEW stale_view;
+step alter2: ALTER FUNCTION stale_keep(int) STRICT; <waiting ...>
+step commit: COMMIT;
+step alter2: <... completed>
+step fresh: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+
+starting permutation: begin replace create commit newread drop fresh
+step begin: BEGIN;
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step create: 
+  CREATE MATERIALIZED VIEW stale_new WITH (incremental_view_maintenance) AS
+    SELECT k, count(*) FROM stale_base WHERE stale_keep(v) GROUP BY k;
+
+step commit: COMMIT;
+step newread: TABLE stale_new;
+k|count
+-+-----
+1|    1
+(1 row)
+
+step drop: DROP MATERIALIZED VIEW stale_new;
+step fresh: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+
+starting permutation: rr reindex read rollback fresh
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step reindex: REINDEX INDEX CONCURRENTLY stale_view_ivm_key; <waiting ...>
+step read: TABLE stale_view;
+k|n| s
+-+-+--
+1|2|30
+(1 row)
+
+step rollback: ROLLBACK;
+step reindex: <... completed>
+step fresh: TABLE stale_view;
+k|n| s
+-+-+--
+1|2|30
+(1 row)
+
+
+starting permutation: begin replace create2 commit newread drop
+step begin: BEGIN;
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step create2: 
+  CREATE MATERIALIZED VIEW stale_new WITH (incremental_view_maintenance) AS
+    SELECT k, count(*) FROM stale_base WHERE stale_keep(v) GROUP BY k;
+ <waiting ...>
+step commit: COMMIT;
+step create2: <... completed>
+step newread: TABLE stale_new;
+k|count
+-+-----
+1|    1
+(1 row)
+
+step drop: DROP MATERIALIZED VIEW stale_new;

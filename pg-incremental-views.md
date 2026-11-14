@@ -55,8 +55,8 @@ also chose a reloption over new syntax.  In the first version it can't
 be changed after CREATE.
 
 The planned catalog `pg_matview_ivm` has one row per incremental view.
-`ivmrelid`, `ivmclass`, `ivmprogram`, `ivmbaserels`, and `ivmkeyidx` are
-implemented; `ivmstateversion` and `ivmstale` remain planned:
+`ivmrelid`, `ivmclass`, `ivmprogram`, `ivmbaserels`, `ivmkeyidx`, and `ivmstale`
+are implemented; `ivmstateversion` remains planned:
 
 | column | contents |
 |---|---|
@@ -643,6 +643,26 @@ allows replacing in place, mark the view stale:
 | new or dropped index on a base table | cached delta plans replanned (relcache invalidation) |
 | pg_upgrade to a different state version | `ivmstale` (section 3) |
 
+Function replacement and ALTER FUNCTION now implement this lifecycle for
+recorded dependencies, including parsed SQL bodies and operator functions.
+Calls hidden in procedural or string-literal bodies and dynamic SQL remain
+untracked.  The other invalidation events in the table remain planned.
+
+A scan requires a non-stale maintenance catalog tuple visible both to its
+snapshot and to the current catalog snapshot.  This prevents old snapshots
+from reading pre-replacement rows after a concurrent refresh clears stale.
+It can conservatively reject older snapshots after a metadata-only catalog
+change.  Ordinary incremental maintenance does not change this certificate.
+
+Dump restores stale definitions with the creation-only option
+`incremental_view_maintenance_stale = true`, together with
+`incremental_view_maintenance = true` and WITH NO DATA.  This relaxes only
+mutable-function admission, preserving structure, privileges, and physical
+layout checks.  Logical restore leaves the view empty and unreadable;
+binary upgrade preserves its stale flag and physical data.  REFRESH with
+data always revalidates current functions and preserves hidden attribute
+numbers and the owned index's identity.
+
 A stale view raises an error on read and is no longer maintained until
 `REFRESH MATERIALIZED VIEW` recompiles and repopulates it.  That is the
 same contract as an unpopulated materialized view
@@ -737,8 +757,8 @@ TOAST, and owned-index identities.  This slice does not complete 3b.
    reads the old materialized result before commit; the north-star
    statement-snapshot contract in section 1 is not yet implemented.
 3. Complete invalidation and recomputation for already accepted queries
-   and each newly admitted shape, including replacement of functions
-   used by the maintenance program.  Then add joins and their cross-term
+   and each newly admitted shape, including function calls without recorded
+   dependencies.  Then add joins and their cross-term
    isolation tests (6 and 7).
 4. Add duplicate/set semantics (8), outer joins and existence tests
    (9), and the stateful query shapes in 10.  Hidden reads (0), RLS,

@@ -2958,8 +2958,8 @@ refreshMatViewData(Archive *fout, const TableDataInfo *tdinfo)
 	TableInfo  *tbinfo = tdinfo->tdtable;
 	PQExpBuffer q;
 
-	/* If the materialized view is not flagged as populated, skip this. */
-	if (!tbinfo->relispopulated)
+	/* Stale contents cannot be reconstructed from the current definition. */
+	if (!tbinfo->relispopulated || tbinfo->ivmstale)
 		return;
 
 	q = createPQExpBuffer();
@@ -3176,6 +3176,8 @@ buildMatViewRefreshDependencies(Archive *fout)
 		Assert(refdobj->objType == DO_TABLE);
 		reftbinfo = (TableInfo *) refdobj;
 		Assert(reftbinfo->relkind == RELKIND_MATVIEW);
+		if (reftbinfo->ivmstale)
+			tbinfo->relispopulated = false;
 		refdobj = (DumpableObject *) reftbinfo->dataObj;
 		if (refdobj == NULL)
 			continue;
@@ -7217,6 +7219,8 @@ getTables(Archive *fout, int *numTables)
 	int			i_relhastriggers;
 	int			i_relpersistence;
 	int			i_relispopulated;
+	int			i_ivmstale;
+	bool		has_ivmstale = false;
 	int			i_relreplident;
 	int			i_relrowsec;
 	int			i_relforcerowsec;
@@ -7235,6 +7239,17 @@ getTables(Archive *fout, int *numTables)
 	int			i_relacl;
 	int			i_acldefault;
 	int			i_ispartition;
+
+	/* Development catalogs can differ without a server version change. */
+	if (fout->remoteVersion >= 200000)
+	{
+		res = ExecuteSqlQueryForSingleRow(fout,
+										  "SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute "
+										  "WHERE attrelid = pg_catalog.to_regclass('pg_catalog.pg_matview_ivm') "
+										  "AND attname = 'ivmstale' AND NOT attisdropped)");
+		has_ivmstale = PQgetvalue(res, 0, 0)[0] == 't';
+		PQclear(res);
+	}
 
 	/*
 	 * Find all the tables and table-like objects.
@@ -7292,6 +7307,13 @@ getTables(Archive *fout, int *numTables)
 
 	appendPQExpBufferStr(query,
 						 "c.relispopulated, ");
+
+	if (has_ivmstale)
+		appendPQExpBufferStr(query,
+							 "EXISTS (SELECT FROM pg_catalog.pg_matview_ivm m "
+							 "WHERE m.ivmrelid = c.oid AND m.ivmstale) AS ivmstale, ");
+	else
+		appendPQExpBufferStr(query, "false AS ivmstale, ");
 
 	appendPQExpBufferStr(query,
 						 "c.relreplident, ");
@@ -7407,6 +7429,7 @@ getTables(Archive *fout, int *numTables)
 	i_relhastriggers = PQfnumber(res, "relhastriggers");
 	i_relpersistence = PQfnumber(res, "relpersistence");
 	i_relispopulated = PQfnumber(res, "relispopulated");
+	i_ivmstale = PQfnumber(res, "ivmstale");
 	i_relreplident = PQfnumber(res, "relreplident");
 	i_relrowsec = PQfnumber(res, "relrowsecurity");
 	i_relforcerowsec = PQfnumber(res, "relforcerowsecurity");
@@ -7485,6 +7508,7 @@ getTables(Archive *fout, int *numTables)
 		tblinfo[i].hastriggers = (strcmp(PQgetvalue(res, i, i_relhastriggers), "t") == 0);
 		tblinfo[i].relpersistence = *(PQgetvalue(res, i, i_relpersistence));
 		tblinfo[i].relispopulated = (strcmp(PQgetvalue(res, i, i_relispopulated), "t") == 0);
+		tblinfo[i].ivmstale = PQgetvalue(res, i, i_ivmstale)[0] == 't';
 		tblinfo[i].relreplident = *(PQgetvalue(res, i, i_relreplident));
 		tblinfo[i].rowsec = (strcmp(PQgetvalue(res, i, i_relrowsec), "t") == 0);
 		tblinfo[i].forcerowsec = (strcmp(PQgetvalue(res, i, i_relforcerowsec), "t") == 0);
@@ -17597,7 +17621,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		}
 
 		if (nonemptyReloptions(tbinfo->reloptions) ||
-			nonemptyReloptions(tbinfo->toast_reloptions))
+			nonemptyReloptions(tbinfo->toast_reloptions) || tbinfo->ivmstale)
 		{
 			bool		addcomma = false;
 
@@ -17613,6 +17637,13 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 					appendPQExpBufferStr(q, ", ");
 				appendReloptionsArrayAH(q, tbinfo->toast_reloptions, "toast.",
 										fout);
+				addcomma = true;
+			}
+			if (tbinfo->ivmstale)
+			{
+				if (addcomma)
+					appendPQExpBufferStr(q, ", ");
+				appendPQExpBufferStr(q, "incremental_view_maintenance_stale=true");
 			}
 			appendPQExpBufferChar(q, ')');
 		}

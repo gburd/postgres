@@ -290,6 +290,181 @@ foreach my $case (@fmt_cases)
 	}
 }
 
+# A stale definition must survive restore even if its predicate is now volatile.
+$node->safe_psql('postgres', 'CREATE DATABASE ivm_stale_source');
+$node->safe_psql(
+	'ivm_stale_source', q{
+	CREATE SCHEMA stale;
+	CREATE TABLE stale.base (k text, v int);
+	INSERT INTO stale.base VALUES ('one', 2), ('one', 4);
+	CREATE FUNCTION stale.keep_volatile(int) RETURNS bool
+	 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 0; END$$;
+	CREATE FUNCTION stale.keep_immutable(int) RETURNS bool
+	 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 0; END$$;
+	CREATE MATERIALIZED VIEW stale.volatile_mv
+	 WITH (incremental_view_maintenance) AS
+	 SELECT k, sum(v) AS total FROM stale.base
+	 WHERE stale.keep_volatile(v) GROUP BY k;
+	CREATE MATERIALIZED VIEW stale.immutable_mv
+	 WITH (incremental_view_maintenance) AS
+	 SELECT k, sum(v) AS total FROM stale.base
+	 WHERE stale.keep_immutable(v) GROUP BY k;
+	CREATE MATERIALIZED VIEW stale.fresh_mv
+	 WITH (incremental_view_maintenance) AS
+	 SELECT k, sum(v) AS total FROM stale.base GROUP BY k;
+	CREATE MATERIALIZED VIEW stale.dependent_mv AS
+	 SELECT * FROM stale.volatile_mv;
+	CREATE OR REPLACE FUNCTION stale.keep_volatile(int) RETURNS bool
+	 LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE EXCEPTION 'stale predicate ran'; END$$;
+	CREATE OR REPLACE FUNCTION stale.keep_immutable(int) RETURNS bool
+	 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 2; END$$;
+});
+my $stale_status = q{
+	SELECT relname, ivmstale, relispopulated
+	FROM pg_class JOIN pg_matview_ivm ON ivmrelid = oid
+	WHERE relnamespace = 'stale'::regnamespace ORDER BY relname
+};
+is( $node->safe_psql('ivm_stale_source', $stale_status),
+	"fresh_mv|f|t\nimmutable_mv|t|t\nvolatile_mv|t|t",
+	'source contains fresh and populated stale materialized views');
+for my $mode ('full', 'schema', 'selective')
+{
+	my $dump = "$backupdir/ivm-stale-$mode.dump";
+	my @dump_options = $mode eq 'schema' ? ('--schema-only') : ();
+	$node->command_ok(
+		[
+			'pg_dump', '-Fc', @dump_options, '-f', $dump,
+			$node->connstr('ivm_stale_source')
+		],
+		"dump stale definitions ($mode)");
+	my $sql = "$backupdir/ivm-stale-$mode.sql";
+	$node->command_ok(
+		[ 'pg_restore', '-f', $sql, $dump ],
+		"render stale archive ($mode)");
+	unlike(
+		slurp_file($sql),
+		qr/REFRESH MATERIALIZED VIEW stale\.(?:immutable_mv|volatile_mv|dependent_mv)/,
+		"stale views have no refresh entry ($mode)");
+	$node->safe_psql('postgres', 'CREATE DATABASE ivm_stale_restored');
+	$node->safe_psql('ivm_stale_restored', 'CREATE SCHEMA stale')
+	  if $mode eq 'selective';
+	my @restore_options = $mode eq 'selective' ? ('--schema=stale') : ();
+	$node->command_ok(
+		[
+			'pg_restore', '--exit-on-error',
+			@restore_options, '-d',
+			$node->connstr('ivm_stale_restored'), $dump
+		],
+		"restore stale definitions ($mode)");
+	is( $node->safe_psql('ivm_stale_restored', $stale_status),
+		($mode eq 'schema' ? 'fresh_mv|f|f' : 'fresh_mv|f|t')
+		  . "\nimmutable_mv|t|f\nvolatile_mv|t|f",
+		"logical restore preserves stale without population ($mode)");
+	is( $node->safe_psql(
+			'ivm_stale_restored', q{
+		SELECT relispopulated FROM pg_class
+		WHERE oid = 'stale.dependent_mv'::regclass
+	}),
+		'f',
+		"dependent ordinary view remains unpopulated ($mode)");
+	$node->safe_psql('ivm_stale_restored',
+		"INSERT INTO stale.base VALUES ('one', 9)");
+	is( $node->safe_psql(
+			'ivm_stale_restored', q{
+		SELECT bool_and(pg_relation_size(ivmrelid) = 0)
+		FROM pg_matview_ivm WHERE ivmstale
+	}),
+		't',
+		"base write leaves stale heaps empty ($mode)");
+	for my $view ('immutable_mv', 'volatile_mv')
+	{
+		my ($status, $out, $err) =
+		  $node->psql('ivm_stale_restored', "TABLE stale.$view");
+		isnt($status, 0, "stale view rejects reads ($mode, $view)");
+	}
+	$node->safe_psql(
+		'ivm_stale_restored', q{
+		CREATE OR REPLACE FUNCTION stale.keep_volatile(int) RETURNS bool
+		 LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 2; END$$;
+		REFRESH MATERIALIZED VIEW stale.volatile_mv;
+		REFRESH MATERIALIZED VIEW stale.immutable_mv;
+		REFRESH MATERIALIZED VIEW stale.fresh_mv;
+		INSERT INTO stale.base VALUES ('one', 7);
+	});
+	is( $node->safe_psql(
+			'ivm_stale_restored', q{
+		SELECT total FROM stale.volatile_mv
+		UNION ALL SELECT total FROM stale.immutable_mv
+		UNION ALL SELECT total FROM stale.fresh_mv
+	}),
+		$mode eq 'schema' ? "16\n16\n16" : "20\n20\n22",
+		"repair and next write maintain restored state ($mode)");
+	is( $node->safe_psql('ivm_stale_restored', $stale_status),
+		"fresh_mv|f|t\nimmutable_mv|f|t\nvolatile_mv|f|t",
+		"successful refresh clears stale ($mode)");
+	$node->safe_psql('postgres', 'DROP DATABASE ivm_stale_restored');
+}
+
+# A table-selected archive must not rely on a separate stale-state entry.
+my $stale_selected = "$backupdir/ivm-stale-selected.dump";
+$node->command_ok(
+	[
+		'pg_dump', '-Fc', '-t', 'stale.volatile_mv', '-f', $stale_selected,
+		$node->connstr('ivm_stale_source')
+	],
+	'dump only a stale materialized view');
+$node->safe_psql('postgres', 'CREATE DATABASE ivm_stale_selected');
+$node->safe_psql(
+	'ivm_stale_selected', q{
+	CREATE SCHEMA stale;
+	CREATE TABLE stale.base (k text, v int);
+	CREATE FUNCTION stale.keep_volatile(int) RETURNS bool
+	 LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE EXCEPTION 'stale predicate ran'; END$$;
+});
+$node->command_ok(
+	[
+		'pg_restore', '--exit-on-error', '-t', 'volatile_mv',
+		'-d', $node->connstr('ivm_stale_selected'),
+		$stale_selected
+	],
+	'restore only the stale materialized view entry');
+is($node->safe_psql('ivm_stale_selected', $stale_status),
+	'volatile_mv|t|f', 'selected view definition restores atomically stale');
+$node->safe_psql('ivm_stale_selected',
+	"INSERT INTO stale.base VALUES ('one', 9)");
+
+# An excluded stale prerequisite still prevents refreshing a selected dependent.
+my $dependent_dump = "$backupdir/ivm-stale-dependent.dump";
+$node->command_ok(
+	[
+		'pg_dump', '-Fc', '-t', 'stale.dependent_mv', '-f', $dependent_dump,
+		$node->connstr('ivm_stale_source')
+	],
+	'dump only an ordinary materialized view with a stale prerequisite');
+my $dependent_sql = "$backupdir/ivm-stale-dependent.sql";
+$node->command_ok(
+	[ 'pg_restore', '-f', $dependent_sql, $dependent_dump ],
+	'render selected dependent materialized view');
+unlike(
+	slurp_file($dependent_sql),
+	qr/REFRESH MATERIALIZED VIEW/,
+	'selected dependent has no refresh entry for an excluded stale prerequisite'
+);
+$node->command_ok(
+	[
+		'pg_restore', '--exit-on-error',
+		'-d', $node->connstr('ivm_stale_selected'),
+		$dependent_dump
+	],
+	'restore selected dependent with an existing stale prerequisite');
+is( $node->safe_psql(
+		'ivm_stale_selected', q{
+	SELECT relispopulated FROM pg_class
+	WHERE oid = 'stale.dependent_mv'::regclass
+}),
+	'f',
+	'selected dependent remains unpopulated');
+
 # Public column renames can change the compiler's choice of hidden names.
 $node->safe_psql(
 	'postgres', q{

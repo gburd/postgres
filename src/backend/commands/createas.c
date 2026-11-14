@@ -31,6 +31,7 @@
 #include "catalog/namespace.h"
 #include "catalog/toasting.h"
 #include "commands/createas.h"
+#include "commands/defrem.h"
 #include "commands/matview.h"
 #include "commands/matview_ivm.h"
 #include "commands/prepare.h"
@@ -88,6 +89,9 @@ create_ctas_internal(List *attrList, IntoClause *into)
 	Datum		toast_options;
 	const char *const validnsps[] = HEAP_RELOPT_NAMESPACES;
 	ObjectAddress intoRelationAddr;
+	bool		restore_stale = false;
+	bool		seen_stale = false;
+	ListCell   *lc;
 
 	/* This code supports both CREATE TABLE AS and CREATE MATERIALIZED VIEW */
 	is_matview = (into->viewQuery != NULL);
@@ -102,7 +106,22 @@ create_ctas_internal(List *attrList, IntoClause *into)
 	create->inhRelations = NIL;
 	create->ofTypename = NULL;
 	create->constraints = NIL;
-	create->options = into->options;
+	foreach(lc, into->options)
+	{
+		DefElem    *option = lfirst_node(DefElem, lc);
+
+		if (option->defnamespace == NULL &&
+			strcmp(option->defname, "incremental_view_maintenance_stale") == 0)
+		{
+			if (seen_stale || !is_matview || !into->skipData || !defGetBoolean(option))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("stale incremental view creation requires WITH NO DATA")));
+			seen_stale = restore_stale = true;
+		}
+		else
+			create->options = lappend(create->options, option);
+	}
 	create->oncommit = into->onCommit;
 	create->tablespacename = into->tableSpaceName;
 	create->if_not_exists = false;
@@ -131,10 +150,14 @@ create_ctas_internal(List *attrList, IntoClause *into)
 		matviewRel = table_open(intoRelationAddr.objectId, NoLock);
 		incremental = RelationIsIncrementalMatView(matviewRel);
 		table_close(matviewRel, NoLock);
+		if (restore_stale && !incremental)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("stale creation requires incremental view maintenance")));
 		if (incremental)
 		{
 			CompileIncrementalMatView(intoRelationAddr.objectId,
-									  into->viewQuery);
+									  into->viewQuery, restore_stale);
 			CommandCounterIncrement();
 		}
 	}
@@ -288,6 +311,19 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 	 */
 	if (is_matview)
 	{
+		ListCell   *lc;
+
+		foreach(lc, into->options)
+		{
+			DefElem    *option = lfirst_node(DefElem, lc);
+
+			if (option->defnamespace == NULL &&
+				strcmp(option->defname, "incremental_view_maintenance_stale") == 0 &&
+				!into->skipData)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("stale incremental view creation requires WITH NO DATA")));
+		}
 		do_refresh = !into->skipData;
 		into->skipData = true;
 	}

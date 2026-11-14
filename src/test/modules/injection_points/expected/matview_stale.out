@@ -1,0 +1,161 @@
+Parsed test spec with 2 sessions
+
+starting permutation: insert bad wake done check read
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert: INSERT INTO stale_base VALUES (1, 20); <waiting ...>
+step bad: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS $$ BEGIN RAISE EXCEPTION 'stale predicate executed'; END $$;
+
+step wake: 
+  SELECT injection_points_detach('matview-ivm-count-before-lock');
+  SELECT injection_points_wakeup('matview-ivm-count-before-lock');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step insert: <... completed>
+step done: 
+step check: 
+  SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='stale_view'::regclass;
+  SELECT count(*) FROM stale_base;
+
+ivmstale
+--------
+t       
+(1 row)
+
+count
+-----
+    2
+(1 row)
+
+step read: TABLE stale_view;
+ERROR:  incremental materialized view "stale_view" is stale for this snapshot
+
+starting permutation: insert replace refresh wake done check read
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert: INSERT INTO stale_base VALUES (1, 20); <waiting ...>
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step refresh: REFRESH MATERIALIZED VIEW CONCURRENTLY stale_view;
+step wake: 
+  SELECT injection_points_detach('matview-ivm-count-before-lock');
+  SELECT injection_points_wakeup('matview-ivm-count-before-lock');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step insert: <... completed>
+step done: 
+step check: 
+  SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='stale_view'::regclass;
+  SELECT count(*) FROM stale_base;
+
+ivmstale
+--------
+f       
+(1 row)
+
+count
+-----
+    2
+(1 row)
+
+step read: TABLE stale_view;
+k|n
+-+-
+1|1
+(1 row)
+
+
+starting permutation: after_lock insert replace wake_after done read replace check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step after_lock: 
+  SELECT injection_points_detach('matview-ivm-count-before-lock');
+  SELECT injection_points_attach('matview-ivm-maintained', 'wait');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert: INSERT INTO stale_base VALUES (1, 20); <waiting ...>
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+ERROR:  incremental view is in use during function change
+step wake_after: 
+  SELECT injection_points_detach('matview-ivm-maintained');
+  SELECT injection_points_wakeup('matview-ivm-maintained');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step insert: <... completed>
+step done: 
+step read: TABLE stale_view;
+k|n
+-+-
+1|2
+(1 row)
+
+step replace: 
+  CREATE OR REPLACE FUNCTION stale_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+    RETURN $1 >= 20;
+
+step check: 
+  SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='stale_view'::regclass;
+  SELECT count(*) FROM stale_base;
+
+ivmstale
+--------
+t       
+(1 row)
+
+count
+-----
+    2
+(1 row)
+

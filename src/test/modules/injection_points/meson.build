@@ -30,6 +30,7 @@ injection_points_isolation = [
   'basic',
   'matview_count',
   'matview_state',
+  'matview_stale',
       'matview_count_index',
   'inplace',
   'reindex_concurrently_deferred',

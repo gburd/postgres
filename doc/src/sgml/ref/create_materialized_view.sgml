@@ -140,6 +140,12 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
         <para>
          Declares the materialized view as incrementally maintained.
          It is rejected for tables.
+         For restoring a stale view, the creation-only option
+         <literal>incremental_view_maintenance_stale = true</literal> requires
+         this option and <literal>WITH NO DATA</literal>.  It creates an empty,
+         stale view even if a recorded function is no longer immutable.  It
+         does not relax structural, privilege, or aggregate layout checks.
+         Only a successful refresh with data can make this view usable.
         </para>
         <para>
          The view's query must read a single permanent ordinary table, named
@@ -169,6 +175,16 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
          <literal>ORDER BY</literal>, <literal>LIMIT</literal>, window
          functions, grouping sets, system columns and virtual generated
          columns are not supported.
+        </para>
+        <para>
+         Replacing or altering a function used by the view marks the view
+         stale.  Scanning a stale view raises an error, and base table changes
+         skip its maintenance until a successful
+         <command>REFRESH MATERIALIZED VIEW</command> revalidates and populates
+         it.  This includes recorded dependencies through operators and parsed
+         SQL function bodies.  Calls hidden inside string-literal function
+         bodies or dynamic SQL do not have recorded dependencies and cannot
+         be tracked this way.
         </para>
         <para>
          Each transaction that changes the base table brings the view up to

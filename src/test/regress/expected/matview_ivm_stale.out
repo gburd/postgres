@@ -1,0 +1,319 @@
+-- Function changes invalidate every recorded dependent incremental view.
+CREATE SCHEMA ivm_stale;
+SET search_path = ivm_stale, public;
+CREATE TABLE base(k int, v int);
+INSERT INTO base VALUES (1, 10), (1, 20);
+CREATE FUNCTION keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+  RETURN $1 >= 10;
+CREATE FUNCTION indirect(int) RETURNS bool LANGUAGE sql IMMUTABLE
+  RETURN keep($1);
+CREATE MATERIALIZED VIEW counts WITH (incremental_view_maintenance) AS
+  SELECT k, count(*) AS n FROM base WHERE keep(v) GROUP BY k;
+CREATE MATERIALIZED VIEW states WITH (incremental_view_maintenance) AS
+  SELECT k, sum(v) AS s, avg(v) AS a FROM base WHERE indirect(v) GROUP BY k;
+CREATE MATERIALIZED VIEW scalar WITH (incremental_view_maintenance) AS
+  SELECT sum(v) FROM base WHERE keep(v);
+CREATE TEMP TABLE identities AS
+  SELECT ivmrelid, ivmkeyidx, (SELECT array_agg(attnum ORDER BY attnum)
+    FROM pg_attribute WHERE attrelid=ivmrelid AND attisinternal) AS attrs
+  FROM pg_matview_ivm WHERE ivmrelid IN ('counts'::regclass, 'states'::regclass);
+PREPARE scan AS TABLE counts;
+EXECUTE scan;
+ k | n 
+---+---
+ 1 | 2
+(1 row)
+
+CREATE OR REPLACE FUNCTION keep(int) RETURNS bool LANGUAGE sql IMMUTABLE
+  RETURN $1 >= 20;
+SELECT ivmrelid::regclass, ivmstale FROM pg_matview_ivm
+  WHERE ivmrelid IN ('counts'::regclass, 'states'::regclass, 'scalar'::regclass)
+  ORDER BY ivmrelid::regclass::text;
+ ivmrelid | ivmstale 
+----------+----------
+ counts   | t
+ scalar   | t
+ states   | t
+(3 rows)
+
+EXECUTE scan;
+ERROR:  incremental materialized view "counts" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+TABLE states;
+ERROR:  incremental materialized view "states" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+TABLE scalar;
+ERROR:  incremental materialized view "scalar" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+EXPLAIN (COSTS OFF) TABLE counts;
+     QUERY PLAN     
+--------------------
+ Seq Scan on counts
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) TABLE counts;
+ERROR:  incremental materialized view "counts" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+SELECT * FROM counts WHERE false;
+ k | n 
+---+---
+(0 rows)
+
+INSERT INTO base VALUES (1, 30);
+REFRESH MATERIALIZED VIEW CONCURRENTLY counts;
+REFRESH MATERIALIZED VIEW states;
+REFRESH MATERIALIZED VIEW scalar;
+TABLE counts;
+ k | n 
+---+---
+ 1 | 2
+(1 row)
+
+TABLE states;
+ k | s  |          a          
+---+----+---------------------
+ 1 | 50 | 25.0000000000000000
+(1 row)
+
+TABLE scalar;
+ sum 
+-----
+  50
+(1 row)
+
+SELECT i.ivmrelid::regclass, i.ivmkeyidx = m.ivmkeyidx AS same_index,
+  i.attrs IS NOT DISTINCT FROM (SELECT array_agg(attnum ORDER BY attnum)
+    FROM pg_attribute WHERE attrelid=i.ivmrelid AND attisinternal) AS same_attrs
+  FROM identities i JOIN pg_matview_ivm m USING (ivmrelid) ORDER BY 1;
+ ivmrelid | same_index | same_attrs 
+----------+------------+------------
+ counts   | t          | t
+ states   | t          | t
+(2 rows)
+
+INSERT INTO base VALUES (1, 40);
+TABLE states;
+ k | s  |          a          
+---+----+---------------------
+ 1 | 90 | 30.0000000000000000
+(1 row)
+
+BEGIN;
+ALTER FUNCTION keep(int) VOLATILE;
+INSERT INTO base VALUES (1, 50);
+ROLLBACK;
+TABLE counts;
+ k | n 
+---+---
+ 1 | 3
+(1 row)
+
+BEGIN;
+SAVEPOINT s;
+CREATE OR REPLACE FUNCTION keep(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN false;
+ROLLBACK TO s;
+TABLE counts;
+ k | n 
+---+---
+ 1 | 3
+(1 row)
+
+COMMIT;
+ALTER FUNCTION keep(int) VOLATILE;
+REFRESH MATERIALIZED VIEW states;
+ERROR:  materialized view cannot be incrementally maintained
+DETAIL:  Functions in an incrementally maintained materialized view must be immutable.
+CREATE MATERIALIZED VIEW bad_nested WITH (incremental_view_maintenance) AS
+  SELECT k, sum(v) FROM base WHERE indirect(v) GROUP BY k;
+ERROR:  materialized view cannot be incrementally maintained
+DETAIL:  Functions in an incrementally maintained materialized view must be immutable.
+REFRESH MATERIALIZED VIEW counts;
+ERROR:  materialized view cannot be incrementally maintained
+DETAIL:  Functions in an incrementally maintained materialized view must be immutable.
+TABLE counts;
+ERROR:  incremental materialized view "counts" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+REFRESH MATERIALIZED VIEW counts WITH NO DATA;
+SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='counts'::regclass;
+ ivmstale 
+----------
+ t
+(1 row)
+
+CREATE MATERIALIZED VIEW restored
+  WITH (incremental_view_maintenance, incremental_view_maintenance_stale)
+  AS SELECT k, count(*) FROM base WHERE keep(v) GROUP BY k WITH NO DATA;
+SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='restored'::regclass;
+ ivmstale 
+----------
+ t
+(1 row)
+
+TABLE restored;
+ERROR:  materialized view "restored" has not been populated
+HINT:  Use the REFRESH MATERIALIZED VIEW command.
+CREATE MATERIALIZED VIEW bad WITH (incremental_view_maintenance_stale)
+  AS SELECT * FROM base WITH NO DATA;
+ERROR:  stale creation requires incremental view maintenance
+CREATE MATERIALIZED VIEW bad
+  WITH (incremental_view_maintenance, incremental_view_maintenance_stale)
+  AS SELECT k, count(*) FROM base WHERE keep(v) GROUP BY k;
+ERROR:  stale incremental view creation requires WITH NO DATA
+CREATE MATERIALIZED VIEW bad
+  WITH (incremental_view_maintenance, incremental_view_maintenance_stale)
+  AS SELECT k, count(*) FROM base GROUP BY k HAVING count(*) > 0 WITH NO DATA;
+ERROR:  materialized view cannot be incrementally maintained
+DETAIL:  HAVING is not supported.
+CREATE MATERIALIZED VIEW bad
+  WITH (incremental_view_maintenance, incremental_view_maintenance_stale=false)
+  AS SELECT k, count(*) FROM base GROUP BY k WITH NO DATA;
+ERROR:  stale incremental view creation requires WITH NO DATA
+CREATE MATERIALIZED VIEW bad
+  WITH (incremental_view_maintenance, incremental_view_maintenance_stale,
+        incremental_view_maintenance_stale)
+  AS SELECT k, count(*) FROM base GROUP BY k WITH NO DATA;
+ERROR:  stale incremental view creation requires WITH NO DATA
+CREATE TABLE bad WITH (incremental_view_maintenance_stale)
+  AS SELECT * FROM base WITH NO DATA;
+ERROR:  stale incremental view creation requires WITH NO DATA
+ALTER MATERIALIZED VIEW restored SET (incremental_view_maintenance_stale=true);
+ERROR:  unrecognized parameter "incremental_view_maintenance_stale"
+ALTER FUNCTION keep(int) IMMUTABLE;
+BEGIN;
+REFRESH MATERIALIZED VIEW counts;
+TABLE counts;
+ k | n 
+---+---
+ 1 | 3
+(1 row)
+
+COMMIT;
+REFRESH MATERIALIZED VIEW states;
+REFRESH MATERIALIZED VIEW scalar;
+REFRESH MATERIALIZED VIEW restored;
+BEGIN;
+INSERT INTO base VALUES (2, 100);
+CREATE OR REPLACE FUNCTION keep(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS
+  $$ BEGIN RAISE EXCEPTION 'predicate must not run while stale'; END $$;
+COMMIT;
+INSERT INTO base VALUES (2, 200);
+REFRESH MATERIALIZED VIEW states;
+ERROR:  predicate must not run while stale
+CONTEXT:  PL/pgSQL function keep(integer) line 1 at RAISE
+SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='states'::regclass;
+ ivmstale 
+----------
+ t
+(1 row)
+
+-- Operator dependencies also reach their implementation function.
+CREATE FUNCTION op_keep(int, int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= $2;
+CREATE OPERATOR >=# (FUNCTION = op_keep, LEFTARG = int, RIGHTARG = int);
+CREATE MATERIALIZED VIEW operator_view WITH (incremental_view_maintenance) AS
+  SELECT k, count(*) FROM base WHERE v >=# 20 GROUP BY k;
+ALTER FUNCTION op_keep(int, int) VOLATILE;
+SELECT * FROM operator_view ORDER BY k;
+ERROR:  incremental materialized view "operator_view" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+REFRESH MATERIALIZED VIEW operator_view;
+ERROR:  materialized view cannot be incrementally maintained
+DETAIL:  Functions in an incrementally maintained materialized view must be immutable.
+ALTER FUNCTION op_keep(int, int) IMMUTABLE;
+REFRESH MATERIALIZED VIEW operator_view;
+SELECT * FROM operator_view ORDER BY k;
+ k | count 
+---+-------
+ 1 |     3
+ 2 |     2
+(2 rows)
+
+-- An initialized cursor cannot outlive a same-transaction invalidation.
+BEGIN;
+DECLARE stale_cursor CURSOR FOR SELECT * FROM operator_view ORDER BY k;
+FETCH 1 FROM stale_cursor;
+ k | count 
+---+-------
+ 1 |     3
+(1 row)
+
+ALTER FUNCTION op_keep(int, int) VOLATILE;
+ERROR:  cannot change function used by incremental view "operator_view" because it is being used by active queries in this session
+ROLLBACK;
+SELECT * FROM operator_view ORDER BY k;
+ k | count 
+---+-------
+ 1 |     3
+ 2 |     2
+(2 rows)
+
+BEGIN;
+ALTER FUNCTION op_keep(int, int) VOLATILE;
+INSERT INTO base VALUES (3, 300);
+COMMIT;
+SELECT ivmstale FROM pg_matview_ivm WHERE ivmrelid='operator_view'::regclass;
+ ivmstale 
+----------
+ t
+(1 row)
+
+ALTER FUNCTION op_keep(int, int) IMMUTABLE;
+REFRESH MATERIALIZED VIEW operator_view;
+SELECT * FROM operator_view ORDER BY k;
+ k | count 
+---+-------
+ 1 |     3
+ 2 |     2
+ 3 |     1
+(3 rows)
+
+-- Restore does not bypass base-table privileges, including WITH NO DATA.
+CREATE ROLE ivm_stale_user;
+GRANT USAGE, CREATE ON SCHEMA ivm_stale TO ivm_stale_user;
+GRANT SELECT ON base TO ivm_stale_user;
+SET ROLE ivm_stale_user;
+CREATE MATERIALIZED VIEW denied WITH
+  (incremental_view_maintenance, incremental_view_maintenance_stale)
+  AS SELECT k, count(*) FROM base GROUP BY k WITH NO DATA;
+ERROR:  permission denied for table base
+RESET ROLE;
+REVOKE ALL ON SCHEMA ivm_stale FROM ivm_stale_user;
+REVOKE ALL ON base FROM ivm_stale_user;
+DROP ROLE ivm_stale_user;
+-- Nested user SQL does not inherit a repair executor's scan permission.
+CREATE TABLE other_base(k int);
+INSERT INTO other_base VALUES(1);
+CREATE FUNCTION other_keep(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN true;
+CREATE MATERIALIZED VIEW other_view WITH (incremental_view_maintenance) AS
+  SELECT k, count(*) FROM other_base WHERE other_keep(k) GROUP BY k;
+CREATE FUNCTION consult(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS
+  $$ BEGIN PERFORM * FROM ivm_stale.other_view; RETURN true; END $$;
+CREATE MATERIALIZED VIEW consulting WITH (incremental_view_maintenance) AS
+  SELECT k, count(*) FROM base WHERE consult(v) GROUP BY k;
+ALTER FUNCTION other_keep(int) STRICT;
+REFRESH MATERIALIZED VIEW CONCURRENTLY consulting;
+ERROR:  incremental materialized view "other_view" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+CONTEXT:  SQL statement "SELECT * FROM ivm_stale.other_view"
+PL/pgSQL function consult(integer) line 1 at PERFORM
+TABLE other_view;
+ERROR:  incremental materialized view "other_view" is stale for this snapshot
+HINT:  Use REFRESH MATERIALIZED VIEW, then retry with a new snapshot.
+DEALLOCATE scan;
+RESET search_path;
+DROP SCHEMA ivm_stale CASCADE;
+NOTICE:  drop cascades to 15 other objects
+DETAIL:  drop cascades to table ivm_stale.base
+drop cascades to function ivm_stale.keep(integer)
+drop cascades to function ivm_stale.indirect(integer)
+drop cascades to materialized view ivm_stale.counts
+drop cascades to materialized view ivm_stale.states
+drop cascades to materialized view ivm_stale.scalar
+drop cascades to materialized view ivm_stale.restored
+drop cascades to function ivm_stale.op_keep(integer,integer)
+drop cascades to operator ivm_stale.>=#(integer,integer)
+drop cascades to materialized view ivm_stale.operator_view
+drop cascades to table ivm_stale.other_base
+drop cascades to function ivm_stale.other_keep(integer)
+drop cascades to materialized view ivm_stale.other_view
+drop cascades to function ivm_stale.consult(integer)
+drop cascades to materialized view ivm_stale.consulting

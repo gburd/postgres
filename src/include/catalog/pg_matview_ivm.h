@@ -43,6 +43,9 @@ CATALOG(pg_matview_ivm,9853,MatViewIvmRelationId)
 	/* maintenance class, IVM_CLASS_xxx below */
 	int16		ivmclass;
 
+	/* function definitions changed since population */
+	bool		ivmstale BKI_DEFAULT(f);
+
 	/* base relations the view reads, sorted */
 	oidvector	ivmbaserels BKI_LOOKUP(pg_class) BKI_FORCE_NOT_NULL;
 

@@ -45,6 +45,8 @@
 
 #include "postgres.h"
 
+#include "commands/matview_ivm.h"
+
 #include "access/parallel.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -784,6 +786,10 @@ ExecOpenScanRelation(EState *estate, Index scanrelid, int eflags)
 				 errmsg("materialized view \"%s\" has not been populated",
 						RelationGetRelationName(rel)),
 				 errhint("Use the REFRESH MATERIALIZED VIEW command.")));
+
+	if ((eflags & (EXEC_FLAG_EXPLAIN_ONLY | EXEC_FLAG_WITH_NO_DATA)) == 0)
+		if (RelationGetRelid(rel) != estate->es_ivm_repair_target)
+			IvmCheckScannable(rel, estate->es_snapshot);
 
 	return rel;
 }
