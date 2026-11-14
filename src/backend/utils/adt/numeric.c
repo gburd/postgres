@@ -6569,6 +6569,7 @@ int2_avg_accum_inv(PG_FUNCTION_ARGS)
 	ArrayType  *transarray;
 	int16		newval = PG_GETARG_INT16(1);
 	Int8TransTypeData *transdata;
+	int64		newsum;
 
 	/*
 	 * If we're invoked as an aggregate, we can cheat and modify our first
@@ -6585,8 +6586,13 @@ int2_avg_accum_inv(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected 2-element int8 array");
 
 	transdata = (Int8TransTypeData *) ARR_DATA_PTR(transarray);
+	if (unlikely(pg_sub_s64_overflow(transdata->sum, (int64) newval, &newsum)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
 	transdata->count--;
-	transdata->sum -= newval;
+	transdata->sum = newsum;
 
 	PG_RETURN_ARRAYTYPE_P(transarray);
 }
@@ -6597,6 +6603,7 @@ int4_avg_accum_inv(PG_FUNCTION_ARGS)
 	ArrayType  *transarray;
 	int32		newval = PG_GETARG_INT32(1);
 	Int8TransTypeData *transdata;
+	int64		newsum;
 
 	/*
 	 * If we're invoked as an aggregate, we can cheat and modify our first
@@ -6613,8 +6620,13 @@ int4_avg_accum_inv(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected 2-element int8 array");
 
 	transdata = (Int8TransTypeData *) ARR_DATA_PTR(transarray);
+	if (unlikely(pg_sub_s64_overflow(transdata->sum, (int64) newval, &newsum)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
 	transdata->count--;
-	transdata->sum -= newval;
+	transdata->sum = newsum;
 
 	PG_RETURN_ARRAYTYPE_P(transarray);
 }

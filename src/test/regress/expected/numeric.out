@@ -3909,3 +3909,20 @@ SELECT pg_lsn(18446744073709551616::numeric);
 ERROR:  pg_lsn out of range
 SELECT pg_lsn('NaN'::numeric);
 ERROR:  cannot convert NaN to pg_lsn
+-- Inverse moving transitions must reject sums outside the bigint range.
+SELECT int2_avg_accum_inv(ARRAY[2, '-9223372036854775808'::bigint], 1::smallint);
+ERROR:  bigint out of range
+SELECT int4_avg_accum_inv(ARRAY[2, '9223372036854775807'::bigint], -1);
+ERROR:  bigint out of range
+SELECT int2_avg_accum_inv(ARRAY[2, '-9223372036854775808'::bigint], -1::smallint);
+    int2_avg_accum_inv    
+--------------------------
+ {1,-9223372036854775807}
+(1 row)
+
+SELECT int4_avg_accum_inv(ARRAY[2, '9223372036854775807'::bigint], 1);
+   int4_avg_accum_inv    
+-------------------------
+ {1,9223372036854775806}
+(1 row)
+

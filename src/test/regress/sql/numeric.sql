@@ -1585,3 +1585,9 @@ SELECT pg_lsn(18446744073709551615::numeric);
 SELECT pg_lsn(-1::numeric);
 SELECT pg_lsn(18446744073709551616::numeric);
 SELECT pg_lsn('NaN'::numeric);
+
+-- Inverse moving transitions must reject sums outside the bigint range.
+SELECT int2_avg_accum_inv(ARRAY[2, '-9223372036854775808'::bigint], 1::smallint);
+SELECT int4_avg_accum_inv(ARRAY[2, '9223372036854775807'::bigint], -1);
+SELECT int2_avg_accum_inv(ARRAY[2, '-9223372036854775808'::bigint], -1::smallint);
+SELECT int4_avg_accum_inv(ARRAY[2, '9223372036854775807'::bigint], 1);
