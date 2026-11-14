@@ -1352,6 +1352,18 @@
 
      <row>
       <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>attisinternal</structfield> <type>bool</type>
+      </para>
+      <para>
+       This column stores internal aggregate state for an incrementally
+       maintained materialized view.  SQL cannot reference it by name, and
+       row values contain a null in its position rather than its stored value.
+       Unlike a dropped column, it remains part of the physical row descriptor.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
        <structfield>attislocal</structfield> <type>bool</type>
       </para>
       <para>

@@ -2420,6 +2420,7 @@ typedef struct IvmProgram
 	List	   *groupcols;		/* integer list: base attnos of GROUP BY keys */
 	List	   *aggs;			/* list of IvmAgg */
 	List	   *viewcols;		/* integer list, see above */
+	AttrNumber	cardinality;	/* internal group cardinality, or zero */
 } IvmProgram;
 
 /*----------
@@ -2441,6 +2442,13 @@ typedef struct IvmAgg
 	Oid			inputcollid;	/* collation the function uses */
 	Expr	   *arg;			/* argument, or NULL for count(*) */
 	bool		invertible;
+	Oid			statetype;
+	Oid			transfn;
+	Oid			invtransfn;
+	Oid			finalfn;
+	char	   *initval;
+	AttrNumber	statecol;
+	AttrNumber	countcol;
 } IvmAgg;
 
 #endif							/* PRIMNODES_H */

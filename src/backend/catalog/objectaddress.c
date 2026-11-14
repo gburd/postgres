@@ -1529,6 +1529,8 @@ get_object_address_attribute(ObjectType objtype, List *object,
 
 	/* Look up attribute and construct return value. */
 	attnum = get_attnum(reloid, attname);
+	if (attnum > 0 && TupleDescAttr(RelationGetDescr(relation), attnum - 1)->attisinternal)
+		attnum = InvalidAttrNumber;
 	if (attnum == InvalidAttrNumber)
 	{
 		if (!missing_ok)
@@ -1584,6 +1586,8 @@ get_object_address_attrdef(ObjectType objtype, List *object,
 
 	/* Look up attribute number and fetch the pg_attrdef OID */
 	attnum = get_attnum(reloid, attname);
+	if (attnum > 0 && TupleDescAttr(RelationGetDescr(relation), attnum - 1)->attisinternal)
+		attnum = InvalidAttrNumber;
 	defoid = InvalidOid;
 	if (attnum != InvalidAttrNumber && tupdesc->constr != NULL)
 		defoid = GetAttrDefaultOid(reloid, attnum);

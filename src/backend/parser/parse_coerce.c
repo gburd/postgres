@@ -1073,7 +1073,7 @@ coerce_record_to_complex(ParseState *pstate, Node *node,
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
 		/* Fill in NULLs for dropped columns in rowtype */
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attisinternal)
 		{
 			/*
 			 * can't use atttypid here, but it doesn't really matter what type

@@ -1248,7 +1248,7 @@ buildRelationAliases(TupleDesc tupdesc, Alias *alias, Alias *eref)
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, varattno);
 		String	   *attrname;
 
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attisinternal)
 		{
 			/* Always insert an empty string for a dropped column */
 			attrname = makeString(pstrdup(""));
@@ -1354,7 +1354,7 @@ buildNSItemFromTupleDesc(RangeTblEntry *rte, Index rtindex,
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, varattno);
 
 		/* For a dropped column, just leave the entry as zeroes */
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attisinternal)
 			continue;
 
 		nscolumns[varattno].p_varno = rtindex;
@@ -2551,7 +2551,7 @@ addRangeTableEntryForENR(ParseState *pstate,
 	{
 		Form_pg_attribute att = TupleDescAttr(tupdesc, attno - 1);
 
-		if (att->attisdropped)
+		if (att->attisdropped || att->attisinternal)
 		{
 			/* Record zeroes for a dropped column */
 			rte->coltypes = lappend_oid(rte->coltypes, InvalidOid);
@@ -3178,7 +3178,7 @@ expandTupleDesc(TupleDesc tupdesc, Alias *eref, int count, int offset,
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, varattno);
 
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attisinternal)
 		{
 			if (include_dropped)
 			{
@@ -3434,7 +3434,7 @@ get_rte_attribute_is_dropped(RangeTblEntry *rte, AttrNumber attnum)
 					elog(ERROR, "cache lookup failed for attribute %d of relation %u",
 						 attnum, rte->relid);
 				att_tup = (Form_pg_attribute) GETSTRUCT(tp);
-				result = att_tup->attisdropped;
+				result = att_tup->attisdropped || att_tup->attisinternal;
 				ReleaseSysCache(tp);
 			}
 			break;
@@ -3509,13 +3509,13 @@ get_rte_attribute_is_dropped(RangeTblEntry *rte, AttrNumber attnum)
 						if (tupdesc)
 						{
 							/* Composite data type, e.g. a table's row type */
-							CompactAttribute *att;
+							Form_pg_attribute att;
 
 							Assert(tupdesc);
 							Assert(attnum - atts_done <= tupdesc->natts);
-							att = TupleDescCompactAttr(tupdesc,
-													   attnum - atts_done - 1);
-							return att->attisdropped;
+							att = TupleDescAttr(tupdesc,
+												attnum - atts_done - 1);
+							return att->attisdropped || att->attisinternal;
 						}
 						/* Otherwise, it can't have any dropped columns */
 						return false;
@@ -3614,7 +3614,7 @@ attnameAttNum(Relation rd, const char *attname, bool sysColOK)
 	{
 		Form_pg_attribute att = TupleDescAttr(rd->rd_att, i);
 
-		if (namestrcmp(&(att->attname), attname) == 0 && !att->attisdropped)
+		if (namestrcmp(&(att->attname), attname) == 0 && !(att->attisdropped || att->attisinternal))
 			return i + 1;
 	}
 

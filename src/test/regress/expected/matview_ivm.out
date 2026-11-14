@@ -601,6 +601,8 @@ SELECT length(k), count FROM ivm_count_text_m;
   10000 |     2
 (1 row)
 
+SELECT pg_restore_matview_ivm_index('ivm_count_text_m', 'no_owned_index');
+ERROR:  materialized view "ivm_count_text_m" has no incremental maintenance index
 DROP TABLE ivm_count_text CASCADE;
 NOTICE:  drop cascades to materialized view ivm_count_text_m
 -- The restore helper has the same ownership and schema checks as RENAME.
@@ -619,8 +621,6 @@ SELECT pg_restore_matview_ivm_index('ivm_count_key_m', repeat('x', 64));
 ERROR:  index name must contain between 1 and 63 bytes
 SELECT pg_restore_matview_ivm_index('ivm_count_key', 'not_an_index');
 ERROR:  "ivm_count_key" is not a materialized view
-SELECT pg_restore_matview_ivm_index('ivm_upgrade_m', 'no_owned_index');
-ERROR:  materialized view "ivm_upgrade_m" has no incremental maintenance index
 SELECT pg_restore_matview_ivm_index(0, 'missing_view');
 ERROR:  could not open relation with OID 0
 CREATE MATERIALIZED VIEW ivm_plain AS SELECT 1 AS k;

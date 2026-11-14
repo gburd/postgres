@@ -134,6 +134,18 @@ LookupTypeNameExtended(ParseState *pstate,
 		 */
 		relid = RangeVarGetRelid(rel, NoLock, missing_ok);
 		attnum = get_attnum(relid, field);
+		if (attnum > 0)
+		{
+			HeapTuple	attribute = SearchSysCache2(ATTNUM,
+													ObjectIdGetDatum(relid), Int16GetDatum(attnum));
+
+			if (HeapTupleIsValid(attribute))
+			{
+				if (((Form_pg_attribute) GETSTRUCT(attribute))->attisinternal)
+					attnum = InvalidAttrNumber;
+				ReleaseSysCache(attribute);
+			}
+		}
 		if (attnum == InvalidAttrNumber)
 		{
 			if (missing_ok)

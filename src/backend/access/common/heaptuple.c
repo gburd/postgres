@@ -1029,6 +1029,43 @@ heap_expand_tuple(HeapTuple sourceTuple, TupleDesc tupleDesc)
 	return heapTuple;
 }
 
+/*
+ * heap_form_public_tuple
+ *      Form a flat SQL row without internal storage payloads.
+ *
+ * The input arrays belong to the caller and may be a live physical slot.
+ * Copy them before clearing internal attributes, and keep the descriptor's
+ * physical decoding metadata for the remaining values.
+ */
+HeapTuple
+heap_form_public_tuple(TupleDesc tupleDesc, const Datum *values,
+					   const bool *isnull)
+{
+	HeapTuple	tuple;
+	Datum	   *public_values;
+	bool	   *public_nulls;
+
+	if (!TupleDescHasInternalAttrs(tupleDesc))
+		return toast_build_flattened_tuple(tupleDesc, values, isnull);
+
+	public_values = palloc_array(Datum, tupleDesc->natts);
+	public_nulls = palloc_array(bool, tupleDesc->natts);
+	memcpy(public_values, values, tupleDesc->natts * sizeof(Datum));
+	memcpy(public_nulls, isnull, tupleDesc->natts * sizeof(bool));
+	for (int i = 0; i < tupleDesc->natts; i++)
+	{
+		if (TupleDescAttr(tupleDesc, i)->attisinternal)
+		{
+			public_values[i] = (Datum) 0;
+			public_nulls[i] = true;
+		}
+	}
+	tuple = toast_build_flattened_tuple(tupleDesc, public_values, public_nulls);
+	pfree(public_values);
+	pfree(public_nulls);
+	return tuple;
+}
+
 /* ----------------
  *		heap_copy_tuple_as_datum
  *
@@ -1039,6 +1076,22 @@ Datum
 heap_copy_tuple_as_datum(HeapTuple tuple, TupleDesc tupleDesc)
 {
 	HeapTupleHeader td;
+
+	if (TupleDescHasInternalAttrs(tupleDesc))
+	{
+		Datum	   *values = palloc_array(Datum, tupleDesc->natts);
+		bool	   *isnull = palloc_array(bool, tupleDesc->natts);
+		HeapTuple	public_tuple;
+
+		heap_deform_tuple(tuple, tupleDesc, values, isnull);
+		public_tuple = heap_form_public_tuple(tupleDesc, values, isnull);
+		pfree(values);
+		pfree(isnull);
+		td = palloc(public_tuple->t_len);
+		memcpy(td, public_tuple->t_data, public_tuple->t_len);
+		heap_freetuple(public_tuple);
+		return PointerGetDatum(td);
+	}
 
 	/*
 	 * If the tuple contains any external TOAST pointers, we have to inline

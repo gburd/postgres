@@ -289,6 +289,47 @@ CreateTupleDescCopy(TupleDesc tupdesc)
 }
 
 /*
+ * TupleDescHasInternalAttrs
+ *      Test whether a descriptor includes private storage attributes.
+ */
+bool
+TupleDescHasInternalAttrs(TupleDesc tupdesc)
+{
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		if (TupleDescAttr(tupdesc, i)->attisinternal)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * CreateTupleDescCopyPublic
+ *      Copy a descriptor for SQL composite values, preserving physical offsets.
+ *
+ * Internal attributes retain their decoding metadata, but act as dropped
+ * columns.  Callers must also remove their payloads when forming datums.
+ */
+TupleDesc
+CreateTupleDescCopyPublic(TupleDesc tupdesc)
+{
+	TupleDesc	desc = CreateTupleDescCopy(tupdesc);
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		if (attr->attisinternal)
+		{
+			attr->attisdropped = true;
+			populate_compact_attribute(desc, i);
+		}
+	}
+	TupleDescFinalize(desc);
+	return desc;
+}
+
+/*
  * CreateTupleDescTruncatedCopy
  *		This function creates a new TupleDesc with only the first 'natts'
  *		attributes from an existing TupleDesc
@@ -804,6 +845,8 @@ equalTupleDescs(TupleDesc tupdesc1, TupleDesc tupdesc2)
 			return false;
 		if (attr1->attisdropped != attr2->attisdropped)
 			return false;
+		if (attr1->attisinternal != attr2->attisinternal)
+			return false;
 		if (attr1->attislocal != attr2->attislocal)
 			return false;
 		if (attr1->attinhcount != attr2->attinhcount)
@@ -963,6 +1006,8 @@ equalRowTypes(TupleDesc tupdesc1, TupleDesc tupdesc2)
 		/* Record types derived from tables could have dropped fields. */
 		if (attr1->attisdropped != attr2->attisdropped)
 			return false;
+		if (attr1->attisinternal != attr2->attisinternal)
+			return false;
 
 		/*
 		 * Dropped fields could have incompatible lengths/alignments (can't
@@ -1064,6 +1109,7 @@ TupleDescInitEntry(TupleDesc desc,
 	att->attidentity = '\0';
 	att->attgenerated = '\0';
 	att->attisdropped = false;
+	att->attisinternal = false;
 	att->attislocal = true;
 	att->attinhcount = 0;
 	att->attversion = InvalidXLogRecPtr;
@@ -1128,6 +1174,7 @@ TupleDescInitBuiltinEntry(TupleDesc desc,
 	att->attidentity = '\0';
 	att->attgenerated = '\0';
 	att->attisdropped = false;
+	att->attisinternal = false;
 	att->attislocal = true;
 	att->attinhcount = 0;
 	att->attversion = InvalidXLogRecPtr;

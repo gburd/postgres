@@ -4023,7 +4023,8 @@ renameatt_internal(Oid myrelid,
 	attrelation = table_open(AttributeRelationId, RowExclusiveLock);
 
 	atttup = SearchSysCacheCopyAttName(myrelid, oldattname);
-	if (!HeapTupleIsValid(atttup))
+	if (!HeapTupleIsValid(atttup) ||
+		((Form_pg_attribute) GETSTRUCT(atttup))->attisinternal)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_COLUMN),
 				 errmsg("column \"%s\" does not exist",
@@ -4981,6 +4982,36 @@ ATController(AlterTableStmt *parsetree,
 	ATRewriteTables(parsetree, &wqueue, lockmode, context);
 }
 
+/* Private maintenance columns cannot be targets of user column DDL. */
+static void
+ATCheckInternalColumn(Relation rel, AlterTableCmd *cmd)
+{
+	HeapTuple	tuple;
+
+	switch (cmd->subtype)
+	{
+		case AT_SetStatistics:
+		case AT_SetOptions:
+		case AT_ResetOptions:
+		case AT_SetStorage:
+		case AT_SetCompression:
+			break;
+		default:
+			return;
+	}
+	if (cmd->name == NULL)
+		return;
+	tuple = SearchSysCacheAttName(RelationGetRelid(rel), cmd->name);
+	if (!HeapTupleIsValid(tuple))
+		return;
+	if (((Form_pg_attribute) GETSTRUCT(tuple))->attisinternal)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_COLUMN),
+				 errmsg("column \"%s\" of relation \"%s\" does not exist",
+						cmd->name, RelationGetRelationName(rel))));
+	ReleaseSysCache(tuple);
+}
+
 /*
  * ATPrepCmd
  *
@@ -4997,6 +5028,8 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 {
 	AlteredTableInfo *tab;
 	AlterTablePass pass = AT_PASS_UNSET;
+
+	ATCheckInternalColumn(rel, cmd);
 
 	/* Find or create work queue entry for this table */
 	tab = ATGetQueueEntry(wqueue, rel);

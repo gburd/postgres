@@ -30,10 +30,14 @@
 #include "access/nbtree.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
+#include "catalog/heap.h"
+#include "catalog/pg_attribute.h"
+#include "catalog/pg_type.h"
 #include "catalog/indexing.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_aggregate.h"
@@ -73,6 +77,7 @@ static void check_group_key_type(Oid baserel, AttrNumber attno);
 static void store_program(Oid matviewOid, IvmProgram *program, Oid keyindex);
 static Oid	create_key_index(Oid matviewOid, IvmProgram *program);
 static void set_relhasivm(Oid relid);
+static void install_aggregate_state(Oid matviewOid, IvmProgram *program);
 
 
 /*
@@ -130,6 +135,7 @@ CompileIncrementalMatView(Oid matviewOid, Query *viewQuery)
 	LockRelationOid(baserel, ShareRowExclusiveLock);
 
 	program = build_program(query, baserel);
+	install_aggregate_state(matviewOid, program);
 
 	store_program(matviewOid, program, create_key_index(matviewOid, program));
 
@@ -488,6 +494,41 @@ build_program(Query *query, Oid baserel)
 	return program;
 }
 
+/* Load the SQL-typed moving state for the supported aggregate family. */
+static void
+load_aggregate_state(IvmAgg *agg)
+{
+	HeapTuple	tuple;
+	Form_pg_aggregate form;
+	Datum		value;
+	bool		isnull;
+
+	switch (agg->aggfnoid)
+	{
+		case F_COUNT_:
+		case F_COUNT_ANY:
+		case F_SUM_INT2:
+		case F_SUM_INT4:
+		case F_AVG_INT2:
+		case F_AVG_INT4:
+			break;
+		default:
+			return;
+	}
+	tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg->aggfnoid));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for aggregate %u", agg->aggfnoid);
+	form = (Form_pg_aggregate) GETSTRUCT(tuple);
+	agg->statetype = form->aggmtranstype;
+	agg->transfn = form->aggmtransfn;
+	agg->invtransfn = form->aggminvtransfn;
+	agg->finalfn = form->aggmfinalfn;
+	value = SysCacheGetAttr(AGGFNOID, tuple, Anum_pg_aggregate_aggminitval, &isnull);
+	Assert(!isnull && agg->statetype != INTERNALOID);
+	agg->initval = TextDatumGetCString(value);
+	ReleaseSysCache(tuple);
+}
+
 /*
  * Check an aggregate call and describe how it is maintained.
  */
@@ -559,6 +600,7 @@ build_agg(Aggref *aggref, bool *recomputes)
 	agg->aggcollid = aggref->aggcollid;
 	agg->inputcollid = aggref->inputcollid;
 	agg->invertible = invertible;
+	load_aggregate_state(agg);
 
 	if (aggref->args != NIL)
 	{
@@ -775,7 +817,7 @@ RemoveMatViewIvmEntry(Oid matviewOid)
 	table_close(rel, RowExclusiveLock);
 }
 
-/* Return an index description only when fixed-width keys and counts suffice. */
+/* Return an index description for fixed-width keys and supported moving states. */
 static IndexInfo *
 count_key_info(Relation rel, IvmProgram *program)
 {
@@ -790,7 +832,7 @@ count_key_info(Relation rel, IvmProgram *program)
 	{
 		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
 
-		if (agg->aggfnoid != F_COUNT_ || agg->arg != NULL)
+		if (!OidIsValid(agg->statetype))
 			return NULL;
 	}
 
@@ -819,8 +861,101 @@ count_key_info(Relation rel, IvmProgram *program)
 	return info;
 }
 
+/* Keep private names deterministic without reserving any public column names. */
+static char *
+state_attribute_name(Relation rel, int attnum)
+{
+	char	   *name;
+	int			suffix = 0;
+	bool		collision;
+
+	do
+	{
+		name = psprintf("pg_ivm_state_%d_%d", attnum, suffix++);
+		collision = false;
+		for (int i = 0; i < RelationGetDescr(rel)->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), i);
+
+			if (strcmp(NameStr(att->attname), name) == 0)
+			{
+				collision = true;
+				pfree(name);
+				break;
+			}
+		}
+	} while (collision);
+	return name;
+}
+
+/* Append state only when every aggregate and key has a delta implementation. */
+static void
+install_aggregate_state(Oid matviewOid, IvmProgram *program)
+{
+	Relation	rel = table_open(matviewOid, NoLock);
+	Relation	attrs;
+	Relation	classes;
+	HeapTuple	tuple;
+	TupleDesc	desc;
+	Form_pg_class form;
+	ListCell   *lc;
+	int			first = RelationGetDescr(rel)->natts;
+	int			nattrs = 1 + 2 * list_length(program->aggs);
+	int			col = 1;
+	bool		countonly = true;
+	XLogRecPtr	version;
+
+	foreach(lc, program->aggs)
+	{
+		if (lfirst_node(IvmAgg, lc)->aggfnoid != F_COUNT_)
+			countonly = false;
+	}
+	if (countonly || first + nattrs > MaxHeapAttributeNumber ||
+		count_key_info(rel, program) == NULL ||
+		(IsBinaryUpgrade && !OidIsValid(binary_upgrade_next_ivm_index_oid)))
+	{
+		table_close(rel, NoLock);
+		return;
+	}
+	desc = CreateTemplateTupleDesc(nattrs);
+	program->cardinality = first + 1;
+	TupleDescInitEntry(desc, 1, state_attribute_name(rel, first + 1), INT8OID, -1, 0);
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+
+		agg->statecol = first + ++col;
+		TupleDescInitEntry(desc, col, state_attribute_name(rel, first + col),
+						   agg->statetype, -1, 0);
+		agg->countcol = first + ++col;
+		TupleDescInitEntry(desc, col, state_attribute_name(rel, first + col), INT8OID, -1, 0);
+	}
+	version = GetNextAttributeVersion();
+	for (int i = 0; i < nattrs; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		att->attnum = first + i + 1;
+		att->attisinternal = true;
+		att->attversion = version;
+	}
+	attrs = table_open(AttributeRelationId, RowExclusiveLock);
+	InsertPgAttributeTuples(attrs, desc, matviewOid, NULL, NULL);
+	table_close(attrs, RowExclusiveLock);
+	classes = table_open(RelationRelationId, RowExclusiveLock);
+	tuple = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(matviewOid));
+	form = (Form_pg_class) GETSTRUCT(tuple);
+	form->relnatts = first + nattrs;
+	CatalogTupleUpdate(classes, &tuple->t_self, tuple);
+	heap_freetuple(tuple);
+	table_close(classes, RowExclusiveLock);
+	FreeTupleDesc(desc);
+	table_close(rel, NoLock);
+	CommandCounterIncrement();
+}
+
 /*
- * Build the owned index only when visible count outputs suffice as state.
+ * Build the owned index for visible counts or installed moving states.
  * Other accepted queries retain recomputation and its existing type limits.
  */
 static Oid
@@ -834,12 +969,24 @@ create_key_index(Oid matviewOid, IvmProgram *program)
 	int16		options[INDEX_MAX_KEYS] = {0};
 	Oid			indexoid;
 	Oid			tablespace;
+	Oid			saved_index_oid = InvalidOid;
+	RelFileNumber saved_index_file = InvalidRelFileNumber;
 	ObjectAddress indexaddr;
 	ObjectAddress viewaddr;
 	char	   *name;
 
 	rel = table_open(matviewOid, NoLock);
 	info = count_key_info(rel, program);
+	if (program->cardinality == 0)
+	{
+		ListCell   *lc;
+
+		foreach(lc, program->aggs)
+		{
+			if (lfirst_node(IvmAgg, lc)->aggfnoid != F_COUNT_)
+				info = NULL;
+		}
+	}
 	if (info == NULL)
 	{
 		table_close(rel, NoLock);
@@ -866,9 +1013,11 @@ create_key_index(Oid matviewOid, IvmProgram *program)
 					 errmsg("incremental view index identity not set in binary upgrade mode")));
 
 		/*
-		 * TOAST has consumed its slots; index_create must still create
-		 * storage.
+		 * Use dedicated identity slots, leaving TOAST identity untouched.
+		 * index_create must still create storage.
 		 */
+		saved_index_oid = binary_upgrade_next_index_pg_class_oid;
+		saved_index_file = binary_upgrade_next_index_pg_class_relfilenumber;
 		binary_upgrade_next_index_pg_class_oid = binary_upgrade_next_ivm_index_oid;
 		binary_upgrade_next_index_pg_class_relfilenumber =
 			binary_upgrade_next_ivm_index_relfilenumber;
@@ -881,6 +1030,11 @@ create_key_index(Oid matviewOid, IvmProgram *program)
 							InvalidRelFileNumber, info, names, BTREE_AM_OID, tablespace,
 							collations, opclasses, NULL, options, NULL, (Datum) 0,
 							0, 0, false, true, NULL);
+	if (IsBinaryUpgrade)
+	{
+		binary_upgrade_next_index_pg_class_oid = saved_index_oid;
+		binary_upgrade_next_index_pg_class_relfilenumber = saved_index_file;
+	}
 	ObjectAddressSet(indexaddr, RelationRelationId, indexoid);
 	ObjectAddressSet(viewaddr, RelationRelationId, matviewOid);
 	recordDependencyOn(&indexaddr, &viewaddr, DEPENDENCY_INTERNAL);

@@ -645,6 +645,15 @@ ER_get_flat_size(ExpandedObjectHeader *eohptr)
 		erh->er_typmod = tupdesc->tdtypmod;
 	}
 
+	/* A cached physical tuple must not bypass public-row payload removal. */
+	if (TupleDescHasInternalAttrs(erh->er_tupdesc) &&
+		(erh->flags & ER_FLAG_FVALUE_VALID))
+	{
+		deconstruct_expanded_record(erh);
+		erh->flags &= ~ER_FLAG_FVALUE_VALID;
+		erh->flat_size = 0;
+	}
+
 	/*
 	 * If we have a valid flattened value without out-of-line fields, we can
 	 * just use it as-is.
@@ -800,6 +809,14 @@ expanded_record_fetch_tupdesc(ExpandedRecordHeader *erh)
 HeapTuple
 expanded_record_get_tuple(ExpandedRecordHeader *erh)
 {
+	/* Internal storage values cannot escape through the cached tuple. */
+	if (TupleDescHasInternalAttrs(erh->er_tupdesc) &&
+		!ExpandedRecordIsEmpty(erh))
+	{
+		deconstruct_expanded_record(erh);
+		return heap_form_public_tuple(erh->er_tupdesc, erh->dvalues, erh->dnulls);
+	}
+
 	/* Easy case if we still have original tuple */
 	if (erh->flags & ER_FLAG_FVALUE_VALID)
 		return erh->fvalue;
@@ -889,6 +906,15 @@ deconstruct_expanded_record(ExpandedRecordHeader *erh)
 		/* If record was empty, instantiate it as a row of nulls */
 		memset(dvalues, 0, nfields * sizeof(Datum));
 		memset(dnulls, true, nfields * sizeof(bool));
+	}
+
+	for (int i = 0; i < nfields; i++)
+	{
+		if (TupleDescAttr(tupdesc, i)->attisinternal)
+		{
+			dvalues[i] = (Datum) 0;
+			dnulls[i] = true;
+		}
 	}
 
 	/* Mark the dvalues as valid */

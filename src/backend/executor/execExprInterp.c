@@ -5597,7 +5597,7 @@ ExecEvalWholeRowVar(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
 			 * column names below.
 			 */
 			oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_query_memory);
-			output_tupdesc = CreateTupleDescCopy(slot->tts_tupleDescriptor);
+			output_tupdesc = CreateTupleDescCopyPublic(slot->tts_tupleDescriptor);
 			MemoryContextSwitchTo(oldcontext);
 
 			/*
@@ -5677,9 +5677,9 @@ ExecEvalWholeRowVar(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
 	 *
 	 * (Note: it is critical that we not change the slot's state here.)
 	 */
-	tuple = toast_build_flattened_tuple(slot->tts_tupleDescriptor,
-										slot->tts_values,
-										slot->tts_isnull);
+	tuple = heap_form_public_tuple(slot->tts_tupleDescriptor,
+								   slot->tts_values,
+								   slot->tts_isnull);
 	dtuple = tuple->t_data;
 
 	/*

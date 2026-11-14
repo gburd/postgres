@@ -80,6 +80,20 @@ CREATE MATERIALIZED VIEW ivm_c WITH (incremental_view_maintenance) AS
 ALTER INDEX ivm_c_ivm_key RENAME TO "quote'; SELECT 1; --";
 CREATE TABLE ivm_c_ivm_key (k int);
 
+CREATE TABLE ivm_state_base (k int, v int);
+INSERT INTO ivm_state_base VALUES (1, 2), (1, 4), (2, NULL);
+CREATE MATERIALIZED VIEW ivm_state WITH (incremental_view_maintenance) AS
+ SELECT k, count(v) AS n, sum(v) AS total, avg(v) AS mean
+ FROM ivm_state_base GROUP BY k;
+COMMENT ON COLUMN ivm_state.total IS 'public aggregate comment';
+ALTER MATERIALIZED VIEW ivm_state ALTER COLUMN total SET STATISTICS 42;
+-- Internal metadata must not produce user-facing column commands.
+UPDATE pg_attribute SET attstattarget = 123
+ WHERE attrelid = 'ivm_state'::regclass AND attisinternal;
+INSERT INTO pg_description
+ SELECT attrelid, 'pg_class'::regclass, attnum, 'internal aggregate comment'
+ FROM pg_attribute WHERE attrelid = 'ivm_state'::regclass AND attisinternal;
+
 -- Exercise pg_init_privs treatment of pg_language outside an extension.  The
 -- ALTER would be silly in a non-test database.
 ALTER EXTENSION plpgsql DROP LANGUAGE plpgsql;
@@ -145,6 +159,18 @@ foreach my $case (@fmt_cases)
 	is($stderr, '',
 		"pg_restore$space_rextra $fmt$space_dextra => plain: no stderr");
 	my $sql_from_pg_restore = $stdout;
+	unlike(
+		$sql_from_pg_restore,
+		qr/pg_ivm_state_|internal aggregate comment/,
+		"logical $fmt dump does not name internal columns");
+	like(
+		$sql_from_pg_restore,
+		qr/COMMENT ON COLUMN public.ivm_state.total/,
+		"logical $fmt dump retains public column comment");
+	like(
+		$sql_from_pg_restore,
+		qr/ALTER COLUMN total SET STATISTICS 42/,
+		"logical $fmt dump retains public column statistics target");
 	# first time through, save for comparison
 	$want_dump_sql = $sql_from_pg_restore unless $want_dump_sql;
 
@@ -186,6 +212,24 @@ foreach my $case (@fmt_cases)
 	);
 	is($stderr, '',
 		"restore$space_rextra via $fmt$space_dextra => plain: no stderr");
+
+	is( $node->safe_psql(
+			'regression_utf8', q{
+		SELECT count(*) > 0 FROM pg_attribute
+		 WHERE attrelid = 'ivm_state'::regclass AND attisinternal
+	}),
+		't',
+		"logical $fmt restore regenerates aggregate state");
+	$node->safe_psql('regression_utf8',
+		'INSERT INTO ivm_state_base VALUES (1, 9)');
+	is( $node->safe_psql(
+			'regression_utf8', q{
+		SELECT n, total, mean = 5 FROM ivm_state WHERE k = 1;
+	}),
+		'3|15|t',
+		"logical $fmt restore maintains regenerated state");
+	$node->safe_psql('regression_utf8',
+		'DELETE FROM ivm_state_base WHERE v = 9');
 
 	# tar fmt: test restore.sql
 	next unless $fmt eq 'tar';
@@ -245,6 +289,46 @@ foreach my $case (@fmt_cases)
 		Test::More->builder->todo_end if $space_dextra =~ /inserts/;
 	}
 }
+
+# Public column renames can change the compiler's choice of hidden names.
+$node->safe_psql(
+	'postgres', q{
+	CREATE DATABASE ivm_stats;
+});
+$node->safe_psql(
+	'ivm_stats', q{
+	CREATE TABLE b(k int, v int);
+	INSERT INTO b VALUES (1, 2), (1, 4), (2, NULL);
+	CREATE MATERIALIZED VIEW m WITH (incremental_view_maintenance) AS
+	 SELECT k AS pg_ivm_state_3_0, sum(v) AS total FROM b GROUP BY k;
+	ALTER MATERIALIZED VIEW m RENAME COLUMN pg_ivm_state_3_0 TO k;
+	ANALYZE m;
+});
+my $stats_dump = "$backupdir/ivm-stats.sql";
+$node->command_ok(
+	[
+		'pg_dump', '--statistics',
+		'-f', $stats_dump,
+		$node->connstr('ivm_stats')
+	],
+	'dump aggregate statistics after public column rename');
+unlike(slurp_file($stats_dump), qr/pg_ivm_state_/,
+	'logical statistics dump omits internal column names');
+like(
+	slurp_file($stats_dump),
+	qr/'attname', 'total'/,
+	'logical statistics dump retains public column statistics');
+$node->safe_psql('postgres', 'CREATE DATABASE ivm_stats_restored');
+$node->command_ok(
+	[
+		'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-f', $stats_dump,
+		'-d', $node->connstr('ivm_stats_restored')
+	],
+	'restore statistics with regenerated internal names');
+$node->safe_psql('ivm_stats_restored', 'INSERT INTO b VALUES (1, 9)');
+is( $node->safe_psql('ivm_stats_restored', 'SELECT total FROM m WHERE k = 1'),
+	'15',
+	'maintain state after restoring public statistics');
 
 # Owned indexes can live apart from their views, including in a nonstandard
 # database default tablespace.  Test metadata-only INDEX entries as well.

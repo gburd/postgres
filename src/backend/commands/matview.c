@@ -23,6 +23,7 @@
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_matview_ivm.h"
 #include "catalog/pg_opclass.h"
 #include "commands/matview.h"
 #include "commands/matview_ivm.h"
@@ -37,10 +38,12 @@
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 
 
 typedef struct
@@ -64,6 +67,8 @@ static uint64 refresh_matview_datafill(DestReceiver *dest, Query *query,
 									   const char *queryString, bool is_create);
 static void refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 								   int save_sec_context);
+static void refresh_by_state_diff(Relation matviewRel, Relation tempRel, Oid diffOid);
+static bool refresh_physical_equal(TupleTableSlot *oldslot, TupleTableSlot *newslot);
 static void refresh_by_heap_swap(Oid matviewOid, Oid OIDNewHeap, char relpersistence);
 static bool is_usable_unique_index(Relation indexRel);
 static void OpenMatViewIncrementalMaintenance(void);
@@ -355,8 +360,11 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 		DestReceiver *dest;
 
 		dest = CreateTransientRelDestReceiver(OIDNewHeap);
-		processed = refresh_matview_datafill(dest, dataQuery, queryString,
-											 is_create);
+		if (IvmHasAggregateState(matviewOid))
+			processed = IvmPopulateMatView(matviewRel, dataQuery, dest, queryString);
+		else
+			processed = refresh_matview_datafill(dest, dataQuery, queryString,
+												 is_create);
 	}
 
 	/* Make the matview match the newly generated data. */
@@ -637,6 +645,19 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	ListCell   *indexoidscan;
 	int16		relnatts;
 	Oid		   *opUsedForQual;
+	bool		hasState = IvmHasAggregateState(matviewOid);
+	Oid			keyindex = InvalidOid;
+
+	if (hasState)
+	{
+		HeapTuple	tuple;
+
+		tuple = SearchSysCache1(MATVIEWIVMRELID, ObjectIdGetDatum(matviewOid));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "cache lookup failed for incremental materialized view %u", matviewOid);
+		keyindex = ((Form_pg_matview_ivm) GETSTRUCT(tuple))->ivmkeyidx;
+		ReleaseSysCache(tuple);
+	}
 
 	initStringInfo(&querybuf);
 	matviewRel = table_open(matviewOid, NoLock);
@@ -676,32 +697,36 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	 * keep ".*" from being expanded into multiple columns in a SELECT list.
 	 * Compare ruleutils.c's get_variable().
 	 */
-	resetStringInfo(&querybuf);
-	appendStringInfo(&querybuf,
-					 "SELECT newdata.*::%s FROM %s newdata "
-					 "WHERE newdata.* IS NOT NULL AND EXISTS "
-					 "(SELECT 1 FROM %s newdata2 WHERE newdata2.* IS NOT NULL "
-					 "AND newdata2.* OPERATOR(pg_catalog.*=) newdata.* "
-					 "AND newdata2.ctid OPERATOR(pg_catalog.<>) "
-					 "newdata.ctid)",
-					 tempname, tempname, tempname);
-	if (SPI_execute(querybuf.data, false, 1) != SPI_OK_SELECT)
-		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
-	if (SPI_processed > 0)
+	if (!hasState)
 	{
-		/*
-		 * Note that this ereport() is returning data to the user.  Generally,
-		 * we would want to make sure that the user has been granted access to
-		 * this data.  However, REFRESH MAT VIEW is only able to be run by the
-		 * owner of the mat view (or a superuser) and therefore there is no
-		 * need to check for access to data in the mat view.
-		 */
-		ereport(ERROR,
-				(errcode(ERRCODE_CARDINALITY_VIOLATION),
-				 errmsg("new data for materialized view \"%s\" contains duplicate rows without any null columns",
-						RelationGetRelationName(matviewRel)),
-				 errdetail("Row: %s",
-						   SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1))));
+		resetStringInfo(&querybuf);
+		appendStringInfo(&querybuf,
+						 "SELECT newdata.*::%s FROM %s newdata "
+						 "WHERE newdata.* IS NOT NULL AND EXISTS "
+						 "(SELECT 1 FROM %s newdata2 WHERE newdata2.* IS NOT NULL "
+						 "AND newdata2.* OPERATOR(pg_catalog.*=) newdata.* "
+						 "AND newdata2.ctid OPERATOR(pg_catalog.<>) "
+						 "newdata.ctid)",
+						 tempname, tempname, tempname);
+		if (SPI_execute(querybuf.data, false, 1) != SPI_OK_SELECT)
+			elog(ERROR, "SPI_exec failed: %s", querybuf.data);
+		if (SPI_processed > 0)
+		{
+			/*
+			 * Note that this ereport() is returning data to the user.
+			 * Generally, we would want to make sure that the user has been
+			 * granted access to this data.  However, REFRESH MAT VIEW is only
+			 * able to be run by the owner of the mat view (or a superuser)
+			 * and therefore there is no need to check for access to data in
+			 * the mat view.
+			 */
+			ereport(ERROR,
+					(errcode(ERRCODE_CARDINALITY_VIOLATION),
+					 errmsg("new data for materialized view \"%s\" contains duplicate rows without any null columns",
+							RelationGetRelationName(matviewRel)),
+					 errdetail("Row: %s",
+							   SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1))));
+		}
 	}
 
 	/*
@@ -723,25 +748,36 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	SetUserIdAndSecContext(relowner,
 						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
 	resetStringInfo(&querybuf);
-	appendStringInfo(&querybuf,
-					 "ALTER TABLE %s ADD COLUMN newdata %s",
-					 diffname, tempname);
+	if (hasState)
+		appendStringInfo(&querybuf,
+						 "ALTER TABLE %s ADD COLUMN newtid pg_catalog.tid", diffname);
+	else
+		appendStringInfo(&querybuf,
+						 "ALTER TABLE %s ADD COLUMN newdata %s",
+						 diffname, tempname);
 	if (SPI_exec(querybuf.data, 0) != SPI_OK_UTILITY)
 		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
 	/* Start building the query for populating the diff table. */
 	resetStringInfo(&querybuf);
-	appendStringInfo(&querybuf,
-					 "INSERT INTO %s "
-					 "SELECT mv.ctid AS tid, newdata.*::%s AS newdata "
-					 "FROM %s mv FULL JOIN %s newdata ON (",
-					 diffname, tempname, matviewname, tempname);
+	if (hasState)
+		appendStringInfo(&querybuf,
+						 "INSERT INTO %s SELECT mv.ctid, newdata.ctid "
+						 "FROM %s mv FULL JOIN %s newdata ON (",
+						 diffname, matviewname, tempname);
+	else
+		appendStringInfo(&querybuf,
+						 "INSERT INTO %s "
+						 "SELECT mv.ctid AS tid, newdata.*::%s AS newdata "
+						 "FROM %s mv FULL JOIN %s newdata ON (",
+						 diffname, tempname, matviewname, tempname);
 
 	/*
 	 * Get the list of index OIDs for the table from the relcache, and look up
 	 * each one in the pg_index syscache.  We will test for equality on all
 	 * columns present in all unique indexes which only reference columns and
-	 * include all rows.
+	 * include all rows.  Stateful views match only on their owned group key
+	 * index; changes to other unique columns must not affect group identity.
 	 */
 	tupdesc = matviewRel->rd_att;
 	opUsedForQual = palloc0_array(Oid, relnatts);
@@ -755,7 +791,8 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 		Relation	indexRel;
 
 		indexRel = index_open(indexoid, RowExclusiveLock);
-		if (is_usable_unique_index(indexRel))
+		if (is_usable_unique_index(indexRel) &&
+			(!hasState || indexoid == keyindex))
 		{
 			Form_pg_index indexStruct = indexRel->rd_index;
 			int			indnkeyatts = indexStruct->indnkeyatts;
@@ -857,10 +894,13 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 				errmsg("could not find suitable unique index on materialized view \"%s\"",
 					   RelationGetRelationName(matviewRel)));
 
-	appendStringInfoString(&querybuf,
-						   " AND newdata.* OPERATOR(pg_catalog.*=) mv.*) "
-						   "WHERE newdata.* IS NULL OR mv.* IS NULL "
-						   "ORDER BY tid");
+	if (hasState)
+		appendStringInfoString(&querybuf, ") ORDER BY mv.ctid");
+	else
+		appendStringInfoString(&querybuf,
+							   " AND newdata.* OPERATOR(pg_catalog.*=) mv.*) "
+							   "WHERE newdata.* IS NULL OR mv.* IS NULL "
+							   "ORDER BY tid");
 
 	/* Populate the temporary "diff" table. */
 	if (SPI_exec(querybuf.data, 0) != SPI_OK_INSERT)
@@ -877,30 +917,36 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	if (SPI_exec(querybuf.data, 0) != SPI_OK_UTILITY)
 		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
-	OpenMatViewIncrementalMaintenance();
+	if (hasState)
+		refresh_by_state_diff(matviewRel, tempRel,
+							  get_relname_relid(diffrelname, RelationGetNamespace(tempRel)));
+	else
+	{
+		OpenMatViewIncrementalMaintenance();
 
-	/* Deletes must come before inserts; do them first. */
-	resetStringInfo(&querybuf);
-	appendStringInfo(&querybuf,
-					 "DELETE FROM %s mv WHERE ctid OPERATOR(pg_catalog.=) ANY "
-					 "(SELECT diff.tid FROM %s diff "
-					 "WHERE diff.tid IS NOT NULL "
-					 "AND diff.newdata IS NULL)",
-					 matviewname, diffname);
-	if (SPI_exec(querybuf.data, 0) != SPI_OK_DELETE)
-		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
+		/* Deletes must come before inserts; do them first. */
+		resetStringInfo(&querybuf);
+		appendStringInfo(&querybuf,
+						 "DELETE FROM %s mv WHERE ctid OPERATOR(pg_catalog.=) ANY "
+						 "(SELECT diff.tid FROM %s diff "
+						 "WHERE diff.tid IS NOT NULL "
+						 "AND diff.newdata IS NULL)",
+						 matviewname, diffname);
+		if (SPI_exec(querybuf.data, 0) != SPI_OK_DELETE)
+			elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
-	/* Inserts go last. */
-	resetStringInfo(&querybuf);
-	appendStringInfo(&querybuf,
-					 "INSERT INTO %s SELECT (diff.newdata).* "
-					 "FROM %s diff WHERE tid IS NULL",
-					 matviewname, diffname);
-	if (SPI_exec(querybuf.data, 0) != SPI_OK_INSERT)
-		elog(ERROR, "SPI_exec failed: %s", querybuf.data);
+		/* Inserts go last. */
+		resetStringInfo(&querybuf);
+		appendStringInfo(&querybuf,
+						 "INSERT INTO %s SELECT (diff.newdata).* "
+						 "FROM %s diff WHERE tid IS NULL",
+						 matviewname, diffname);
+		if (SPI_exec(querybuf.data, 0) != SPI_OK_INSERT)
+			elog(ERROR, "SPI_exec failed: %s", querybuf.data);
 
-	/* We're done maintaining the materialized view. */
-	CloseMatViewIncrementalMaintenance();
+		/* We're done maintaining the materialized view. */
+		CloseMatViewIncrementalMaintenance();
+	}
 	table_close(tempRel, NoLock);
 	table_close(matviewRel, NoLock);
 
@@ -913,6 +959,110 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	/* Close SPI context. */
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "SPI_finish failed");
+}
+
+/*
+ * Compare physical values rather than public composites, which omit state.
+ */
+static bool
+refresh_physical_equal(TupleTableSlot *oldslot, TupleTableSlot *newslot)
+{
+	TupleDesc	desc = oldslot->tts_tupleDescriptor;
+
+	slot_getallattrs(oldslot);
+	slot_getallattrs(newslot);
+	Assert(desc->natts == newslot->tts_tupleDescriptor->natts);
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		if (attr->attisdropped)
+			continue;
+		if (oldslot->tts_isnull[i] != newslot->tts_isnull[i])
+			return false;
+		if (!oldslot->tts_isnull[i] &&
+			!datum_image_eq(oldslot->tts_values[i], newslot->tts_values[i],
+							attr->attbyval, attr->attlen))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Apply a ctid diff without passing physical state through SQL composites.
+ * Delete all changed rows before inserting replacements so additional unique
+ * indexes can accept values exchanged between groups.
+ */
+static void
+refresh_by_state_diff(Relation matviewRel, Relation tempRel, Oid diffOid)
+{
+	Relation	diffRel = table_open(diffOid, AccessShareLock);
+	TableScanDesc scan;
+	TupleTableSlot *diffslot = table_slot_create(diffRel, NULL);
+	TupleTableSlot *oldslot = table_slot_create(matviewRel, NULL);
+	TupleTableSlot *newslot = table_slot_create(tempRel, NULL);
+	Tuplestorestate *rows = tuplestore_begin_heap(false, false, work_mem);
+	EState	   *estate;
+	ResultRelInfo *rri;
+	TupleTableSlot *readslot;
+	CommandId	cid;
+
+	/* SPI advanced the command counter, but not our outer snapshot. */
+	PushCopiedSnapshot(GetActiveSnapshot());
+	UpdateActiveSnapshotCommandId();
+	scan = table_beginscan(diffRel, GetActiveSnapshot(), 0, NULL, 0);
+	while (table_scan_getnextslot(scan, ForwardScanDirection, diffslot))
+	{
+		bool		oldnull;
+		bool		newnull;
+		Datum		oldtid = slot_getattr(diffslot, 1, &oldnull);
+		Datum		newtid = slot_getattr(diffslot, 2, &newnull);
+
+		CHECK_FOR_INTERRUPTS();
+		ExecClearTuple(oldslot);
+		ExecClearTuple(newslot);
+		if (!oldnull &&
+			!table_tuple_fetch_row_version(matviewRel, DatumGetItemPointer(oldtid),
+										   GetActiveSnapshot(), oldslot))
+			elog(ERROR, "could not fetch old materialized view row");
+		if (!newnull &&
+			!table_tuple_fetch_row_version(tempRel, DatumGetItemPointer(newtid),
+										   GetActiveSnapshot(), newslot))
+			elog(ERROR, "could not fetch new materialized view row");
+		if (!oldnull && !newnull && refresh_physical_equal(oldslot, newslot))
+			continue;
+		if (!newnull)
+			tuplestore_puttupleslot(rows, newslot);
+		if (!oldnull)
+			simple_table_tuple_delete(matviewRel, DatumGetItemPointer(oldtid),
+									  GetActiveSnapshot());
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(diffslot);
+	ExecDropSingleTupleTableSlot(newslot);
+	table_close(diffRel, AccessShareLock);
+
+	estate = CreateExecutorState();
+	rri = makeNode(ResultRelInfo);
+	InitResultRelInfo(rri, matviewRel, 0, NULL, 0);
+	ExecOpenIndices(rri, false);
+	readslot = MakeSingleTupleTableSlot(RelationGetDescr(matviewRel), &TTSOpsMinimalTuple);
+	cid = GetCurrentCommandId(true);
+	tuplestore_rescan(rows);
+	while (tuplestore_gettupleslot(rows, true, false, readslot))
+	{
+		CHECK_FOR_INTERRUPTS();
+		ResetPerTupleExprContext(estate);
+		ExecCopySlot(oldslot, readslot);
+		table_tuple_insert(matviewRel, oldslot, cid, 0, NULL);
+		list_free(ExecInsertIndexTuples(rri, estate, 0, oldslot, NIL, NULL));
+	}
+	ExecDropSingleTupleTableSlot(readslot);
+	ExecDropSingleTupleTableSlot(oldslot);
+	tuplestore_end(rows);
+	ExecCloseIndices(rri);
+	FreeExecutorState(estate);
+	PopActiveSnapshot();
 }
 
 /*

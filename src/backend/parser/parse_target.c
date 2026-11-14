@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_type.h"
 #include "funcapi.h"
@@ -29,6 +30,7 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 
 static void markTargetListOrigin(ParseState *pstate, TargetEntry *tle,
 								 Var *var, int levelsup);
@@ -786,6 +788,18 @@ transformAssignmentIndirection(ParseState *pstate,
 						 parser_errposition(pstate, location)));
 
 			attnum = get_attnum(typrelid, strVal(n));
+			if (attnum > 0)
+			{
+				HeapTuple	attribute = SearchSysCache2(ATTNUM,
+														ObjectIdGetDatum(typrelid), Int16GetDatum(attnum));
+
+				if (HeapTupleIsValid(attribute))
+				{
+					if (((Form_pg_attribute) GETSTRUCT(attribute))->attisinternal)
+						attnum = InvalidAttrNumber;
+					ReleaseSysCache(attribute);
+				}
+			}
 			if (attnum == InvalidAttrNumber)
 				ereport(ERROR,
 						(errcode(ERRCODE_UNDEFINED_COLUMN),
@@ -1036,7 +1050,7 @@ checkInsertTargets(ParseState *pstate, List *cols, List **attrnos)
 
 			attr = TupleDescAttr(pstate->p_target_relation->rd_att, i);
 
-			if (attr->attisdropped)
+			if (attr->attisdropped || attr->attisinternal)
 				continue;
 
 			col = makeNode(ResTarget);
@@ -1478,7 +1492,7 @@ ExpandRowReference(ParseState *pstate, Node *expr,
 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
 		FieldSelect *fselect;
 
-		if (att->attisdropped)
+		if (att->attisdropped || att->attisinternal)
 			continue;
 
 		fselect = makeNode(FieldSelect);

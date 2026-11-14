@@ -498,6 +498,74 @@ if (!defined($ENV{oldinstall}) && !defined($ENV{olddump}))
 		'upgrade fixture has base and materialized view TOAST identities');
 }
 
+# Exercise both pre-state development sources and sources with physical state.
+my ($ivm_state_layout, $ivm_state_identity,
+	$ivm_state_versions, $ivm_has_state);
+my $ivm_state_identity_query = q{
+	SELECT c.oid, c.relfilenode, c.reltoastrelid, t.relfilenode,
+	 ti.indexrelid, tic.relfilenode, m.ivmkeyidx, k.relfilenode
+	FROM pg_class c JOIN pg_matview_ivm m ON m.ivmrelid = c.oid
+	LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+	LEFT JOIN pg_index ti ON ti.indrelid = t.oid
+	LEFT JOIN pg_class tic ON tic.oid = ti.indexrelid
+	LEFT JOIN pg_class k ON k.oid = m.ivmkeyidx
+	WHERE c.oid = 'ivm_state_upgrade'::regclass
+};
+my $ivm_state_layout_query = q{
+	SELECT attnum, attname, atttypid, atttypmod, attlen, attalign,
+	 attbyval, attstorage, attcompression, attisdropped
+	FROM pg_attribute WHERE attrelid = 'ivm_state_upgrade'::regclass
+	AND attnum > 0 ORDER BY attnum
+};
+my $ivm_state_versions_query = q{
+	SELECT attnum, attversion FROM pg_attribute
+	WHERE attrelid = 'ivm_state_upgrade'::regclass AND attnum > 0 ORDER BY attnum
+};
+my $has_ivm = $oldnode->safe_psql(
+	'postgres', q{
+	SELECT to_regclass('pg_catalog.pg_matview_ivm') IS NOT NULL
+}) eq 't';
+if ($has_ivm)
+{
+	$oldnode->safe_psql(
+		'postgres', q{
+		CREATE TABLE ivm_state_upgrade_base (k int, v int);
+		INSERT INTO ivm_state_upgrade_base VALUES (1, 2), (1, 4), (2, NULL);
+		CREATE MATERIALIZED VIEW ivm_state_upgrade
+		 WITH (incremental_view_maintenance) AS
+		 SELECT k AS pg_ivm_state_5_0, count(v) AS n, sum(v) AS total, avg(v) AS mean
+		 FROM ivm_state_upgrade_base GROUP BY k;
+		ALTER MATERIALIZED VIEW ivm_state_upgrade RENAME COLUMN pg_ivm_state_5_0 TO k;
+		COMMENT ON COLUMN ivm_state_upgrade.total IS 'public state total';
+		ALTER MATERIALIZED VIEW ivm_state_upgrade ALTER COLUMN total SET STATISTICS 42;
+	});
+	$ivm_state_layout =
+	  $oldnode->safe_psql('postgres', $ivm_state_layout_query);
+	$ivm_state_identity =
+	  $oldnode->safe_psql('postgres', $ivm_state_identity_query);
+	my $has_attversion = $oldnode->safe_psql(
+		'postgres', q{
+		SELECT EXISTS (SELECT FROM pg_attribute
+		 WHERE attrelid = 'pg_attribute'::regclass AND attname = 'attversion')
+	}) eq 't';
+	$ivm_state_versions =
+	  $oldnode->safe_psql('postgres', $ivm_state_versions_query)
+	  if $has_attversion;
+	$ivm_has_state = $oldnode->safe_psql(
+		'postgres', q{
+		SELECT EXISTS (SELECT FROM pg_attribute
+		 WHERE attrelid = 'pg_attribute'::regclass AND attname = 'attisinternal')
+	}) eq 't';
+	is( $oldnode->safe_psql(
+			'postgres', q{
+		SELECT relnatts, reltoastrelid <> 0, ivmkeyidx <> 0
+		FROM pg_class JOIN pg_matview_ivm ON ivmrelid = oid
+		WHERE oid = 'ivm_state_upgrade'::regclass
+	}),
+		$ivm_has_state ? '11|t|t' : '4|t|f',
+		'source aggregate has stateful or legacy public-only layout');
+}
+
 # Take a dump before performing the upgrade as a base comparison. Note
 # that we need to use pg_dumpall from the new node here.
 my @dump_command = (
@@ -659,6 +727,33 @@ if (defined($ivm_identity))
 	);
 }
 
+if ($has_ivm)
+{
+	is($newnode->safe_psql('postgres', $ivm_state_layout_query),
+		$ivm_state_layout,
+		'upgrade preserves aggregate physical column layout');
+	is( $newnode->safe_psql('postgres', $ivm_state_identity_query),
+		$ivm_state_identity,
+		'upgrade preserves aggregate heap, TOAST, and index identities');
+	is( $newnode->safe_psql('postgres', $ivm_state_versions_query),
+		$ivm_state_versions,
+		'upgrade preserves public and internal attribute versions'
+	) if defined($ivm_state_versions);
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT n, total, mean = 3 FROM ivm_state_upgrade WHERE k = 1
+	}),
+		'2|6|t',
+		'upgraded aggregate reads transferred physical tuples');
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT count(*) FROM pg_attribute
+		WHERE attrelid = 'ivm_state_upgrade'::regclass AND attisinternal
+	}),
+		$ivm_has_state ? '7' : '0',
+		'upgrade preserves internal attributes or legacy public-only shape');
+}
+
 # The 8-byte OID has been carried.
 if (!defined($ENV{oldinstall}))
 {
@@ -727,5 +822,29 @@ my $dump2_filtered = filter_dump(0, $oldnode->pg_version, $dump2_file);
 # Compare the two dumps, there should be no differences.
 compare_files($dump1_filtered, $dump2_filtered,
 	'old and new dumps match after pg_upgrade');
+
+if ($has_ivm)
+{
+	$newnode->safe_psql('postgres',
+		'INSERT INTO ivm_state_upgrade_base VALUES (1, 9)');
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT n, total, mean = 5 FROM ivm_state_upgrade WHERE k = 1
+	}),
+		'3|15|t',
+		'first post-upgrade write maintains aggregate');
+	$newnode->safe_psql('postgres',
+		'REFRESH MATERIALIZED VIEW ivm_state_upgrade');
+	is($newnode->safe_psql('postgres', $ivm_state_layout_query),
+		$ivm_state_layout, 'refresh preserves upgraded aggregate layout');
+	$newnode->safe_psql('postgres',
+		'DELETE FROM ivm_state_upgrade_base WHERE v = 2');
+	is( $newnode->safe_psql(
+			'postgres', q{
+		SELECT n, total, mean = 6.5 FROM ivm_state_upgrade WHERE k = 1
+	}),
+		'2|13|t',
+		'post-refresh write maintains upgraded aggregate');
+}
 
 done_testing();

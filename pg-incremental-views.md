@@ -151,7 +151,10 @@ and its count of non-NULL inputs.  The state is needed because a final
 value can't be reversed; for example `sum(numeric)` tracks how many
 inputs have the maximum scale (`numeric.c:4773`).
 
-For `internal` states the stored form is the `aggserialfn` output.  That
+The implemented slice stores SQL-typed moving states for grouped counts and
+integer sums and averages.  The following serialized-state design remains
+planned, not implemented.  For `internal` states the stored form is the
+`aggserialfn` output.  That
 is a wire format, not an on-disk one, and it changes: commit
 `d699687b329` (2025-08) changed the serialised form of the `int128`-based
 states.  So `ivmstateversion` records the server version that wrote the
@@ -159,7 +162,7 @@ states, and pg_upgrade marks every view with a different version as
 stale (section 8), to be refreshed after upgrade.  Patch 1 checks
 `d699687b329`'s change against this rule as its test case.
 
-**Internal columns** carry a new `pg_attribute.attisinternal` flag.
+**Internal columns** carry the implemented `pg_attribute.attisinternal` flag.
 They are excluded from:
 
 - `*` expansion, the way dropped columns are (`parse_relation.c:3181`);
@@ -708,13 +711,28 @@ IVM replication/recovery tests passed at this revision.  A moved index's
 nondefault-tablespace identity was checked by binary schema restore, not
 by a full physical upgrade across catalog versions.
 
+**SQL-typed aggregate-state slice.**  Grouped delta
+maintenance now supports `count(expression)`, `sum(int2/int4)`, and `avg(int2/int4)`,
+including mixtures with `count(*)`.  Catalog moving transition, inverse,
+and final functions operate on SQL-typed states in internal physical columns.
+A separate public composite descriptor and NULL payloads keep those states
+out of SQL row values.  Population and fallback recomputation fold projected
+inputs through the same state engine.  Concurrent refresh compares physical
+rows by group key and transfers changed state even when visible results agree.
+The existing key limits and recomputation fallbacks remain in effect.
+
+The integrated regression, isolation, injection, dump, and upgrade tests pass,
+including public composite binary round trips, speculative retries, and
+changed-state concurrent refresh.  Physical upgrade tests cover both legacy
+public-only heaps and new stateful heaps, checking attribute versions and heap,
+TOAST, and owned-index identities.  This slice does not complete 3b.
+
 **Remaining milestones, in dependency order:**
 
-1. Finish 3b's aggregate-state design and implementation: internal
-   columns with a consumer, moving transition/inverse/final calls,
-   state lifetime and persistence, and correct empty/all-NULL groups.
-   Preserve recomputation for unsupported or unsafe cases.  The count
-   path does not settle the aggregate-context or composite-type design.
+1. Extend 3b beyond SQL-typed grouped states: serialized `internal` states,
+   scalar delta maintenance, and state-version invalidation.  An aggregate
+   call context remains deferred until a support function needs it.  Preserve
+   recomputation for unsupported or unsafe cases.
 2. Add patch 4's private read-time `IvmOverlay`.  Until then, a writer
    reads the old materialized result before commit; the north-star
    statement-snapshot contract in section 1 is not yet implemented.

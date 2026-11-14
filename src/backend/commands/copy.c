@@ -1081,7 +1081,8 @@ CopyGetAttnums(TupleDesc tupDesc, Relation rel, List *attnamelist)
 		{
 			CompactAttribute *attr = TupleDescCompactAttr(tupDesc, i);
 
-			if (attr->attisdropped || attr->attgenerated)
+			if (attr->attisdropped || TupleDescAttr(tupDesc, i)->attisinternal ||
+				attr->attgenerated)
 				continue;
 			attnums = lappend_int(attnums, i + 1);
 		}
@@ -1103,7 +1104,7 @@ CopyGetAttnums(TupleDesc tupDesc, Relation rel, List *attnamelist)
 			{
 				Form_pg_attribute att = TupleDescAttr(tupDesc, i);
 
-				if (att->attisdropped)
+				if (att->attisdropped || att->attisinternal)
 					continue;
 				if (namestrcmp(&(att->attname), name) == 0)
 				{

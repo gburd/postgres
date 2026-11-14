@@ -189,9 +189,10 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
          that made them until it commits.
         </para>
         <para>
-         Views with grouping columns and only <literal>count(*)</literal>
-         aggregates can instead apply count changes without reading unchanged
-         base rows.  This requires fixed-width grouping keys, at most
+         Grouped views using <function>count</function>, or
+         <function>sum</function> and <function>avg</function> over
+         <type>smallint</type> and <type>integer</type>, can instead apply
+         captured changes without reading unchanged base rows.  This requires fixed-width grouping keys, at most
          <literal>INDEX_MAX_KEYS</literal> columns (normally 32), with a total
          aligned width no greater than one eighth of a database block.
          Such a view owns a unique <literal>NULLS NOT DISTINCT</literal> index
@@ -207,7 +208,13 @@ CREATE MATERIALIZED VIEW [ IF NOT EXISTS ] <replaceable>table_name</replaceable>
          the identifier length limit.
         </para>
         <para>
-         Count maintenance uses a <literal>ROW EXCLUSIVE</literal> view lock
+         Views using only <literal>count(*)</literal> use their visible counts
+         as state.  Other supported delta aggregates store their moving state
+         in internal columns that SQL cannot reference.  Whole-row values and
+         <command>COPY</command> omit that state.
+        </para>
+        <para>
+         Delta maintenance uses a <literal>ROW EXCLUSIVE</literal> view lock
          and locks the changed groups in key order, allowing independent
          groups to proceed concurrently.  It uses recomputation instead at
          <literal>SERIALIZABLE</literal> isolation, after

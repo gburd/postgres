@@ -154,6 +154,8 @@ typedef enum OidOptions
 /* global decls */
 static bool dosync = true;		/* Issue fsync() to make dump durable on disk. */
 
+static bool has_internal_attributes;
+
 static Oid	g_last_builtin_oid; /* value of the last builtin oid */
 
 /* The specified names/patterns should to match at least one entity */
@@ -2544,7 +2546,7 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 	nfields = 0;
 	for (i = 0; i < tbinfo->numatts; i++)
 	{
-		if (tbinfo->attisdropped[i])
+		if (tbinfo->attisdropped[i] || tbinfo->attisinternal[i])
 			continue;
 		if (tbinfo->attgenerated[i] && dopt->column_inserts)
 			continue;
@@ -9213,6 +9215,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 	int			i_attidentity;
 	int			i_attgenerated;
 	int			i_attisdropped;
+	int			i_attisinternal;
 	int			i_attlen;
 	int			i_attalign;
 	int			i_attislocal;
@@ -9228,6 +9231,17 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 	int			i_attfdwoptions;
 	int			i_attmissingval;
 	int			i_atthasdef;
+
+	/* Development sources can share a version number but differ in layout. */
+	if (fout->remoteVersion >= 190000)
+	{
+		res = ExecuteSqlQueryForSingleRow(fout,
+										  "SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute "
+										  "WHERE attrelid = 'pg_catalog.pg_attribute'::pg_catalog.regclass "
+										  "AND attname = 'attisinternal' AND NOT attisdropped)");
+		has_internal_attributes = PQgetvalue(res, 0, 0)[0] == 't';
+		PQclear(res);
+	}
 
 	/*
 	 * We want to perform just one query against pg_attribute, and then just
@@ -9300,6 +9314,9 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 						 "a.attalign,\n"
 						 "a.attislocal,\n"
 						 "pg_catalog.format_type(t.oid, a.atttypmod) AS atttypname,\n");
+
+	appendPQExpBufferStr(q, has_internal_attributes ?
+						 "a.attisinternal,\n" : "false AS attisinternal,\n");
 
 	/*
 	 * Read attoptions and attversion.
@@ -9454,6 +9471,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 	i_attidentity = PQfnumber(res, "attidentity");
 	i_attgenerated = PQfnumber(res, "attgenerated");
 	i_attisdropped = PQfnumber(res, "attisdropped");
+	i_attisinternal = PQfnumber(res, "attisinternal");
 	i_attlen = PQfnumber(res, "attlen");
 	i_attalign = PQfnumber(res, "attalign");
 	i_attislocal = PQfnumber(res, "attislocal");
@@ -9522,6 +9540,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 		tbinfo->attidentity = pg_malloc_array(char, numatts);
 		tbinfo->attgenerated = pg_malloc_array(char, numatts);
 		tbinfo->attisdropped = pg_malloc_array(bool, numatts);
+		tbinfo->attisinternal = pg_malloc_array(bool, numatts);
 		tbinfo->attlen = pg_malloc_array(int, numatts);
 		tbinfo->attalign = pg_malloc_array(char, numatts);
 		tbinfo->attislocal = pg_malloc_array(bool, numatts);
@@ -9557,6 +9576,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 			tbinfo->attidentity[j] = *(PQgetvalue(res, r, i_attidentity));
 			tbinfo->attgenerated[j] = *(PQgetvalue(res, r, i_attgenerated));
 			tbinfo->attisdropped[j] = (PQgetvalue(res, r, i_attisdropped)[0] == 't');
+			tbinfo->attisinternal[j] = (PQgetvalue(res, r, i_attisinternal)[0] == 't');
 
 			/*
 			 * ALTER TABLE DROP COLUMN does not clear attidentity, so we must
@@ -10153,6 +10173,8 @@ determineNotNullFlags(Archive *fout, PGresult *res, int r,
 bool
 shouldPrintColumn(const DumpOptions *dopt, const TableInfo *tbinfo, int colno)
 {
+	if (tbinfo->attisinternal[colno])
+		return false;
 	if (dopt->binary_upgrade)
 		return true;
 	if (tbinfo->attisdropped[colno])
@@ -11220,12 +11242,19 @@ dumpRelationStats_dumper(Archive *fout, const void *userArg, const TocEntry *te)
 		 * of pg_stats.  This may not work for all versions.
 		 */
 		if (fout->remoteVersion >= 190000)
+		{
 			appendPQExpBufferStr(query,
 								 "FROM pg_catalog.pg_stats s "
 								 "JOIN unnest($1) WITH ORDINALITY AS u (tableid, ord) "
 								 "ON s.tableid = u.tableid "
-								 "WHERE s.tableid = ANY($1) "
-								 "ORDER BY u.ord, s.attname, s.inherited");
+								 "WHERE s.tableid = ANY($1) ");
+			if (has_internal_attributes)
+				appendPQExpBufferStr(query,
+									 "AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a "
+									 "WHERE a.attrelid = s.tableid AND a.attname = s.attname "
+									 "AND a.attisinternal) ");
+			appendPQExpBufferStr(query, "ORDER BY u.ord, s.attname, s.inherited");
+		}
 		else
 			appendPQExpBufferStr(query,
 								 "FROM pg_catalog.pg_stats s "
@@ -11495,7 +11524,8 @@ dumpTableComment(Archive *fout, const TableInfo *tbinfo,
 									  .deps = &(tbinfo->dobj.dumpId),
 									  .nDeps = 1));
 		}
-		else if (objsubid > 0 && objsubid <= tbinfo->numatts)
+		else if (objsubid > 0 && objsubid <= tbinfo->numatts &&
+				 !tbinfo->attisinternal[objsubid - 1])
 		{
 			resetPQExpBuffer(tag);
 			appendPQExpBuffer(tag, "COLUMN %s.",
@@ -16724,6 +16754,9 @@ dumpTableSecLabel(Archive *fout, const TableInfo *tbinfo, const char *reltypenam
 		}
 		else
 		{
+			if (objsubid > 0 && objsubid <= tbinfo->numatts &&
+				tbinfo->attisinternal[objsubid - 1])
+				continue;
 			colname = getAttrName(objsubid, tbinfo);
 			/* first fmtXXX result must be consumed before calling again */
 			appendPQExpBuffer(target, "COLUMN %s",
@@ -16999,8 +17032,10 @@ dumpTable(Archive *fout, const TableInfo *tbinfo)
 								 "AND at.attnum = pip.objsubid) "
 								 "WHERE at.attrelid = $1 AND "
 								 "NOT at.attisdropped "
-								 "AND (at.attacl IS NOT NULL OR pip.initprivs IS NOT NULL) "
-								 "ORDER BY at.attnum");
+								 "AND (at.attacl IS NOT NULL OR pip.initprivs IS NOT NULL) ");
+			if (has_internal_attributes)
+				appendPQExpBufferStr(query, "AND NOT at.attisinternal ");
+			appendPQExpBufferStr(query, "ORDER BY at.attnum");
 
 			ExecuteSqlStatement(fout, query->data);
 
@@ -17194,8 +17229,17 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 
 		/* only relations with a row type have versioned attributes */
 		if (RELKIND_HAS_ROWTYPE(tbinfo->relkind))
-			binary_upgrade_set_next_attribute_versions(q, tbinfo->numatts,
-													   tbinfo->attversion);
+		{
+			int			natts = tbinfo->numatts;
+
+			/*
+			 * CREATE appends internal attributes after defining the public
+			 * row.
+			 */
+			while (natts > 0 && tbinfo->attisinternal[natts - 1])
+				natts--;
+			binary_upgrade_set_next_attribute_versions(q, natts, tbinfo->attversion);
+		}
 	}
 
 	/* Is it a table or a view? */
@@ -17590,6 +17634,43 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 							  result->data);
 			destroyPQExpBuffer(result);
 
+			if (dopt->binary_upgrade)
+			{
+				bool		first = true;
+
+				/*
+				 * The compiler creates these columns, not the public
+				 * definition.
+				 */
+				for (j = 0; j < tbinfo->numatts; j++)
+				{
+					if (!tbinfo->attisinternal[j])
+						continue;
+					if (first)
+					{
+						appendPQExpBufferStr(q,
+											 "\n-- For binary upgrade, restore internal attribute versions.\n"
+											 "UPDATE pg_catalog.pg_attribute\n"
+											 "SET attname = v.name, attversion = v.version\n"
+											 "FROM (VALUES ");
+						first = false;
+					}
+					else
+						appendPQExpBufferStr(q, ",\n             ");
+					appendPQExpBuffer(q, "(%d, ", j + 1);
+					appendStringLiteralAH(q, tbinfo->attnames[j], fout);
+					appendPQExpBuffer(q, "::pg_catalog.name, '%X/%X'::pg_catalog.pg_lsn)",
+									  LSN_FORMAT_ARGS(tbinfo->attversion[j]));
+				}
+				if (!first)
+				{
+					appendPQExpBufferStr(q, ") v(num, name, version)\nWHERE attrelid = ");
+					appendStringLiteralAH(q, qualrelname, fout);
+					appendPQExpBufferStr(q,
+										 "::pg_catalog.regclass AND attnum = v.num AND attisinternal;\n");
+				}
+			}
+
 			/* Free generated names before another relation can claim them. */
 			for (int i = 0; i < tbinfo->numIndexes; i++)
 			{
@@ -17936,8 +18017,8 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		 */
 		for (j = 0; j < tbinfo->numatts; j++)
 		{
-			/* None of this applies to dropped columns */
-			if (tbinfo->attisdropped[j])
+			/* None of this applies to dropped or internal columns. */
+			if (tbinfo->attisdropped[j] || tbinfo->attisinternal[j])
 				continue;
 
 			/*
@@ -20831,7 +20912,7 @@ fmtCopyColumnList(const TableInfo *ti, PQExpBuffer buffer)
 	needComma = false;
 	for (i = 0; i < numatts; i++)
 	{
-		if (attisdropped[i])
+		if (attisdropped[i] || ti->attisinternal[i])
 			continue;
 		if (attgenerated[i])
 			continue;

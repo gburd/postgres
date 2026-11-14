@@ -950,6 +950,7 @@ static void
 load_typcache_tupdesc(TypeCacheEntry *typentry)
 {
 	Relation	rel;
+	TupleDesc	desc;
 
 	if (!OidIsValid(typentry->typrelid))	/* should not happen */
 		elog(ERROR, "invalid typrelid for composite type %u",
@@ -963,10 +964,23 @@ load_typcache_tupdesc(TypeCacheEntry *typentry)
 	 * because the reference mustn't be entered in the current resource owner;
 	 * it can outlive the current query.
 	 */
-	typentry->tupDesc = RelationGetDescr(rel);
+	desc = RelationGetDescr(rel);
 
-	Assert(typentry->tupDesc->tdrefcount > 0);
-	typentry->tupDesc->tdrefcount++;
+	if (TupleDescHasInternalAttrs(desc))
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(CacheMemoryContext);
+
+		desc = CreateTupleDescCopyPublic(desc);
+		desc->tdrefcount = 1;
+		MemoryContextSwitchTo(oldcontext);
+	}
+	else
+	{
+		Assert(desc->tdrefcount > 0);
+		desc->tdrefcount++;
+	}
+
+	typentry->tupDesc = desc;
 
 	/*
 	 * In future, we could take some pains to not change tupDesc_identifier if

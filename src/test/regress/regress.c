@@ -1773,3 +1773,28 @@ ivm_captured(PG_FUNCTION_ARGS)
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
+
+/*
+ * Check the received composite bytes, not just its SQL-visible fields.
+ */
+PG_FUNCTION_INFO_V1(regress_check_public_row);
+Datum
+regress_check_public_row(PG_FUNCTION_ARGS)
+{
+	HeapTupleHeader tuple = PG_GETARG_HEAPTUPLEHEADER(0);
+	TupleDesc	tupdesc;
+
+	tupdesc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(tuple),
+									 HeapTupleHeaderGetTypMod(tuple));
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if ((attr->attisdropped || attr->attisinternal) &&
+			i < HeapTupleHeaderGetNatts(tuple) &&
+			(!(tuple->t_infomask & HEAP_HASNULL) || !att_isnull(i, tuple->t_bits)))
+			elog(ERROR, "private attribute %d has a non-NULL payload", i + 1);
+	}
+	ReleaseTupleDesc(tupdesc);
+	PG_RETURN_BOOL(true);
+}

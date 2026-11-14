@@ -635,3 +635,164 @@ DROP TABLE ic_acl CASCADE;
 NOTICE:  drop cascades to materialized view ic_acl_m
 REVOKE CREATE ON SCHEMA public FROM regress_ivm_count_owner;
 DROP ROLE regress_ivm_count_owner;
+-- Moving state must maintain argument changes without rereading old inputs.
+CREATE FUNCTION ivm_state_filter(i int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF i = 0 AND current_setting('ivm.state_fail', true) = 'on' THEN
+    RAISE EXCEPTION 'unchanged aggregate input read';
+  END IF;
+  RETURN true;
+END
+$$;
+CREATE TABLE ivm_state_base (k int, marker int, v int, s smallint);
+INSERT INTO ivm_state_base VALUES (1, 0, 10, 2), (1, 1, NULL, NULL);
+CREATE MATERIALIZED VIEW ivm_state_m WITH (incremental_view_maintenance) AS
+ SELECT k, count(*) AS n, count(v) AS nv, sum(v) AS total, avg(v) AS mean,
+        sum(s) AS small_total, avg(s) AS small_mean
+ FROM ivm_state_base WHERE ivm_state_filter(marker) GROUP BY k;
+SET ivm.state_fail = 'on';
+UPDATE ivm_state_base SET v = 20, s = 4 WHERE marker = 1;
+RESET ivm.state_fail;
+SELECT k, n, nv, total, mean, small_total, small_mean FROM ivm_state_m;
+ k | n | nv | total |        mean         | small_total |     small_mean     
+---+---+----+-------+---------------------+-------------+--------------------
+ 1 | 2 |  2 |    30 | 15.0000000000000000 |           6 | 3.0000000000000000
+(1 row)
+
+SELECT NOT EXISTS (
+ (TABLE ivm_state_m EXCEPT ALL
+  SELECT k, count(*), count(v), sum(v), avg(v), sum(s), avg(s)
+  FROM ivm_state_base GROUP BY k)
+ UNION ALL
+ (SELECT k, count(*), count(v), sum(v), avg(v), sum(s), avg(s)
+  FROM ivm_state_base GROUP BY k EXCEPT ALL TABLE ivm_state_m)
+) AS matches_query;
+ matches_query 
+---------------
+ t
+(1 row)
+
+-- Transient rows retain their arguments even when their net group weight is zero.
+BEGIN;
+INSERT INTO ivm_state_base VALUES (2, 1, NULL, NULL);
+UPDATE ivm_state_base SET v = 7, s = 7 WHERE k = 2;
+DELETE FROM ivm_state_base WHERE k = 2;
+COMMIT;
+SELECT k, n, nv, total, mean FROM ivm_state_m;
+ k | n | nv | total |        mean         
+---+---+----+-------+---------------------
+ 1 | 2 |  2 |    30 | 15.0000000000000000
+(1 row)
+
+UPDATE ivm_state_base SET v = NULL, s = NULL;
+SELECT k, n, nv, total, mean FROM ivm_state_m;
+ k | n | nv | total | mean 
+---+---+----+-------+------
+ 1 | 2 |  0 |       |     
+(1 row)
+
+DELETE FROM ivm_state_base WHERE marker = 1;
+SELECT k, n, nv, total, mean FROM ivm_state_m;
+ k | n | nv | total | mean 
+---+---+----+-------+------
+ 1 | 1 |  0 |       |     
+(1 row)
+
+INSERT INTO ivm_state_base VALUES (1, 1, 6, 6), (NULL, 1, 4, 4);
+SELECT k, n, nv, total, mean FROM ivm_state_m ORDER BY k;
+ k | n | nv | total |        mean        
+---+---+----+-------+--------------------
+ 1 | 2 |  1 |     6 | 6.0000000000000000
+   | 1 |  1 |     4 | 4.0000000000000000
+(2 rows)
+
+REFRESH MATERIALIZED VIEW ivm_state_m;
+UPDATE ivm_state_base SET v = v + 2;
+SELECT k, n, nv, total, mean FROM ivm_state_m ORDER BY k;
+ k | n | nv | total |        mean        
+---+---+----+-------+--------------------
+ 1 | 2 |  1 |     8 | 8.0000000000000000
+   | 1 |  1 |     6 | 6.0000000000000000
+(2 rows)
+
+DROP TABLE ivm_state_base CASCADE;
+NOTICE:  drop cascades to materialized view ivm_state_m
+DROP FUNCTION ivm_state_filter(int);
+-- Internal names must not reserve otherwise valid output aliases.
+CREATE TABLE ivm_state_names (k int, v int);
+INSERT INTO ivm_state_names VALUES (1, 2);
+CREATE MATERIALIZED VIEW ivm_state_alias WITH (incremental_view_maintenance) AS
+ SELECT k AS pg_ivm_state_3_0, sum(v) AS pg_ivm_state_3_1
+ FROM ivm_state_names GROUP BY k;
+INSERT INTO ivm_state_names VALUES (1, 3);
+SELECT * FROM ivm_state_alias;
+ pg_ivm_state_3_0 | pg_ivm_state_3_1 
+------------------+------------------
+                1 |                5
+(1 row)
+
+DROP TABLE ivm_state_names CASCADE;
+NOTICE:  drop cascades to materialized view ivm_state_alias
+-- A changed ctid before COMMIT proves REFRESH did not skip equal visible finals.
+-- The unchanged control rules out unconditional delete/reinsert of every group.
+CREATE TABLE refresh_state_base (k integer, v integer);
+INSERT INTO refresh_state_base VALUES (1, 2), (1, 4), (2, 10), (NULL, 7);
+CREATE MATERIALIZED VIEW refresh_state_mv WITH (incremental_view_maintenance) AS
+  SELECT k, avg(v) AS a FROM refresh_state_base GROUP BY k;
+DO $$
+BEGIN
+  ASSERT (SELECT reltoastrelid <> 0 FROM pg_class WHERE oid = 'refresh_state_mv'::regclass),
+    'hidden array state needs TOAST before initial population';
+END $$;
+CREATE TEMP TABLE refresh_state_tids AS SELECT k, ctid AS tid FROM refresh_state_mv;
+BEGIN;
+DELETE FROM refresh_state_base WHERE k = 1;
+INSERT INTO refresh_state_base VALUES (1, 3), (1, 3), (1, 3);
+REFRESH MATERIALIZED VIEW CONCURRENTLY refresh_state_mv;
+DO $$
+BEGIN
+  ASSERT (SELECT mv.ctid <> saved.tid FROM refresh_state_mv mv
+          JOIN refresh_state_tids saved USING (k) WHERE k = 1),
+    'equal visible average hid changed count and sum';
+  ASSERT (SELECT mv.ctid = saved.tid FROM refresh_state_mv mv
+          JOIN refresh_state_tids saved USING (k) WHERE k = 2),
+    'unchanged group should keep its physical row';
+  ASSERT (SELECT a = 3 FROM refresh_state_mv WHERE k = 1);
+END $$;
+COMMIT;
+INSERT INTO refresh_state_base VALUES (1, 9);
+DO $$ BEGIN
+  ASSERT (SELECT a = 4.5 FROM refresh_state_mv WHERE k = 1);
+END $$;
+-- Additional unique indexes must accept a swap across existing groups.
+CREATE UNIQUE INDEX refresh_state_a ON refresh_state_mv(a);
+BEGIN;
+UPDATE refresh_state_base SET v = CASE WHEN k = 1 THEN 10 ELSE 4 END WHERE k IS NOT NULL;
+INSERT INTO refresh_state_base VALUES (2, 5);
+REFRESH MATERIALIZED VIEW CONCURRENTLY refresh_state_mv;
+DO $$ BEGIN
+  ASSERT (SELECT a = 10 FROM refresh_state_mv WHERE k = 1);
+  ASSERT (SELECT a = 4.5 FROM refresh_state_mv WHERE k = 2);
+  ASSERT (SELECT a = 7 FROM refresh_state_mv WHERE k IS NULL);
+END $$;
+COMMIT;
+DROP INDEX refresh_state_a;
+REFRESH MATERIALIZED VIEW refresh_state_mv;
+INSERT INTO refresh_state_base VALUES (1, 20);
+DO $$ BEGIN
+  ASSERT (SELECT a = 12 FROM refresh_state_mv WHERE k = 1);
+END $$;
+REFRESH MATERIALIZED VIEW refresh_state_mv WITH NO DATA;
+REFRESH MATERIALIZED VIEW refresh_state_mv;
+INSERT INTO refresh_state_base VALUES (2, 8);
+DO $$ BEGIN
+  ASSERT (SELECT a = (SELECT avg(v) FROM refresh_state_base WHERE k = 2)
+          FROM refresh_state_mv WHERE k = 2);
+END $$;
+-- The nonincremental path still uses its existing public row diff.
+CREATE MATERIALIZED VIEW refresh_plain_mv AS SELECT DISTINCT k, v FROM refresh_state_base;
+CREATE UNIQUE INDEX refresh_plain_key ON refresh_plain_mv(k, v);
+REFRESH MATERIALIZED VIEW CONCURRENTLY refresh_plain_mv;
+DROP MATERIALIZED VIEW refresh_plain_mv;
+DROP MATERIALIZED VIEW refresh_state_mv;
+DROP TABLE refresh_state_base;

@@ -268,7 +268,8 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 			attname = selem->name;
 
 			atttuple = SearchSysCacheAttName(relid, attname);
-			if (!HeapTupleIsValid(atttuple))
+			if (!HeapTupleIsValid(atttuple) ||
+				((Form_pg_attribute) GETSTRUCT(atttuple))->attisinternal)
 				ereport(ERROR,
 						(errcode(ERRCODE_UNDEFINED_COLUMN),
 						 errmsg("column \"%s\" does not exist",

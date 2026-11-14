@@ -19,6 +19,10 @@
 
 extern void CompileIncrementalMatView(Oid matviewOid, Query *viewQuery);
 extern bool IsIncrementalMatView(Oid matviewOid);
+struct _DestReceiver;
+extern bool IvmHasAggregateState(Oid viewoid);
+extern uint64 IvmPopulateMatView(Relation viewrel, Query *query,
+								 struct _DestReceiver *dest, const char *queryString);
 extern void CheckNoIncrementalMatViews(Relation rel, const char *detail);
 extern void RemoveMatViewIvmEntry(Oid matviewOid);
 

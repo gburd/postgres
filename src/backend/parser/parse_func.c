@@ -2144,7 +2144,7 @@ ParseComplexProjection(ParseState *pstate, const char *funcname, Node *first_arg
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 
 		if (strcmp(funcname, NameStr(att->attname)) == 0 &&
-			!att->attisdropped)
+			!(att->attisdropped || att->attisinternal))
 		{
 			/* Success, so generate a FieldSelect expression */
 			FieldSelect *fselect = makeNode(FieldSelect);

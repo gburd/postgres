@@ -1,0 +1,94 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_hold a_insert b_disjoint release_maintainer a_done check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step a_hold: 
+  SELECT injection_points_detach('matview-ivm-count-before-insert');
+  SELECT injection_points_attach('matview-ivm-maintained', 'wait');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step a_insert: INSERT INTO count_base VALUES (1); <waiting ...>
+step b_disjoint: INSERT INTO count_base VALUES (2);
+step release_maintainer: 
+  SELECT injection_points_detach('matview-ivm-maintained');
+  SELECT injection_points_wakeup('matview-ivm-maintained');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step a_insert: <... completed>
+step a_done: 
+step check: 
+  SELECT * FROM count_view ORDER BY k;
+  SELECT count(*) FROM count_base;
+
+k|n|total|                  mean
+-+-+-----+----------------------
+1|1|    1|1.00000000000000000000
+2|1|    2|    2.0000000000000000
+(2 rows)
+
+count
+-----
+    2
+(1 row)
+
+
+starting permutation: a_insert b_insert wake a_done check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step a_insert: INSERT INTO count_base VALUES (1); <waiting ...>
+step b_insert: INSERT INTO count_base VALUES (1);
+step wake: 
+  SELECT injection_points_detach('matview-ivm-count-before-insert');
+  SELECT injection_points_wakeup('matview-ivm-count-before-insert');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step a_insert: <... completed>
+step a_done: 
+step check: 
+  SELECT * FROM count_view ORDER BY k;
+  SELECT count(*) FROM count_base;
+
+k|n|total|                  mean
+-+-+-----+----------------------
+1|2|    2|1.00000000000000000000
+(1 row)
+
+count
+-----
+    2
+(1 row)
+

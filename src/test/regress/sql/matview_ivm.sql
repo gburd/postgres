@@ -366,6 +366,7 @@ SELECT ivmkeyidx = 0 AS recomputes FROM pg_matview_ivm
  WHERE ivmrelid = 'ivm_count_text_m'::regclass;
 INSERT INTO ivm_count_text VALUES (repeat('x', 10000));
 SELECT length(k), count FROM ivm_count_text_m;
+SELECT pg_restore_matview_ivm_index('ivm_count_text_m', 'no_owned_index');
 DROP TABLE ivm_count_text CASCADE;
 
 -- The restore helper has the same ownership and schema checks as RENAME.
@@ -376,7 +377,6 @@ SELECT pg_restore_matview_ivm_index('ivm_count_key_m', 'ivm_count_owned_renamed'
 SELECT pg_restore_matview_ivm_index('ivm_count_key_m', '');
 SELECT pg_restore_matview_ivm_index('ivm_count_key_m', repeat('x', 64));
 SELECT pg_restore_matview_ivm_index('ivm_count_key', 'not_an_index');
-SELECT pg_restore_matview_ivm_index('ivm_upgrade_m', 'no_owned_index');
 SELECT pg_restore_matview_ivm_index(0, 'missing_view');
 CREATE MATERIALIZED VIEW ivm_plain AS SELECT 1 AS k;
 SELECT pg_restore_matview_ivm_index('ivm_plain', 'ordinary_view');

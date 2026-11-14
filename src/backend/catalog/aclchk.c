@@ -1558,7 +1558,16 @@ expand_col_privileges(List *colnames, Oid table_oid,
 		char	   *colname = strVal(lfirst(cell));
 		AttrNumber	attnum;
 
+		HeapTuple	attribute;
+
 		attnum = get_attnum(table_oid, colname);
+		attribute = SearchSysCacheAttName(table_oid, colname);
+		if (HeapTupleIsValid(attribute))
+		{
+			if (((Form_pg_attribute) GETSTRUCT(attribute))->attisinternal)
+				attnum = InvalidAttrNumber;
+			ReleaseSysCache(attribute);
+		}
 		if (attnum == InvalidAttrNumber)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),

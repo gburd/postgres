@@ -1972,7 +1972,8 @@ ComputeIndexAttrs(ParseState *pstate,
 
 			Assert(attribute->expr == NULL);
 			atttuple = SearchSysCacheAttName(relId, attribute->name);
-			if (!HeapTupleIsValid(atttuple))
+			if (!HeapTupleIsValid(atttuple) ||
+				((Form_pg_attribute) GETSTRUCT(atttuple))->attisinternal)
 			{
 				/* difference in error message spellings is historical */
 				if (isconstraint)

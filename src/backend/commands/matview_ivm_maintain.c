@@ -121,6 +121,9 @@ static void collect_keys(IvmViewWork *work, Relation baserel,
 static void maintain_view(IvmViewWork *work);
 static void maintain_count(Relation viewrel, IvmViewWork *work, Oid keyindex);
 static Oid	count_key_index(Oid viewoid);
+static void maintain_state(Relation viewrel, IvmViewWork *work, Oid keyindex);
+static Tuplestorestate *state_population(Relation viewrel, IvmProgram *program,
+										 Query *query, QueryEnvironment *env);
 
 
 /*
@@ -687,8 +690,11 @@ recompute_keys(Relation viewrel, IvmProgram *program, TupleDesc basedesc,
 
 	delete_view_rows(viewrel, view_rows_for_keys(viewrel, program, env, key),
 					 env);
-	rows = run_query(view_query_for_keys(viewrel, program, basedesc, env, key),
-					 env);
+	if (program->cardinality)
+		rows = state_population(viewrel, program,
+								view_query_for_keys(viewrel, program, basedesc, env, key), env);
+	else
+		rows = run_query(view_query_for_keys(viewrel, program, basedesc, env, key), env);
 	insert_view_rows(viewrel, rows);
 	tuplestore_end(rows);
 }
@@ -773,7 +779,12 @@ maintain_view(IvmViewWork *work)
 	}
 
 	if (OidIsValid(keyindex))
-		maintain_count(viewrel, work, keyindex);
+	{
+		if (work->program->cardinality)
+			maintain_state(viewrel, work, keyindex);
+		else
+			maintain_count(viewrel, work, keyindex);
+	}
 	else
 	{
 		if (!work->recompute)
@@ -1221,4 +1232,614 @@ maintain_count(Relation viewrel, IvmViewWork *work, Oid keyindex)
 	FreeTupleDesc(desc);
 	FreeExecutorState(estate);
 	index_close(index, NoLock);
+}
+
+/* The projected input keeps arguments even when a group's net weight is zero. */
+static TupleDesc
+state_input_desc(IvmProgram *program)
+{
+	Relation	base = table_open(program->baserel, AccessShareLock);
+	TupleDesc	desc = CreateTemplateTupleDesc(list_length(program->groupcols) +
+											   list_length(program->aggs) + 1);
+	ListCell   *lc;
+	int			col = 0;
+
+	foreach(lc, program->groupcols)
+	{
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(base), lfirst_int(lc) - 1);
+
+		TupleDescInitEntry(desc, ++col, NULL, att->atttypid, att->atttypmod, 0);
+		TupleDescInitEntryCollation(desc, col, att->attcollation);
+	}
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+
+		TupleDescInitEntry(desc, ++col, NULL,
+						   agg->arg ? exprType((Node *) agg->arg) : INT8OID, -1, 0);
+	}
+	TupleDescInitEntry(desc, ++col, NULL, INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	table_close(base, NoLock);
+	return desc;
+}
+
+/* Use the same btree order for population and concurrent delta application. */
+static Tuplesortstate *
+state_sort(TupleDesc desc, int nkeys)
+{
+	AttrNumber	attrs[INDEX_MAX_KEYS + 1];
+	Oid			operators[INDEX_MAX_KEYS + 1];
+	Oid			collations[INDEX_MAX_KEYS + 1];
+	bool		nullsfirst[INDEX_MAX_KEYS + 1] = {false};
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		attrs[i] = i + 1;
+		collations[i] = att->attcollation;
+		get_sort_group_operators(att->atttypid, true, false, false,
+								 &operators[i], NULL, NULL, NULL);
+	}
+
+	/*
+	 * Insertions precede removals, including rows born and deleted in this
+	 * transaction.
+	 */
+	attrs[nkeys] = desc->natts;
+	collations[nkeys] = InvalidOid;
+	get_sort_group_operators(INT8OID, false, false, true, NULL, NULL,
+							 &operators[nkeys], NULL);
+	return tuplesort_begin_heap(desc, nkeys + 1, attrs, operators, collations,
+								nullsfirst, work_mem, NULL, TUPLESORT_NONE);
+}
+
+/* Compare just the projected key, not its arguments or weight. */
+static bool
+state_same_key(TupleTableSlot *a, TupleTableSlot *b, int nkeys)
+{
+	slot_getallattrs(a);
+	slot_getallattrs(b);
+	for (int i = 0; i < nkeys; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(a->tts_tupleDescriptor, i);
+
+		if (a->tts_isnull[i] != b->tts_isnull[i] ||
+			(!a->tts_isnull[i] && !datum_image_eq(a->tts_values[i], b->tts_values[i],
+												  att->attbyval, att->attlen)))
+			return false;
+	}
+	return true;
+}
+
+/* Initialize fresh, caller-owned SQL state from the catalog's input literal. */
+static Datum
+state_initial(IvmAgg *agg)
+{
+	Oid			input;
+	Oid			param;
+
+	getTypeInputInfo(agg->statetype, &input, &param);
+	return OidInputFunctionCall(input, agg->initval, param, -1);
+}
+
+/* All selected functions accept an ordinary call and copy array inputs. */
+static Datum
+state_call(IvmAgg *agg, Oid function, Datum state, TupleTableSlot *input, int col)
+{
+	LOCAL_FCINFO(fcinfo, 2);
+	FmgrInfo	flinfo;
+	Datum		result;
+
+	fmgr_info(function, &flinfo);
+	InitFunctionCallInfoData(*fcinfo, &flinfo, agg->arg ? 2 : 1,
+							 agg->inputcollid, NULL, NULL);
+	fcinfo->args[0].value = state;
+	fcinfo->args[0].isnull = false;
+	if (agg->arg)
+		fcinfo->args[1].value = slot_getattr(input, col, &fcinfo->args[1].isnull);
+	result = FunctionCallInvoke(fcinfo);
+	if (fcinfo->isnull)
+		elog(ERROR, "incremental aggregate transition returned null");
+	return result;
+}
+
+/* Form a fresh group or copy a locked physical row into retry-owned memory. */
+static void
+state_start(IvmProgram *program, TupleTableSlot *output,
+			TupleTableSlot *key, TupleTableSlot *old)
+{
+	ListCell   *lc;
+	int			col = 0;
+
+	ExecClearTuple(output);
+	memset(output->tts_isnull, true, output->tts_tupleDescriptor->natts * sizeof(bool));
+	if (old)
+	{
+		slot_getallattrs(old);
+		for (int i = 0; i < old->tts_tupleDescriptor->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(old->tts_tupleDescriptor, i);
+
+			output->tts_isnull[i] = old->tts_isnull[i];
+			if (!old->tts_isnull[i])
+				output->tts_values[i] = datumCopy(old->tts_values[i], att->attbyval, att->attlen);
+		}
+	}
+	else
+	{
+		foreach(lc, program->viewcols)
+		{
+			int			pos = lfirst_int(lc);
+
+			if (pos > 0)
+				output->tts_values[col] = slot_getattr(key, pos, &output->tts_isnull[col]);
+			col++;
+		}
+		output->tts_values[program->cardinality - 1] = Int64GetDatum(0);
+		output->tts_isnull[program->cardinality - 1] = false;
+		foreach(lc, program->aggs)
+		{
+			IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+
+			output->tts_values[agg->statecol - 1] = state_initial(agg);
+			output->tts_values[agg->countcol - 1] = Int64GetDatum(0);
+			output->tts_isnull[agg->statecol - 1] = false;
+			output->tts_isnull[agg->countcol - 1] = false;
+		}
+	}
+	ExecStoreVirtualTuple(output);
+}
+
+/* Check both the physical cardinality and each participating-input count. */
+static int64
+state_add_count(TupleTableSlot *output, int col, int64 weight)
+{
+	int64		count = DatumGetInt64(output->tts_values[col - 1]);
+
+	if (pg_add_s64_overflow(count, weight, &count))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("bigint out of range")));
+	if (count < 0)
+		elog(ERROR, "negative incremental aggregate input count");
+	output->tts_values[col - 1] = Int64GetDatum(count);
+	return count;
+}
+
+/* Fold one signed projected input into a complete physical group. */
+static void
+state_step(IvmProgram *program, TupleTableSlot *output, TupleTableSlot *input)
+{
+	int			col = list_length(program->groupcols);
+	bool		isnull;
+	int64		weight = DatumGetInt64(slot_getattr(input, input->tts_tupleDescriptor->natts,
+													&isnull));
+	ListCell   *lc;
+
+	state_add_count(output, program->cardinality, weight);
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+		int64		count;
+		Datum		previous;
+		int16		len;
+		bool		byval;
+
+		(void) slot_getattr(input, ++col, &isnull);
+		if (agg->arg && isnull)
+			continue;
+		count = state_add_count(output, agg->countcol, weight);
+		previous = output->tts_values[agg->statecol - 1];
+		if (count == 0)
+			output->tts_values[agg->statecol - 1] = state_initial(agg);
+		else
+			output->tts_values[agg->statecol - 1] =
+				state_call(agg, weight > 0 ? agg->transfn : agg->invtransfn,
+						   previous, input, col);
+		get_typlenbyval(agg->statetype, &len, &byval);
+		if (!byval &&
+			previous != output->tts_values[agg->statecol - 1])
+			pfree(DatumGetPointer(previous));
+	}
+}
+
+/* Finalize without changing the persisted moving state. */
+static void
+state_finish(IvmProgram *program, TupleTableSlot *output)
+{
+	ListCell   *lc;
+	int			col = 0;
+
+	foreach(lc, program->viewcols)
+	{
+		int			pos = lfirst_int(lc);
+
+		if (pos < 0)
+		{
+			IvmAgg	   *agg = list_nth_node(IvmAgg, program->aggs, -pos - 1);
+			Datum		state = output->tts_values[agg->statecol - 1];
+
+			output->tts_isnull[col] = false;
+			if (OidIsValid(agg->finalfn))
+			{
+				LOCAL_FCINFO(fcinfo, 1);
+				FmgrInfo	flinfo;
+
+				fmgr_info(agg->finalfn, &flinfo);
+				InitFunctionCallInfoData(*fcinfo, &flinfo, 1, agg->inputcollid, NULL, NULL);
+				fcinfo->args[0].value = state;
+				fcinfo->args[0].isnull = false;
+				output->tts_values[col] = FunctionCallInvoke(fcinfo);
+				output->tts_isnull[col] = fcinfo->isnull;
+			}
+			else
+				output->tts_values[col] = state;
+		}
+		col++;
+	}
+}
+
+/* Project captured rows under the already established owner and ACL context. */
+static void
+state_project(IvmViewWork *work, Tuplestorestate *rows, int64 weight,
+			  TupleDesc desc, Tuplesortstate *sort)
+{
+	IvmProgram *program = work->program;
+	Relation	base = table_open(program->baserel, AccessShareLock);
+	TupleTableSlot *input = MakeSingleTupleTableSlot(RelationGetDescr(base), &TTSOpsMinimalTuple);
+	TupleTableSlot *output = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
+	EState	   *estate = CreateExecutorState();
+	ExprContext *context = GetPerTupleExprContext(estate);
+	ExprState  *qual = ExecPrepareQual(make_ands_implicit((Expr *) program->qual), estate);
+	List	   *args = NIL;
+	ListCell   *lc;
+
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+
+		args = lappend(args, agg->arg ? ExecPrepareExpr(agg->arg, estate) : NULL);
+	}
+	if (rows)
+		tuplestore_rescan(rows);
+	while (rows && tuplestore_gettupleslot(rows, true, false, input))
+	{
+		int			col = 0;
+
+		CHECK_FOR_INTERRUPTS();
+		context->ecxt_scantuple = input;
+		ExecClearTuple(output);
+		if (ExecQual(qual, context))
+		{
+			foreach(lc, program->groupcols)
+			{
+				output->tts_values[col] = slot_getattr(input, lfirst_int(lc),
+													   &output->tts_isnull[col]);
+				col++;
+			}
+			foreach(lc, args)
+			{
+				ExprState  *expr = lfirst(lc);
+
+				output->tts_isnull[col] = false;
+				output->tts_values[col] = expr ?
+					ExecEvalExprSwitchContext(expr, context, &output->tts_isnull[col]) :
+					Int64GetDatum(1);
+				col++;
+			}
+			output->tts_values[col] = Int64GetDatum(weight);
+			output->tts_isnull[col] = false;
+			ExecStoreVirtualTuple(output);
+			tuplesort_puttupleslot(sort, output);
+		}
+		ResetExprContext(context);
+	}
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(output);
+	FreeExecutorState(estate);
+	table_close(base, NoLock);
+}
+
+/* Replace aggregation with keys and arguments, retaining query permissions. */
+static Query *
+state_raw_query(Query *query, IvmProgram *program, TupleDesc desc)
+{
+	List	   *targets = NIL;
+	ListCell   *lc;
+	int			varno = castNode(RangeTblRef, linitial(query->jointree->fromlist))->rtindex;
+	int			col = 0;
+
+	foreach(lc, program->groupcols)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, col);
+		Var		   *var = makeVar(varno, lfirst_int(lc), att->atttypid, att->atttypmod,
+								  att->attcollation, 0);
+
+		targets = lappend(targets, makeTargetEntry((Expr *) var, ++col, NULL, false));
+	}
+	foreach(lc, program->aggs)
+	{
+		IvmAgg	   *agg = lfirst_node(IvmAgg, lc);
+		Expr	   *expr = agg->arg ? copyObject(agg->arg) :
+			(Expr *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(1),
+							   false, FLOAT8PASSBYVAL);
+
+		if (varno != 1)
+			ChangeVarNodes((Node *) expr, 1, varno, 0);
+		targets = lappend(targets, makeTargetEntry(expr, ++col, NULL, false));
+	}
+	targets = lappend(targets, makeTargetEntry((Expr *)
+											   makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(1),
+														 false, FLOAT8PASSBYVAL), ++col, NULL, false));
+	query->targetList = targets;
+	query->hasAggs = false;
+	query->groupClause = NIL;
+	query->hasGroupRTE = false;
+	/* The unused group RTE may precede the key ENR, so retain its index. */
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_GROUP)
+		{
+			rte->rtekind = RTE_RESULT;
+			rte->groupexprs = NIL;
+		}
+	}
+	return query;
+}
+
+/* Populate complete physical rows, including fallback recomputations. */
+static Tuplestorestate *
+state_population(Relation viewrel, IvmProgram *program, Query *query, QueryEnvironment *env)
+{
+	TupleDesc	desc = state_input_desc(program);
+	int			nkeys = list_length(program->groupcols);
+	Tuplesortstate *sort = state_sort(desc, nkeys);
+	Tuplestorestate *inputs = run_query(state_raw_query(query, program, desc), env);
+	Tuplestorestate *result = tuplestore_begin_heap(false, false, work_mem);
+	TupleTableSlot *input = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	TupleTableSlot *key = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	TupleTableSlot *output = MakeSingleTupleTableSlot(RelationGetDescr(viewrel), &TTSOpsVirtual);
+	MemoryContext group = AllocSetContextCreate(CurrentMemoryContext,
+												"incremental population group", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext save;
+	bool		have = false;
+
+	tuplestore_rescan(inputs);
+	while (tuplestore_gettupleslot(inputs, true, false, input))
+		tuplesort_puttupleslot(sort, input);
+	tuplestore_end(inputs);
+	tuplesort_performsort(sort);
+	while (tuplesort_gettupleslot(sort, true, false, input, NULL))
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (!have || !state_same_key(input, key, nkeys))
+		{
+			if (have)
+			{
+				save = MemoryContextSwitchTo(group);
+				state_finish(program, output);
+				tuplestore_puttupleslot(result, output);
+				MemoryContextSwitchTo(save);
+			}
+			ExecClearTuple(output);
+			MemoryContextReset(group);
+			ExecCopySlot(key, input);
+			save = MemoryContextSwitchTo(group);
+			state_start(program, output, key, NULL);
+			MemoryContextSwitchTo(save);
+			have = true;
+		}
+		save = MemoryContextSwitchTo(group);
+		state_step(program, output, input);
+		MemoryContextSwitchTo(save);
+	}
+	if (have)
+	{
+		save = MemoryContextSwitchTo(group);
+		state_finish(program, output);
+		tuplestore_puttupleslot(result, output);
+		MemoryContextSwitchTo(save);
+	}
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(key);
+	ExecDropSingleTupleTableSlot(output);
+	MemoryContextDelete(group);
+	tuplesort_end(sort);
+	FreeTupleDesc(desc);
+	return result;
+}
+
+/* Report whether this heap stores SQL aggregate state, including legacy layouts. */
+bool
+IvmHasAggregateState(Oid viewoid)
+{
+	if (!IsIncrementalMatView(viewoid))
+		return false;
+	return load_program(viewoid)->cardinality != 0;
+}
+
+/* REFRESH supplies the owner context and snapshot, as for its ordinary executor. */
+uint64
+IvmPopulateMatView(Relation viewrel, Query *query, DestReceiver *dest, const char *queryString)
+{
+	IvmProgram *program = load_program(RelationGetRelid(viewrel));
+	List	   *rewritten;
+	Tuplestorestate *rows;
+	TupleTableSlot *slot;
+	uint64		processed = 0;
+
+	query = copyObject(query);
+	AcquireRewriteLocks(query, true, false);
+	rewritten = QueryRewrite(query);
+	if (list_length(rewritten) != 1)
+		elog(ERROR, "unexpected rewrite result for incremental population");
+	rows = state_population(viewrel, program, linitial_node(Query, rewritten), NULL);
+	slot = MakeSingleTupleTableSlot(RelationGetDescr(viewrel), &TTSOpsMinimalTuple);
+	dest->rStartup(dest, CMD_SELECT, RelationGetDescr(viewrel));
+	tuplestore_rescan(rows);
+	while (tuplestore_gettupleslot(rows, true, false, slot))
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (!dest->receiveSlot(slot, dest))
+			break;
+		processed++;
+	}
+	dest->rShutdown(dest);
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(rows);
+	return processed;
+}
+
+/* Write a finished physical row, keeping ordinary index update semantics. */
+static void
+state_update(ResultRelInfo *rri, EState *estate, IvmProgram *program,
+			 TupleTableSlot *old, TupleTableSlot *slot)
+{
+	Relation	rel = rri->ri_RelationDesc;
+	TU_UpdateIndexes update_indexes;
+
+	if (DatumGetInt64(slot->tts_values[program->cardinality - 1]) == 0)
+		simple_table_tuple_delete(rel, &old->tts_tid, GetLatestSnapshot());
+	else
+	{
+		simple_table_tuple_update(rel, &old->tts_tid, slot, GetLatestSnapshot(), &update_indexes);
+		if (update_indexes != TU_None)
+			list_free(ExecInsertIndexTuples(rri, estate,
+											EIIT_IS_UPDATE | (update_indexes == TU_Summarizing ?
+															  EIIT_ONLY_SUMMARIZING : 0), slot, NIL, NULL));
+	}
+}
+
+/* Insert speculatively, returning false when a concurrent group won the key. */
+static bool
+state_insert(ResultRelInfo *rri, EState *estate, TupleTableSlot *slot)
+{
+	Relation	rel = rri->ri_RelationDesc;
+	uint32		token;
+	bool		conflict = false;
+	List	   *recheck;
+
+	INJECTION_POINT("matview-ivm-count-before-insert", NULL);
+	token = SpeculativeInsertionLockAcquire(GetCurrentTransactionId());
+	table_tuple_insert_speculative(rel, slot, GetCurrentCommandId(true), 0, NULL, token);
+	recheck = ExecInsertIndexTuples(rri, estate, EIIT_NO_DUPE_ERROR,
+									slot, rri->ri_onConflictArbiterIndexes, &conflict);
+	table_tuple_complete_speculative(rel, slot, token, !conflict);
+	SpeculativeInsertionLockRelease(GetCurrentTransactionId());
+	list_free(recheck);
+	return !conflict;
+}
+
+/* Replay all arguments against a fresh locked state on every conflict retry. */
+static void
+state_apply(ResultRelInfo *rri, EState *estate, IvmProgram *program,
+			TupleTableSlot *key, Tuplestorestate *rows)
+{
+	Relation	rel = rri->ri_RelationDesc;
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	TupleTableSlot *old = table_slot_create(rel, NULL);
+	TupleTableSlot *input = MakeSingleTupleTableSlot(key->tts_tupleDescriptor, &TTSOpsMinimalTuple);
+	MemoryContext retry = AllocSetContextCreate(CurrentMemoryContext,
+												"incremental state retry", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext save;
+	ItemPointerData tid;
+	ItemPointerData invalid;
+
+	ItemPointerSetInvalid(&invalid);
+	for (;;)
+	{
+		bool		found;
+
+		CHECK_FOR_INTERRUPTS();
+		ExecClearTuple(slot);
+		ExecClearTuple(old);
+		ExecClearTuple(input);
+		MemoryContextReset(retry);
+		save = MemoryContextSwitchTo(retry);
+		state_start(program, slot, key, NULL);
+		found = !ExecCheckIndexConstraints(rri, slot, estate, &tid, &invalid,
+										   rri->ri_onConflictArbiterIndexes);
+		if (found)
+		{
+			TM_FailureData failure;
+			TM_Result	status = table_tuple_lock(rel, &tid, GetLatestSnapshot(), old,
+												  GetCurrentCommandId(true), LockTupleExclusive, LockWaitBlock,
+												  TUPLE_LOCK_FLAG_FIND_LAST_VERSION, &failure);
+
+			if (status == TM_Deleted || status == TM_Updated)
+			{
+				MemoryContextSwitchTo(save);
+				continue;
+			}
+			if (status != TM_Ok)
+				elog(ERROR, "unexpected incremental aggregate tuple lock status: %u", status);
+			state_start(program, slot, key, old);
+		}
+		tuplestore_rescan(rows);
+		while (tuplestore_gettupleslot(rows, true, false, input))
+			state_step(program, slot, input);
+		state_finish(program, slot);
+		if (found)
+			state_update(rri, estate, program, old, slot);
+		else if (DatumGetInt64(slot->tts_values[program->cardinality - 1]) > 0 &&
+				 !state_insert(rri, estate, slot))
+		{
+			MemoryContextSwitchTo(save);
+			continue;
+		}
+		MemoryContextSwitchTo(save);
+		break;
+	}
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(slot);
+	ExecDropSingleTupleTableSlot(old);
+	MemoryContextDelete(retry);
+}
+
+/* Buffer one group's signed arguments for lock retries, spilling as needed. */
+static void
+maintain_state(Relation viewrel, IvmViewWork *work, Oid keyindex)
+{
+	IvmProgram *program = work->program;
+	TupleDesc	desc = state_input_desc(program);
+	int			nkeys = list_length(program->groupcols);
+	Tuplesortstate *sort = state_sort(desc, nkeys);
+	Tuplestorestate *rows = tuplestore_begin_heap(false, false, work_mem);
+	TupleTableSlot *input = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	TupleTableSlot *key = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	EState	   *estate = CreateExecutorState();
+	ResultRelInfo *rri = makeNode(ResultRelInfo);
+	bool		have = false;
+
+	state_project(work, work->captured->olds, -1, desc, sort);
+	state_project(work, work->captured->news, 1, desc, sort);
+	tuplesort_performsort(sort);
+	InitResultRelInfo(rri, viewrel, 0, NULL, 0);
+	rri->ri_onConflictArbiterIndexes = list_make1_oid(keyindex);
+	ExecOpenIndices(rri, true);
+	while (tuplesort_gettupleslot(sort, true, false, input, NULL))
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (!have || !state_same_key(input, key, nkeys))
+		{
+			if (have)
+				state_apply(rri, estate, program, key, rows);
+			tuplestore_clear(rows);
+			ExecCopySlot(key, input);
+			have = true;
+		}
+		tuplestore_puttupleslot(rows, input);
+	}
+	if (have)
+		state_apply(rri, estate, program, key, rows);
+	ExecCloseIndices(rri);
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(key);
+	tuplestore_end(rows);
+	tuplesort_end(sort);
+	FreeTupleDesc(desc);
+	FreeExecutorState(estate);
 }

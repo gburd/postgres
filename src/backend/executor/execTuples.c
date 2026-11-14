@@ -2587,18 +2587,32 @@ HeapTupleHeaderGetDatum(HeapTupleHeader tuple)
 		   (HeapTupleHeaderIsVersionedDatum(tuple) ||
 			HeapTupleHeaderGetTypeId(tuple) == RECORDOID));
 
-	/* No work if there are no external TOAST pointers in the tuple */
-	if (!HeapTupleHeaderHasExternal(tuple))
+	/* Anonymous records have no catalog storage attributes to hide. */
+	if (HeapTupleHeaderGetTypeId(tuple) == RECORDOID &&
+		HeapTupleHeaderGetTypMod(tuple) < 0 &&
+		!HeapTupleHeaderHasExternal(tuple))
 		return PointerGetDatum(tuple);
 
 	/* Use the type data saved by heap_form_tuple to look up the rowtype */
 	tupDesc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(tuple),
 									 HeapTupleHeaderGetTypMod(tuple));
 
-	/* And do the flattening */
-	result = toast_flatten_tuple_to_datum(tuple,
-										  HeapTupleHeaderGetDatumLength(tuple),
-										  tupDesc);
+	if (TupleDescHasInternalAttrs(tupDesc))
+	{
+		HeapTupleData tmptup;
+
+		tmptup.t_len = HeapTupleHeaderGetDatumLength(tuple);
+		tmptup.t_data = tuple;
+		ItemPointerSetInvalid(&tmptup.t_self);
+		tmptup.t_tableOid = InvalidOid;
+		result = heap_copy_tuple_as_datum(&tmptup, tupDesc);
+	}
+	else if (HeapTupleHeaderHasExternal(tuple))
+		result = toast_flatten_tuple_to_datum(tuple,
+											  HeapTupleHeaderGetDatumLength(tuple),
+											  tupDesc);
+	else
+		result = PointerGetDatum(tuple);
 
 	ReleaseTupleDesc(tupDesc);
 

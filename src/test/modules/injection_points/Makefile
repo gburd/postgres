@@ -19,7 +19,7 @@ REGRESS_OPTS = --dlpath=$(top_builddir)/src/test/regress
 # See https://postgr.es/m/088AB35D-0860-494A-A9CF-8B301543AA51@yandex-team.ru
 WAIT_CLEANUP_TST = $(if $(filter win32,$(PORTNAME)),,wait_cleanup)
 
-ISOLATION = matview_count matview_count_index basic \
+ISOLATION = matview_count matview_state matview_count_index basic \
 	    inplace \
 	    reindex_concurrently_deferred \
 	    reindex_concurrently_toast \

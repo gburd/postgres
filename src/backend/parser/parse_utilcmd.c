@@ -1197,7 +1197,7 @@ transformTableLikeClause(CreateStmtContext *cxt, TableLikeClause *table_like_cla
 		/*
 		 * Ignore dropped columns in the parent.
 		 */
-		if (attribute->attisdropped)
+		if (attribute->attisdropped || attribute->attisinternal)
 			continue;
 
 		/*
@@ -1386,9 +1386,17 @@ expandTableLikeClause(RangeVar *heapRel, TableLikeClause *table_like_clause)
 	 * This re-checks type match etc, although it shouldn't be possible to
 	 * have a failure since both tables are locked.
 	 */
-	attmap = build_attrmap_by_name(RelationGetDescr(childrel),
-								   tupleDesc,
-								   false);
+	if (TupleDescHasInternalAttrs(tupleDesc))
+	{
+		TupleDesc	publicDesc = CreateTupleDescCopyPublic(tupleDesc);
+
+		attmap = build_attrmap_by_name(RelationGetDescr(childrel), publicDesc,
+									   false);
+		FreeTupleDesc(publicDesc);
+	}
+	else
+		attmap = build_attrmap_by_name(RelationGetDescr(childrel), tupleDesc,
+									   false);
 
 	/*
 	 * Process defaults, if required.
@@ -1406,7 +1414,7 @@ expandTableLikeClause(RangeVar *heapRel, TableLikeClause *table_like_clause)
 			/*
 			 * Ignore dropped columns in the parent.
 			 */
-			if (attribute->attisdropped)
+			if (attribute->attisdropped || attribute->attisinternal)
 				continue;
 
 			/*
