@@ -19,6 +19,7 @@
 #include "utils/builtins.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
+#include "utils/typcache.h"
 
 
 #define NUM_BUFFERCACHE_PAGES_MIN_ELEM	8
