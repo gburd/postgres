@@ -1,28 +1,22 @@
 /*-------------------------------------------------------------------------
- * pg_xtc_carrier.c -- run a threaded PostgreSQL client backend as an
- *	xtc_proc (a cooperatively scheduled fiber on an xtc_loop) instead of a
- *	raw pthread.  OUT-OF-TREE, throwaway, gated behind USE_XTC_CARRIER.
+ * pg_xtc_carrier.c -- the libxtc carrier: run every postmaster child of a
+ *	multithreaded server as an xtc_proc (a cooperatively scheduled fiber) on
+ *	a fixed-size xtc executor, one OS thread per loop.  Compiled only with
+ *	USE_XTC_CARRIER.
  *
- *	The multithreaded-postgres tree already runs each B_BACKEND on its own
- *	OS thread (backend_thread_entry in launch_backend.c), having solved the
- *	PG-globals wall that blocked the earlier fork-based xtc spike.  This
- *	module changes only the *carrier*: instead of pg_thread_create() making
- *	a pthread, the backend's entry function runs as a fiber on an xtc loop
- *	hosted on a dedicated pthread.  Because the fiber runs the tree's own
- *	backend_thread_entry() verbatim, all the thread-per-session init is
- *	reused, and MyClientSocket->sock (the fd the tree dup()'d once) is the
- *	SAME fd registered into FeBeWaitSet -- so the read fd and the wait fd
- *	never diverge (the exact bug that stalled the fork spike).
+ *	Each fiber runs backend_thread_entry() from launch_backend.c, which does
+ *	the per-backend initialization.  For a client backend, MyClientSocket->sock
+ *	is the fd registered in FeBeWaitSet, so the read fd and the wait fd are
+ *	the same.
  *
  *	The runtime seam is in waiteventset.c: while xtc_pg_in_backend_fiber() is
  *	true, WaitEventSetWaitBlock() waits on set->epoll_fd via
  *	xtc_proc_wait_fd() (yielding the fiber to the xtc loop) instead of a
  *	blocking epoll_wait() that would monopolize the carrier thread.
  *
- *	SINGLE CARRIER, SINGLE-LOOP: one xtc loop on one scheduler thread runs
- *	all backend fibers.  Concurrency is cooperative -- a fiber only yields
- *	at a wait point.  This is enough to prove "select 1 through xtc"; a
- *	real pool (many carriers) is future work.
+ *	Concurrency is cooperative: a fiber yields only at a wait point.  Each
+ *	loop has a supervisor fiber that spawns the fibers placed on it and
+ *	classifies their exits; a genuine crash fail-stops the server.
  *-------------------------------------------------------------------------
  */
 
@@ -124,10 +118,10 @@ xtc_pg_log_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len)
 }
 
 /*
- * PostgreSQL backends need a large stack (pg_thread.c uses 8 MiB for its
- * pthreads; max_stack_depth defaults to ~2 MB).  The xtc default fiber stack
- * is only 64 KiB, which overflows immediately in parser/planner recursion.
- * Match the tree's pthread stack.  Tune here if a deeper path faults.
+ * PostgreSQL backends need a large stack (max_stack_depth defaults to ~2 MB).
+ * The xtc default fiber stack is only 64 KiB, which overflows immediately in
+ * parser/planner recursion.  Use 8 MiB, the usual platform thread stack.  Tune
+ * here if a deeper path faults.
  */
 #define XTC_PG_FIBER_STACK	((size_t) 8 * 1024 * 1024)
 
@@ -1197,7 +1191,7 @@ xtc_carrier_proc(void *arg)
 
 /*
  * Start the xtc scheduler on a dedicated thread inside the postmaster.
- * Idempotent; called from the postmaster before the first backend launch.
+ * Idempotent; called from PostmasterMain before the first child launch.
  * Returns 0 on success, -1 on failure.
  */
 int
@@ -1209,8 +1203,7 @@ xtc_pg_carrier_start(void)
 
 	/*
 	 * Capture the postmaster's process latch on the first call (this runs on
-	 * the postmaster thread via the launch path, so MyLatch is the
-	 * postmaster's own latch).  The supervisor uses it to wake the postmaster
+	 * the postmaster thread, so MyLatch is the postmaster's own latch).  The supervisor uses it to wake the postmaster
 	 * on a genuine crash.
 	 */
 	if (atomic_load(&g_xtc_postmaster_latch) == NULL && MyLatch != NULL)
@@ -1245,9 +1238,8 @@ xtc_pg_carrier_start(void)
 		 * belt-and-suspenders for our own pthread_create and is the reason
 		 * process-directed control signals stay with the postmaster main thread).
 		 * Backend fibers re-block via backend_thread_entry and route their own
-		 * interrupts through latches, not OS signals.  Mirrors pg_thread_create()
-		 * and fork_process(), which block signals around thread/process creation
-		 * for exactly this reason.
+		 * interrupts through latches, not OS signals.  Mirrors fork_process(),
+		 * which blocks signals around process creation for exactly this reason.
 		 */
 		sigprocmask(SIG_SETMASK, &BlockSig, &save_mask);
 		masked = true;
@@ -1613,8 +1605,8 @@ xtc_pg_launch_backend_fiber(xtc_carrier_entry_fn entry, void *entry_arg)
 }
 
 /*
- * Backend exit seam (see header).  Called from backend_thread_finish() at the
- * point a pthread carrier would call pg_thread_exit().  The backend's
+ * Backend exit seam (see header).  Called from backend_thread_finish() as the
+ * last step of a fiber backend's exit.  The backend's
  * proc_exit cleanup has already run (socket closed, logical backend
  * unpublished, scheduler carrier unregistered, retained memory reclaimed,
  * PMChild thread-exit published, thread_start released).  All that remains is
