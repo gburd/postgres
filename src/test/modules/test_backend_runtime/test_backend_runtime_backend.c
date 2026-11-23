@@ -865,7 +865,7 @@ test_backend_reset_closed_state(PG_FUNCTION_ARGS)
 	logical_replication->my_logical_rep_worker =
 		(LogicalRepWorker *) &fake_backend;
 	logical_replication->on_commit_wakeup_workers_subids = (List *) &fake_backend;
-	logical_replication->copybuf = (StringInfo) &fake_backend;
+	logical_replication->copybuf.data = (char *) &fake_backend;
 	logical_replication->table_states_not_ready = (List *) &fake_backend;
 	logical_replication->seqinfos = (List *) &fake_backend;
 	logical_replication->slotsync_observed_primary_conninfo =
@@ -1352,7 +1352,7 @@ test_backend_reset_closed_state(PG_FUNCTION_ARGS)
 	ok = ok && !logical_replication->my_subscription_valid;
 	ok = ok && logical_replication->my_logical_rep_worker == NULL;
 	ok = ok && logical_replication->on_commit_wakeup_workers_subids == NIL;
-	ok = ok && logical_replication->copybuf == NULL;
+	ok = ok && logical_replication->copybuf.data == NULL;
 	ok = ok && logical_replication->table_states_not_ready == NIL;
 	ok = ok && logical_replication->seqinfos == NIL;
 	ok = ok && logical_replication->slotsync_observed_primary_conninfo == NULL;
