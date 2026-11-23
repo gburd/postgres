@@ -1773,7 +1773,7 @@ test_backend_logical_replication_state_is_backend_local(PG_FUNCTION_ARGS)
 		logical1->stream_fd = (BufFile *) &fake_backend1;
 		logical1->last_flushpos = UINT64CONST(105);
 		logical1->table_states_not_ready = (List *) &fake_backend1;
-		logical1->copybuf = (StringInfo) &fake_backend1;
+		logical1->copybuf.data = (char *) &fake_backend1;
 		logical1->seqinfos = (List *) &fake_backend1;
 		logical1->xlog_logical_info = true;
 		logical1->xlog_logical_info_update_pending = true;
@@ -1827,7 +1827,7 @@ test_backend_logical_replication_state_is_backend_local(PG_FUNCTION_ARGS)
 		ok = ok && logical2->stream_fd == NULL;
 		ok = ok && logical2->last_flushpos == InvalidXLogRecPtr;
 		ok = ok && logical2->table_states_not_ready == NIL;
-		ok = ok && logical2->copybuf == NULL;
+		ok = ok && logical2->copybuf.data == NULL;
 		ok = ok && logical2->seqinfos == NIL;
 		ok = ok && !logical2->xlog_logical_info;
 		ok = ok && !logical2->xlog_logical_info_update_pending;
@@ -1878,7 +1878,7 @@ test_backend_logical_replication_state_is_backend_local(PG_FUNCTION_ARGS)
 		logical2->stream_fd = (BufFile *) &fake_backend2;
 		logical2->last_flushpos = UINT64CONST(205);
 		logical2->table_states_not_ready = (List *) &fake_backend2;
-		logical2->copybuf = (StringInfo) &fake_backend2;
+		logical2->copybuf.data = (char *) &fake_backend2;
 		logical2->seqinfos = (List *) &fake_backend2;
 		logical2->xlog_logical_info = true;
 		logical2->xlog_logical_info_update_pending = true;
@@ -1937,7 +1937,7 @@ test_backend_logical_replication_state_is_backend_local(PG_FUNCTION_ARGS)
 		ok = ok && logical1->stream_fd == (BufFile *) &fake_backend1;
 		ok = ok && logical1->last_flushpos == UINT64CONST(105);
 		ok = ok && logical1->table_states_not_ready == (List *) &fake_backend1;
-		ok = ok && logical1->copybuf == (StringInfo) &fake_backend1;
+		ok = ok && logical1->copybuf.data == (char *) &fake_backend1;
 		ok = ok && logical1->seqinfos == (List *) &fake_backend1;
 		ok = ok && logical1->xlog_logical_info;
 		ok = ok && logical1->xlog_logical_info_update_pending;
@@ -2000,7 +2000,7 @@ test_backend_logical_replication_state_is_backend_local(PG_FUNCTION_ARGS)
 		ok = ok && logical2->stream_fd == (BufFile *) &fake_backend2;
 		ok = ok && logical2->last_flushpos == UINT64CONST(205);
 		ok = ok && logical2->table_states_not_ready == (List *) &fake_backend2;
-		ok = ok && logical2->copybuf == (StringInfo) &fake_backend2;
+		ok = ok && logical2->copybuf.data == (char *) &fake_backend2;
 		ok = ok && logical2->seqinfos == (List *) &fake_backend2;
 		ok = ok && logical2->xlog_logical_info;
 		ok = ok && logical2->xlog_logical_info_update_pending;
