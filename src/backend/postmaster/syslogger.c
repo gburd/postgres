@@ -81,7 +81,7 @@ PG_GLOBAL_RUNTIME int Log_file_mode = S_IRUSR | S_IWUSR;
  * Indicates to be running in the syslogger process, and that the logging
  * file descriptor(s) have been set up.
  */
-bool		syslogger_setup_done = false;
+PG_GLOBAL_RUNTIME bool syslogger_setup_done = false;
 
 /*
  * Private state

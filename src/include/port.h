@@ -165,6 +165,7 @@ extern int	pg_disable_aslr(void);
 /* Portable delay handling */
 extern void pg_usleep(long microsec);
 #ifndef FRONTEND
+#include "utils/global_lifetime.h"
 
 /*
  * If set, pg_usleep() first offers the delay to this hook, which returns true
@@ -172,7 +173,7 @@ extern void pg_usleep(long microsec);
  * instead of blocking the OS thread that other fibers share.
  */
 typedef bool (*pg_usleep_hook_type) (long microsec);
-extern PGDLLIMPORT pg_usleep_hook_type pg_usleep_hook;
+extern PGDLLIMPORT PG_GLOBAL_RUNTIME pg_usleep_hook_type pg_usleep_hook;
 #endif
 
 /* Portable SQL-like case-independent comparisons and conversions */

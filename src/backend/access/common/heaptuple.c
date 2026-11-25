@@ -97,10 +97,6 @@
 static void heap_datum_check_coercion(HeapTupleHeader tup, TupleDesc targetDesc);
 
 
-/* GUC variable */
-int			composite_type_mismatch = COMPOSITE_TYPE_MISMATCH_ERROR;
-
-
 /*
  * Setup for caching pass-by-ref missing attributes in a way that survives
  * tupleDesc destruction.

@@ -38,7 +38,7 @@
  * respond to latches and signals promptly.
  */
 #ifndef FRONTEND
-pg_usleep_hook_type pg_usleep_hook = NULL;
+PG_GLOBAL_RUNTIME pg_usleep_hook_type pg_usleep_hook = NULL;
 #endif
 
 void

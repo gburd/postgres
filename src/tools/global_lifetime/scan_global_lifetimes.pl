@@ -581,6 +581,12 @@ sub local_runtime_boundary_violation
 		  || $file eq 'src/backend/port/win32/timer.c'
 		  || $file eq 'src/include/port/win32_port.h');
 
+	# libxtc carrier glue: the assert-only affine-section depth is per carrier
+	# OS thread by design, because an affine section pins the fiber to it.
+	return 0
+	  if $record->{owner} eq 'carrier-local'
+	  && $file eq 'src/backend/postmaster/pg_xtc_carrier.c';
+
 	# Threaded backend exit handoff for memory retained after logical cleanup.
 	return 0
 	  if $record->{owner} eq 'carrier-local'
