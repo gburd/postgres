@@ -88,7 +88,7 @@ PG_GLOBAL_RUNTIME bool xtc_force_process_fallback = false;
  * of libxtc's default stderr.  Developer knob; default off.  Read once at
  * carrier bringup; a plain postmaster-wide global.
  */
-bool		xtc_log_to_server = false;
+PG_GLOBAL_RUNTIME bool xtc_log_to_server = false;
 
 /* Carrier loop count (0 = one per allowed CPU) and per-loop CPU pinning. */
 PG_GLOBAL_RUNTIME int carrier_loops = 0;

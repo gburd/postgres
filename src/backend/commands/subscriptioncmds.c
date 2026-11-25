@@ -90,12 +90,6 @@
 #define IsSet(val, bits)  (((val) & (bits)) == (bits))
 
 /*
- * This will be set by the pg_upgrade_support function --
- * binary_upgrade_set_next_pg_subscription_oid().
- */
-Oid			binary_upgrade_next_pg_subscription_oid = InvalidOid;
-
-/*
  * Structure to hold a bitmap representing the user-provided CREATE/ALTER
  * SUBSCRIPTION command options and the parsed/default values of each of them.
  */

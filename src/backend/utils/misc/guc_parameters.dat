@@ -543,6 +543,7 @@
   long_desc => 'Reading a composite value whose row type was altered incompatibly after the value was created normally causes PostgreSQL to report an error. This parameter controls that behavior. Anything other than "error", i.e. "warn" or "disabled", is not safe.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'composite_type_mismatch',
+  threaded_accessor => 'PgCurrentCompositeTypeMismatchRef',
   boot_val => 'COMPOSITE_TYPE_MISMATCH_ERROR',
   options => 'composite_type_mismatch_options',
 },

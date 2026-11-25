@@ -351,6 +351,12 @@ PgCurrentTraceNotifyRef(void)
 	return &PgCurrentSessionCommandGUCState()->trace_notify_value;
 }
 
+int *
+PgCurrentCompositeTypeMismatchRef(void)
+{
+	return &PG_RUNTIME_FAST_INITIALIZED_BUCKET_ACCESSOR(CurrentPgSessionMiscGUCRuntimeState, PgCurrentSessionMiscGUCState)->composite_type_mismatch_value;
+}
+
 bool *
 PgCurrentAllowSystemTableModsRef(void)
 {

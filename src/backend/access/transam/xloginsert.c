@@ -122,8 +122,24 @@ typedef struct
 
 #ifdef USE_ZSTD
 /* Compression context reused for zstd-compressed full-page images. */
-static ZSTD_CCtx *zstd_cctx = NULL;
+#define zstd_cctx (*(ZSTD_CCtx **) &PgCurrentXLogState()->fpi_zstd_cctx)
 #endif
+
+/*
+ * Free a backend's zstd compression context.  Called by backend teardown,
+ * which passes the backend's own xlog state because it may not be current.
+ */
+void
+XLogInsertReleaseCompressionContext(PgBackendXLogState *xlog)
+{
+#ifdef USE_ZSTD
+	if (xlog->fpi_zstd_cctx != NULL)
+	{
+		ZSTD_freeCCtx((ZSTD_CCtx *) xlog->fpi_zstd_cctx);
+		xlog->fpi_zstd_cctx = NULL;
+	}
+#endif
+}
 
 #define SizeOfXlogOrigin	(sizeof(ReplOriginId) + sizeof(char))
 #define SizeOfXLogTransactionId	(sizeof(TransactionId) + sizeof(char))

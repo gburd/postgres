@@ -26,13 +26,21 @@
 #include "port/pg_bitutils.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
+#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 
-/* Private data for QueryDesc.extension_state. */
-static const char **QueryDescExtensionNameArray = NULL;
-static int	QueryDescExtensionNamesAssigned = 0;
-static int	QueryDescExtensionNamesAllocated = 0;
+/*
+ * Private data for QueryDesc.extension_state.  Extensions register from
+ * _PG_init(), which a threaded runtime runs once per session, so the registry
+ * is per session.
+ */
+#define QueryDescExtensionNameArray \
+	(PgCurrentSessionOptimizerState()->query_desc_extension_names)
+#define QueryDescExtensionNamesAssigned \
+	(PgCurrentSessionOptimizerState()->query_desc_extension_names_assigned)
+#define QueryDescExtensionNamesAllocated \
+	(PgCurrentSessionOptimizerState()->query_desc_extension_names_allocated)
 
 static void ProcessQuery(PlannedStmt *plan,
 						 const char *sourceText,
