@@ -642,7 +642,8 @@ static PG_GLOBAL_RUNTIME int UsableBytesInSegment;
  * True if this process has published primary-flush progress that has not yet
  * been reported to primary-flush waiters.
  */
-static bool primaryFlushWakeupPending = false;
+#define primaryFlushWakeupPending \
+	(PgCurrentXLogState()->primary_flush_wakeup_pending)
 
 /*
  * Update local copy of shared XLogCtl->log{Write,Flush}Result
@@ -720,7 +721,8 @@ PG_GLOBAL_RUNTIME int data_checksums = 0;
  * where the state at the redo point takes precedence over the control file
  * copied with the backup later.
  */
-static bool adoptChecksumStateFromNextCheckpoint = false;
+#define adoptChecksumStateFromNextCheckpoint \
+	(PgCurrentXLogState()->adopt_checksum_state_from_next_checkpoint)
 
 /*
  * Sentinel for the data checksum mismatch warning tracking in

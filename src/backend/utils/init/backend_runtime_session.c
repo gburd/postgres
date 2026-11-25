@@ -17,6 +17,7 @@
 #include "postgres.h"
 
 #include "access/gin.h"
+#include "access/htup_details.h"
 #include "access/session.h"
 #include "access/syncscan.h"
 #include "access/tableam.h"
@@ -195,6 +196,7 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 		.binary_upgrade_next_toast_chunk_id_typoid_value = InvalidOid,
 		.binary_upgrade_next_pg_enum_oid_value = InvalidOid,
 		.binary_upgrade_next_pg_authid_oid_value = InvalidOid,
+		.binary_upgrade_next_pg_subscription_oid_value = InvalidOid,
 		.binary_upgrade_record_init_privs_value = false,
 		.binary_upgrade_next_attribute_versions_value = NULL
 	},
@@ -341,7 +343,8 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 		.session_preload_libraries_value = NULL,
 		.local_preload_libraries_value = NULL,
 		.dynamic_library_path_value = NULL,
-		.extension_control_path_value = "$system"
+		.extension_control_path_value = "$system",
+		.composite_type_mismatch_value = COMPOSITE_TYPE_MISMATCH_ERROR
 	},
 	.pgstat = {
 		.initialized = true,
@@ -650,6 +653,7 @@ PgSessionInitializeBinaryUpgradeState(PgSessionBinaryUpgradeState *binary_upgrad
 	binary_upgrade->binary_upgrade_next_toast_chunk_id_typoid_value = InvalidOid;
 	binary_upgrade->binary_upgrade_next_pg_enum_oid_value = InvalidOid;
 	binary_upgrade->binary_upgrade_next_pg_authid_oid_value = InvalidOid;
+	binary_upgrade->binary_upgrade_next_pg_subscription_oid_value = InvalidOid;
 	binary_upgrade->binary_upgrade_record_init_privs_value = false;
 	binary_upgrade->binary_upgrade_next_attribute_versions_value = NULL;
 }
@@ -1002,6 +1006,7 @@ PgSessionInitializeMiscGUCState(PgSessionMiscGUCState *misc_guc)
 	misc_guc->dynamic_library_path_value = NULL;
 	misc_guc->extension_control_path_value = "$system";
 	misc_guc->update_process_title_value = DEFAULT_UPDATE_PROCESS_TITLE;
+	misc_guc->composite_type_mismatch_value = COMPOSITE_TYPE_MISMATCH_ERROR;
 }
 
 PG_RUNTIME_DEFINE_ADOPT_EARLY_INITIALIZED(PgSessionAdoptEarlyMiscGUCState,
@@ -1832,6 +1837,9 @@ PgSessionInitializeOptimizerState(PgSessionOptimizerState *optimizer)
 	optimizer->explain_extension_options = NULL;
 	optimizer->explain_extension_options_assigned = 0;
 	optimizer->explain_extension_options_allocated = 0;
+	optimizer->query_desc_extension_names = NULL;
+	optimizer->query_desc_extension_names_assigned = 0;
+	optimizer->query_desc_extension_names_allocated = 0;
 	optimizer->opr_proof_cache_hash = NULL;
 }
 
@@ -2994,6 +3002,12 @@ Oid *
 PgCurrentBinaryUpgradeNextPgAuthidOidRef(void)
 {
 	return &PgCurrentSessionBinaryUpgradeState()->binary_upgrade_next_pg_authid_oid_value;
+}
+
+Oid *
+PgCurrentBinaryUpgradeNextPgSubscriptionOidRef(void)
+{
+	return &PgCurrentSessionBinaryUpgradeState()->binary_upgrade_next_pg_subscription_oid_value;
 }
 
 bool *

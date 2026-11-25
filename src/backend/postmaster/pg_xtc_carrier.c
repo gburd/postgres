@@ -126,14 +126,14 @@ xtc_pg_log_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len)
  */
 #define XTC_PG_FIBER_STACK	((size_t) 8 * 1024 * 1024)
 
-static xtc_app_t *g_xtc_app;
-static xtc_loop_t *g_xtc_loop;	/* loop 0 (single-loop mode, or the sup loop) */
-static xtc_exec_t *g_xtc_exec;	/* the N-loop executor when n_loops > 1, else NULL */
-static int	g_xtc_n_loops = 1;
-static _Atomic unsigned g_xtc_next_loop;	/* round-robin cursor */
-static pthread_t g_xtc_thread;
-static volatile bool g_xtc_ready;
-static pthread_mutex_t g_xtc_start_lock = PTHREAD_MUTEX_INITIALIZER;
+static PG_GLOBAL_RUNTIME xtc_app_t *g_xtc_app;
+static PG_GLOBAL_RUNTIME xtc_loop_t *g_xtc_loop;	/* loop 0 (single-loop mode, or the sup loop) */
+static PG_GLOBAL_RUNTIME xtc_exec_t *g_xtc_exec;	/* the N-loop executor when n_loops > 1, else NULL */
+static PG_GLOBAL_RUNTIME int	g_xtc_n_loops = 1;
+static PG_GLOBAL_RUNTIME _Atomic unsigned g_xtc_next_loop;	/* round-robin cursor */
+static PG_GLOBAL_RUNTIME pthread_t g_xtc_thread;
+static PG_GLOBAL_RUNTIME volatile bool g_xtc_ready;
+static PG_GLOBAL_RUNTIME pthread_mutex_t g_xtc_start_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /*
  * Supervision.  Each loop runs two procs of ours:
@@ -152,22 +152,22 @@ static pthread_mutex_t g_xtc_start_lock = PTHREAD_MUTEX_INITIALIZER;
  * exactly-once reaping and the restart policy stay with the postmaster.
  */
 #define XTC_PG_MAX_LOOPS 1024
-static xtc_supervisor_t *g_xtc_orc_sup[XTC_PG_MAX_LOOPS];
-static xtc_pid_t g_xtc_spawner_pid[XTC_PG_MAX_LOOPS];
+static PG_GLOBAL_RUNTIME xtc_supervisor_t *g_xtc_orc_sup[XTC_PG_MAX_LOOPS];
+static PG_GLOBAL_RUNTIME xtc_pid_t g_xtc_spawner_pid[XTC_PG_MAX_LOOPS];
 
 /*
  * Set (and the postmaster latch kicked) when a supervisor observes a genuine
  * crash: a backend fiber that died of a contained fault.  The postmaster polls
  * it in ServerLoop.
  */
-static _Atomic uint32_t g_xtc_genuine_crash;
+static PG_GLOBAL_RUNTIME _Atomic uint32_t g_xtc_genuine_crash;
 
 /*
  * The postmaster's process latch, captured at carrier start on the postmaster
  * thread.  on_child_down sets it after flagging a crash, so the postmaster
  * escalates at once instead of waiting out DetermineSleepTime().
  */
-static Latch *_Atomic g_xtc_postmaster_latch;
+static PG_GLOBAL_RUNTIME Latch *_Atomic g_xtc_postmaster_latch;
 
 /*
  * A spawn request from the postmaster thread to a loop's spawner fiber.  The
@@ -187,7 +187,7 @@ typedef struct xtc_spawn_msg
  * with only its BackendThreadStart * as the argument.  This keeps the spawner
  * allocation-free: it runs on a bare fiber before any memory context exists.
  */
-static xtc_carrier_entry_fn g_xtc_backend_entry;
+static PG_GLOBAL_RUNTIME xtc_carrier_entry_fn g_xtc_backend_entry;
 
 /*
  * pg_usleep_hook: on a backend fiber, park the fiber for the delay instead of
@@ -241,8 +241,8 @@ xtc_pg_carrier_loop_count(void)
  * reported and otherwise ignored.
  */
 #ifdef __linux__
-static cpu_set_t g_xtc_allowed_cpus;
-static int	g_xtc_n_allowed_cpus;
+static PG_GLOBAL_RUNTIME cpu_set_t g_xtc_allowed_cpus;
+static PG_GLOBAL_RUNTIME int	g_xtc_n_allowed_cpus;
 #endif
 
 static void
@@ -317,7 +317,7 @@ xtc_pg_in_backend_fiber(void)
  * unchanged.
  */
 #ifdef USE_ASSERT_CHECKING
-static __thread int xtc_pg_affine_depth = 0;
+static PG_THREAD_LOCAL PG_GLOBAL_CARRIER int xtc_pg_affine_depth = 0;
 
 void
 xtc_pg_affine_section_enter(void)
@@ -1280,8 +1280,8 @@ static const char *const xtc_pg_runtime_counter_names[XTC_PG_RUNTIME_COUNTER_COU
 	[XTC_PG_RC_PROCESS_FALLBACKS] = "process_fallbacks",
 };
 
-static xtc_counter_t *g_xtc_runtime_counters[XTC_PG_RUNTIME_COUNTER_COUNT];
-static bool g_xtc_runtime_counters_registered = false;
+static PG_GLOBAL_RUNTIME xtc_counter_t *g_xtc_runtime_counters[XTC_PG_RUNTIME_COUNTER_COUNT];
+static PG_GLOBAL_RUNTIME bool g_xtc_runtime_counters_registered = false;
 
 /*
  * Create the F1 runtime counters once.  Idempotent; called on the postmaster
@@ -1415,7 +1415,7 @@ typedef struct XtcPgAuxFlapTracker
 	int			total_restarts;
 } XtcPgAuxFlapTracker;
 
-static XtcPgAuxFlapTracker g_xtc_walwriter_flap;
+static PG_GLOBAL_RUNTIME XtcPgAuxFlapTracker g_xtc_walwriter_flap;
 
 /*
  * Record one relaunch of an aux-worker singleton and report whether it has

@@ -105,7 +105,11 @@ extern BinaryUpgradeAttributeVersions **PgCurrentBinaryUpgradeNextAttributeVersi
 #define binary_upgrade_next_pg_authid_oid \
 	(*PgCurrentBinaryUpgradeNextPgAuthidOidRef())
 
-extern PGDLLIMPORT Oid binary_upgrade_next_pg_subscription_oid;
+#ifndef PgCurrentBinaryUpgradeNextPgSubscriptionOidRef
+extern Oid *PgCurrentBinaryUpgradeNextPgSubscriptionOidRef(void);
+#endif
+#define binary_upgrade_next_pg_subscription_oid \
+	(*PgCurrentBinaryUpgradeNextPgSubscriptionOidRef())
 
 #define binary_upgrade_next_attribute_versions \
 	(*PgCurrentBinaryUpgradeNextAttributeVersionsRef())

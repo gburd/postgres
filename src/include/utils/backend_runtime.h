@@ -431,6 +431,10 @@ typedef struct PgBackendXLogWriteResult
 typedef struct PgBackendXLogState
 {
 	bool		abort_backup_handler_registered;
+	bool		wait_lsn_shmem_exit_registered;
+	bool		primary_flush_wakeup_pending;
+	bool		adopt_checksum_state_from_next_checkpoint;
+	void	   *fpi_zstd_cctx;	/* ZSTD_CCtx for full-page image compression */
 	bool		local_recovery_in_progress;
 	int			local_xlog_insert_allowed;
 	XLogRecPtr	proc_last_rec_ptr;
@@ -1239,6 +1243,7 @@ typedef struct PgSessionBinaryUpgradeState
 	Oid			binary_upgrade_next_toast_chunk_id_typoid_value;
 	Oid			binary_upgrade_next_pg_enum_oid_value;
 	Oid			binary_upgrade_next_pg_authid_oid_value;
+	Oid			binary_upgrade_next_pg_subscription_oid_value;
 	bool		binary_upgrade_record_init_privs_value;
 	struct BinaryUpgradeAttributeVersions *binary_upgrade_next_attribute_versions_value;
 } PgSessionBinaryUpgradeState;
@@ -1420,6 +1425,7 @@ typedef struct PgSessionMiscGUCState
 	char	   *dynamic_library_path_value;
 	char	   *extension_control_path_value;
 	bool		update_process_title_value;
+	int			composite_type_mismatch_value;
 } PgSessionMiscGUCState;
 
 typedef struct PgSessionGUCState
@@ -1949,6 +1955,9 @@ typedef struct PgSessionOptimizerState
 	struct ExplainExtensionOption *explain_extension_options;
 	int			explain_extension_options_assigned;
 	int			explain_extension_options_allocated;
+	const char **query_desc_extension_names;
+	int			query_desc_extension_names_assigned;
+	int			query_desc_extension_names_allocated;
 	HTAB	   *opr_proof_cache_hash;
 } PgSessionOptimizerState;
 
@@ -2498,6 +2507,7 @@ extern double *PgCurrentLogXactSampleRateRef(void);
 extern char **PgCurrentBacktraceFunctionsRef(void);
 extern char **PgCurrentBacktraceFunctionListRef(void);
 extern bool *PgCurrentAllowSystemTableModsRef(void);
+extern int *PgCurrentCompositeTypeMismatchRef(void);
 extern int *PgCurrentMaxStackDepthRef(void);
 extern ssize_t *PgCurrentMaxStackDepthBytesRef(void);
 extern char **PgCurrentSessionPreloadLibrariesRef(void);
@@ -2710,6 +2720,7 @@ extern Oid *PgCurrentBinaryUpgradeNextToastChunkIdTypoidRef(void);
 extern RelFileNumber *PgCurrentBinaryUpgradeNextToastPgClassRelfilenumberRef(void);
 extern Oid *PgCurrentBinaryUpgradeNextPgEnumOidRef(void);
 extern Oid *PgCurrentBinaryUpgradeNextPgAuthidOidRef(void);
+extern Oid *PgCurrentBinaryUpgradeNextPgSubscriptionOidRef(void);
 extern bool *PgCurrentBinaryUpgradeRecordInitPrivsRef(void);
 extern struct BinaryUpgradeAttributeVersions **PgCurrentBinaryUpgradeNextAttributeVersionsRef(void);
 extern char **PgCurrentTimeZoneStringRef(void);
@@ -2901,6 +2912,7 @@ extern PgBackendWalSenderState *PgCurrentWalSenderState(void);
 extern PgBackendReplicationState *PgCurrentReplicationState(void);
 extern PgBackendLogicalReplicationState *PgCurrentLogicalReplicationState(void);
 extern PgBackendXLogState *PgCurrentXLogState(void);
+extern void XLogInsertReleaseCompressionContext(PgBackendXLogState *xlog);
 extern PgBackendRecoveryState *PgCurrentRecoveryState(void);
 extern PgBackendMaintenanceWorkerState *PgCurrentMaintenanceWorkerState(void);
 extern PgBackendAutovacuumState *PgCurrentAutovacuumState(void);
@@ -3072,7 +3084,7 @@ typedef struct PgCurrentWorkSnapshot
  * handler is the user: it lives in a thread-local of libxml's.
  */
 typedef void (*PgRuntimeResumeHook) (void);
-extern PGDLLIMPORT PgRuntimeResumeHook pg_runtime_resume_hook;
+extern PGDLLIMPORT PG_GLOBAL_RUNTIME PgRuntimeResumeHook pg_runtime_resume_hook;
 
 extern void PgRuntimeSaveCurrentWork(PgCurrentWorkSnapshot *snap);
 extern void PgRuntimeRestoreCurrentWork(const PgCurrentWorkSnapshot *snap);

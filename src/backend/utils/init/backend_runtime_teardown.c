@@ -690,6 +690,10 @@ PgBackendResetXLogClosedState(PgBackendXLogState *xlog)
 		return;
 
 	xlog->abort_backup_handler_registered = false;
+	xlog->wait_lsn_shmem_exit_registered = false;
+	xlog->primary_flush_wakeup_pending = false;
+	xlog->adopt_checksum_state_from_next_checkpoint = false;
+	XLogInsertReleaseCompressionContext(xlog);
 
 	if (xlog->open_log_file >= 0)
 	{
@@ -1296,6 +1300,13 @@ PgSessionResetOptimizerClosedState(PgSession *session)
 	}
 	session->optimizer.explain_extension_options_assigned = 0;
 	session->optimizer.explain_extension_options_allocated = 0;
+	if (session->optimizer.query_desc_extension_names != NULL)
+	{
+		pfree(session->optimizer.query_desc_extension_names);
+		session->optimizer.query_desc_extension_names = NULL;
+	}
+	session->optimizer.query_desc_extension_names_assigned = 0;
+	session->optimizer.query_desc_extension_names_allocated = 0;
 	PG_RUNTIME_DESTROY_HASH(session->optimizer.opr_proof_cache_hash);
 }
 

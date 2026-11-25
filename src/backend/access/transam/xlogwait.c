@@ -62,6 +62,7 @@
 #include "utils/fmgrprotos.h"
 #include "utils/injection_point.h"
 #include "utils/pg_lsn.h"
+#include "utils/backend_runtime.h"
 #include "utils/snapmgr.h"
 #include "utils/wait_event.h"
 
@@ -71,7 +72,8 @@ static int	waitlsn_cmp(const pairingheap_node *a, const pairingheap_node *b,
 
 PG_GLOBAL_SHMEM struct WaitLSNState *waitLSNState = NULL;
 
-static bool waitLSNShmemExitRegistered = false;
+#define waitLSNShmemExitRegistered \
+	(PgCurrentXLogState()->wait_lsn_shmem_exit_registered)
 
 static void WaitLSNShmemRequest(void *arg);
 static void WaitLSNShmemInit(void *arg);
