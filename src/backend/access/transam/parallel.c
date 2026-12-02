@@ -1101,49 +1101,68 @@ ProcessParallelMessages(void)
 	/* OK to process messages.  Reset the flag saying there are more to do. */
 	ParallelMessagePending = false;
 
-	dlist_foreach(iter, &pcxt_list)
+	/*
+	 * An ErrorResponse from a worker is rethrown here, and the messages
+	 * queued behind it stay unread.  If the error is caught, by a PL/pgSQL
+	 * exception block in a parallel-safe function running in the leader for
+	 * example, the ParallelContext outlives it and nothing would bring us
+	 * back here for them.  So set the flag again on the way out; a spare call
+	 * finds the queues empty.
+	 */
+	PG_TRY();
 	{
-		ParallelContext *pcxt;
-		int			i;
-
-		pcxt = dlist_container(ParallelContext, node, iter.cur);
-		if (pcxt->worker == NULL)
-			continue;
-
-		for (i = 0; i < pcxt->nworkers_launched; ++i)
+		dlist_foreach(iter, &pcxt_list)
 		{
-			/*
-			 * Read as many messages as we can from each worker, but stop when
-			 * either (1) the worker's error queue goes away, which can happen
-			 * if we receive a Terminate message from the worker; or (2) no
-			 * more messages can be read from the worker without blocking.
-			 */
-			while (pcxt->worker[i].error_mqh != NULL)
+			ParallelContext *pcxt;
+			int			i;
+
+			pcxt = dlist_container(ParallelContext, node, iter.cur);
+			if (pcxt->worker == NULL)
+				continue;
+
+			for (i = 0; i < pcxt->nworkers_launched; ++i)
 			{
-				shm_mq_result res;
-				Size		nbytes;
-				void	   *data;
-
-				res = shm_mq_receive(pcxt->worker[i].error_mqh, &nbytes,
-									 &data, true);
-				if (res == SHM_MQ_WOULD_BLOCK)
-					break;
-				else if (res == SHM_MQ_SUCCESS)
+				/*
+				 * Read as many messages as we can from each worker, but stop
+				 * when either (1) the worker's error queue goes away, which
+				 * can happen if we receive a Terminate message from the
+				 * worker; or (2) no more messages can be read from the worker
+				 * without blocking.
+				 */
+				while (pcxt->worker[i].error_mqh != NULL)
 				{
-					StringInfoData msg;
+					shm_mq_result res;
+					Size		nbytes;
+					void	   *data;
 
-					initStringInfo(&msg);
-					appendBinaryStringInfo(&msg, data, nbytes);
-					ProcessParallelMessage(pcxt, i, &msg);
-					pfree(msg.data);
+					res = shm_mq_receive(pcxt->worker[i].error_mqh, &nbytes,
+										 &data, true);
+					if (res == SHM_MQ_WOULD_BLOCK)
+						break;
+					else if (res == SHM_MQ_SUCCESS)
+					{
+						StringInfoData msg;
+
+						initStringInfo(&msg);
+						appendBinaryStringInfo(&msg, data, nbytes);
+						ProcessParallelMessage(pcxt, i, &msg);
+						pfree(msg.data);
+					}
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								 errmsg("lost connection to parallel worker")));
 				}
-				else
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("lost connection to parallel worker")));
 			}
 		}
 	}
+	PG_CATCH();
+	{
+		InterruptPending = true;
+		ParallelMessagePending = true;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	MemoryContextSwitchTo(oldcontext);
 
