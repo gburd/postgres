@@ -1040,11 +1040,18 @@ ProcessParallelApplyMessage(StringInfo msg)
 			/*
 			 * The actual error must have been reported by the parallel apply
 			 * worker.
+			 *
+			 * The leader must exit, as the errdetail says.  It never starts a
+			 * subtransaction of its own, so if we are in one, user code (a
+			 * PL/pgSQL exception block in a trigger, say) could catch an
+			 * ERROR and carry on; use FATAL then.  At top level, ERROR lets
+			 * start_apply() honor disable_on_error before exiting.
 			 */
-			ereport(ERROR,
+			ereport(IsSubTransaction() ? FATAL : ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("logical replication parallel apply worker exited due to error"),
 					 errdetail("The leader apply worker will now exit and terminate any other parallel apply workers.")));
+			pg_unreachable();
 
 			/*
 			 * Don't need to do anything about NoticeResponse and
