@@ -29,6 +29,9 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
+plan skip_all => 'multithreaded mode needs a build with libxtc'
+  unless ($ENV{with_xtc} // '') eq 'yes';
+
 my $node = PostgreSQL::Test::Cluster->new('phase19_process_fallback_crash');
 $node->init;
 # Order matters: fallback + sysv BEFORE multithreaded (Bug A workaround).

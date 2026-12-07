@@ -64,6 +64,7 @@ tests += {
   'tap': {
     'env': {
        'enable_injection_points': get_option('injection_points') ? 'yes' : 'no',
+       'with_xtc': xtc.found() ? 'yes' : 'no',
     },
     'tests': [
       't/001_threaded_runtime.pl',
