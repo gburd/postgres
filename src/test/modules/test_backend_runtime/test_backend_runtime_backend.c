@@ -629,8 +629,8 @@ test_backend_utility_state_is_backend_local(PG_FUNCTION_ARGS)
 		*PgCurrentDegreeAsin05Ref() = 31.0;
 		*PgCurrentDegreeAcos05Ref() = 61.0;
 		*PgCurrentDegreeAtan10Ref() = 46.0;
-		*PgCurrentDegreeTan45Ref() = 1.1;
-		*PgCurrentDegreeCot45Ref() = 0.9;
+		*PgCurrentDegreeTan45Ref() = 1.125;
+		*PgCurrentDegreeCot45Ref() = 0.875;
 		PgCurrentDCHCache()[0] = &fake_backend2;
 		*PgCurrentNumDCHCacheRef() = 2;
 		*PgCurrentDCHCounterRef() = 21;
@@ -697,8 +697,8 @@ test_backend_utility_state_is_backend_local(PG_FUNCTION_ARGS)
 		ok = ok && *PgCurrentDegreeAsin05Ref() == 31.0;
 		ok = ok && *PgCurrentDegreeAcos05Ref() == 61.0;
 		ok = ok && *PgCurrentDegreeAtan10Ref() == 46.0;
-		ok = ok && *PgCurrentDegreeTan45Ref() == 1.1;
-		ok = ok && *PgCurrentDegreeCot45Ref() == 0.9;
+		ok = ok && *PgCurrentDegreeTan45Ref() == 1.125;
+		ok = ok && *PgCurrentDegreeCot45Ref() == 0.875;
 		ok = ok && PgCurrentDCHCache()[0] == &fake_backend2;
 		ok = ok && *PgCurrentNumDCHCacheRef() == 2;
 		ok = ok && *PgCurrentDCHCounterRef() == 21;

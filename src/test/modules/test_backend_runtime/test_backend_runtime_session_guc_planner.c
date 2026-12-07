@@ -628,13 +628,13 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 						PGC_USERSET, PGC_S_SESSION);
 		SetConfigOption("random_page_cost", "3.5",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_tuple_cost", "0.02",
+		SetConfigOption("cpu_tuple_cost", "0.03125",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_index_tuple_cost", "0.01",
+		SetConfigOption("cpu_index_tuple_cost", "0.015625",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_operator_cost", "0.005",
+		SetConfigOption("cpu_operator_cost", "0.0078125",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("parallel_tuple_cost", "0.2",
+		SetConfigOption("parallel_tuple_cost", "0.25",
 						PGC_USERSET, PGC_S_SESSION);
 		SetConfigOption("parallel_setup_cost", "2000",
 						PGC_USERSET, PGC_S_SESSION);
@@ -651,10 +651,10 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 		disable_cost = 42.0;
 		ok = ok && seq_page_cost == 1.25;
 		ok = ok && random_page_cost == 3.5;
-		ok = ok && cpu_tuple_cost == 0.02;
-		ok = ok && cpu_index_tuple_cost == 0.01;
-		ok = ok && cpu_operator_cost == 0.005;
-		ok = ok && parallel_tuple_cost == 0.2;
+		ok = ok && cpu_tuple_cost == 0.03125;
+		ok = ok && cpu_index_tuple_cost == 0.015625;
+		ok = ok && cpu_operator_cost == 0.0078125;
+		ok = ok && parallel_tuple_cost == 0.25;
 		ok = ok && parallel_setup_cost == 2000.0;
 		ok = ok && recursive_worktable_factor == 12.0;
 		ok = ok && effective_cache_size == 4096;
@@ -682,13 +682,13 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 						PGC_USERSET, PGC_S_SESSION);
 		SetConfigOption("random_page_cost", "2.5",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_tuple_cost", "0.03",
+		SetConfigOption("cpu_tuple_cost", "0.046875",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_index_tuple_cost", "0.015",
+		SetConfigOption("cpu_index_tuple_cost", "0.0234375",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("cpu_operator_cost", "0.0075",
+		SetConfigOption("cpu_operator_cost", "0.01171875",
 						PGC_USERSET, PGC_S_SESSION);
-		SetConfigOption("parallel_tuple_cost", "0.3",
+		SetConfigOption("parallel_tuple_cost", "0.375",
 						PGC_USERSET, PGC_S_SESSION);
 		SetConfigOption("parallel_setup_cost", "3000",
 						PGC_USERSET, PGC_S_SESSION);
@@ -705,10 +705,10 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 		disable_cost = 84.0;
 		ok = ok && seq_page_cost == 1.5;
 		ok = ok && random_page_cost == 2.5;
-		ok = ok && cpu_tuple_cost == 0.03;
-		ok = ok && cpu_index_tuple_cost == 0.015;
-		ok = ok && cpu_operator_cost == 0.0075;
-		ok = ok && parallel_tuple_cost == 0.3;
+		ok = ok && cpu_tuple_cost == 0.046875;
+		ok = ok && cpu_index_tuple_cost == 0.0234375;
+		ok = ok && cpu_operator_cost == 0.01171875;
+		ok = ok && parallel_tuple_cost == 0.375;
 		ok = ok && parallel_setup_cost == 3000.0;
 		ok = ok && recursive_worktable_factor == 13.0;
 		ok = ok && effective_cache_size == 8192;
@@ -720,10 +720,10 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session1);
 		ok = ok && seq_page_cost == 1.25;
 		ok = ok && random_page_cost == 3.5;
-		ok = ok && cpu_tuple_cost == 0.02;
-		ok = ok && cpu_index_tuple_cost == 0.01;
-		ok = ok && cpu_operator_cost == 0.005;
-		ok = ok && parallel_tuple_cost == 0.2;
+		ok = ok && cpu_tuple_cost == 0.03125;
+		ok = ok && cpu_index_tuple_cost == 0.015625;
+		ok = ok && cpu_operator_cost == 0.0078125;
+		ok = ok && parallel_tuple_cost == 0.25;
 		ok = ok && parallel_setup_cost == 2000.0;
 		ok = ok && recursive_worktable_factor == 12.0;
 		ok = ok && effective_cache_size == 4096;
