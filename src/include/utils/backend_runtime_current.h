@@ -139,8 +139,22 @@ typedef struct PgRuntimeCurrentBridge
 #undef PG_RUNTIME_HOT_FIELD
 } PgRuntimeCurrentBridge;
 
+/*
+ * Windows cannot export a thread-local variable from a DLL, so there the core
+ * backend uses the variable directly and loadable modules reach it through an
+ * exported function.
+ */
+#if defined(WIN32) && !defined(BUILDING_DLL)
+extern PGDLLIMPORT PgRuntimeCurrentBridge *PgRuntimeCurrentBridgeRef(void);
+#define PgRuntimeCurrentBridgeState (*PgRuntimeCurrentBridgeRef())
+#elif defined(WIN32)
+extern PG_THREAD_LOCAL PG_GLOBAL_CARRIER PgRuntimeCurrentBridge
+			PgRuntimeCurrentBridgeState;
+extern PGDLLEXPORT PgRuntimeCurrentBridge *PgRuntimeCurrentBridgeRef(void);
+#else
 extern PGDLLIMPORT PG_THREAD_LOCAL PG_GLOBAL_CARRIER PgRuntimeCurrentBridge
 			PgRuntimeCurrentBridgeState;
+#endif
 
 #define PG_RUNTIME_CURRENT_ROOT_REF(name, type, field) \
 static inline type * \

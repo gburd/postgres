@@ -102,6 +102,14 @@
 PG_THREAD_LOCAL PG_GLOBAL_CARRIER PgRuntimeCurrentBridge
 			PgRuntimeCurrentBridgeState = {0};
 
+#ifdef WIN32
+PgRuntimeCurrentBridge *
+PgRuntimeCurrentBridgeRef(void)
+{
+	return &PgRuntimeCurrentBridgeState;
+}
+#endif
+
 static PG_GLOBAL_RUNTIME PgRuntime process_runtime;
 static PG_GLOBAL_RUNTIME PgRuntime thread_runtime;
 static PG_GLOBAL_RUNTIME bool thread_runtime_initialized = false;
