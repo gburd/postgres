@@ -1520,15 +1520,17 @@ PgExecutionResetMemoryContextsClosedState(PgExecution *execution)
 	Assert(execution != NULL);
 
 	/*
-	 * Threaded backend finish still has to publish logical exit and reclaim
-	 * the retained TopMemoryContext after closed-state reset.  Keep the
-	 * backend's ErrorContext address usable for any ereport() on that final
-	 * physical-thread path, while clearing Top/CurrentMemoryContext so the
-	 * retained root can be deleted deliberately by the carrier exit code.
+	 * Code still runs after this reset on an exiting backend: a threaded
+	 * backend publishes its logical exit and reclaims the retained
+	 * TopMemoryContext, and a process backend logs "exit(%d)" at DEBUG3.  Keep
+	 * the backend's ErrorContext address usable for any ereport() on that
+	 * final path, while clearing Top/CurrentMemoryContext so the retained
+	 * root can be deleted deliberately by the exit code.  Without it, an
+	 * elog() there finds no ErrorContext and exit(2)s, turning a clean
+	 * process exit into a crash under log_min_messages = debug3.
 	 */
 	preserve_error_context =
 		PgBackendExitInProgress() &&
-		PgRuntimeIsThreadBacked(CurrentPgRuntime) &&
 		execution == CurrentPgExecution;
 	error_context = preserve_error_context ?
 		execution->memory_contexts.error_context : NULL;
