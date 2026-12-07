@@ -96,18 +96,12 @@ CurrentDefaultLocaleRef(void)
 	return (pg_locale_t *) &PgCurrentLocaleState()->default_locale;
 }
 
-static inline struct lconv **
-CurrentLocaleConvRef(void)
-{
-	return (struct lconv **) &PgCurrentLocaleState()->current_locale_conv;
-}
 
 #define default_locale (*CurrentDefaultLocaleRef())
 #define CurrentLocaleConvValid \
 	(PgCurrentLocaleState()->locale_conv_valid)
 #define CurrentLCTimeValid \
 	(PgCurrentLocaleState()->locale_time_valid)
-#define CurrentLocaleConv (*CurrentLocaleConvRef())
 #define CurrentLocaleConvContext \
 	(PgCurrentLocaleState()->locale_conv_context)
 #define CurrentLocaleConvAllocated \
