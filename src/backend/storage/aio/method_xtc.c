@@ -222,6 +222,8 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 		 */
 		{
 			PgCurrentWorkSnapshot snap;
+			size_t		n_out;
+			int			rc;
 
 			PgRuntimeSaveCurrentWork(&snap);
 
@@ -229,17 +231,21 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 			{
 				case PGAIO_OP_READV:
 					pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_READ);
-					result = xtc_aio_preadv(ioh->op_data.read.fd, iov,
-											ioh->op_data.read.iov_length,
-											(int64) ioh->op_data.read.offset);
+					rc = xtc_aio_preadv(ioh->op_data.read.fd, iov,
+										ioh->op_data.read.iov_length,
+										(int64) ioh->op_data.read.offset,
+										&n_out);
 					pgstat_report_wait_end();
+					result = (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
 					break;
 				case PGAIO_OP_WRITEV:
 					pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_WRITE);
-					result = xtc_aio_pwritev(ioh->op_data.write.fd, iov,
-											 ioh->op_data.write.iov_length,
-											 (int64) ioh->op_data.write.offset);
+					rc = xtc_aio_pwritev(ioh->op_data.write.fd, iov,
+										 ioh->op_data.write.iov_length,
+										 (int64) ioh->op_data.write.offset,
+										 &n_out);
 					pgstat_report_wait_end();
+					result = (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
 					break;
 				case PGAIO_OP_INVALID:
 					PgRuntimeRestoreCurrentWork(&snap);
@@ -251,10 +257,11 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 		}
 
 		/*
-		 * xtc_aio_p{read,write}v returns the total byte count (>= 0) or a
-		 * negative errno -- the same convention pg_preadv/pg_pwritev report,
-		 * so store it directly and complete the handle in-line (Invariant A:
-		 * COMPLETED before submit() returns).
+		 * libxtc 3.0 xtc_aio_p{read,write}v return XTC_OK with the byte count
+		 * in n_out, or an XTC_E_SYS(errno); the switch above turned that into
+		 * PG's convention (bytes >= 0, or a negative errno), the same that
+		 * pg_preadv/pg_pwritev report.  Store it and complete the handle
+		 * in-line (Invariant A: COMPLETED before submit() returns).
 		 */
 		ioh->result = result;
 		pgaio_io_process_completion(ioh, ioh->result);
