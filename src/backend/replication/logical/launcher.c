@@ -651,7 +651,7 @@ logicalrep_worker_stop_internal(LogicalRepWorker *worker, int signo)
 		 */
 		(void) PgBackendSendInterruptById(worker->proc->backendId,
 										logicalrep_worker_signal_to_interrupt(signo),
-										MyProcPid, getuid());
+										MyProcPid, PgInterruptSenderUid());
 	}
 	else
 		kill(worker->proc->pid, signo);
