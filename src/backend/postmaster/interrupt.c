@@ -323,8 +323,21 @@ ProcessMainLoopInterrupts(void)
 	if (ProcSignalBarrierPending)
 		ProcessProcSignalBarrier();
 
+	/*
+	 * A background worker's SIGTERM is die() in process mode, which reports
+	 * "terminating background worker ... due to administrator command" from
+	 * ProcessInterrupts().  Report a threaded worker's die request the same
+	 * way; auxiliary processes just exit.
+	 */
 	if (ProcDiePending)
+	{
+		if (AmBackgroundWorkerProcess())
+		{
+			InterruptPending = true;
+			ProcessInterrupts();
+		}
 		proc_exit(1);
+	}
 
 	if (ConfigReloadPending)
 	{
