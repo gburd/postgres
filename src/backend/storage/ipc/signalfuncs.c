@@ -127,7 +127,7 @@ pg_signal_backend(int pid, int sig)
 		else
 			return SIGNAL_BACKEND_ERROR;
 
-		if (SendBackendInterrupt(pid, interrupt_type, MyProcPid, getuid()) < 0)
+		if (SendBackendInterrupt(pid, interrupt_type, MyProcPid, PgInterruptSenderUid()) < 0)
 		{
 			ereport(WARNING,
 					(errmsg("could not send interrupt to backend %d: %m", pid)));
@@ -203,6 +203,9 @@ pg_cancel_backend(PG_FUNCTION_ARGS)
 static bool
 pg_wait_until_termination(int pid, int64 timeout)
 {
+	PGPROC	   *proc = BackendSignalPidGetProc(pid);
+	bool		threaded_backend;
+
 	/*
 	 * Wait in steps of waittime milliseconds until this function exits or
 	 * timeout.
@@ -215,6 +218,16 @@ pg_wait_until_termination(int pid, int64 timeout)
 	int64		remainingtime = timeout;
 
 	/*
+	 * A threaded backend's pid is a backend id, not a process, and the
+	 * backend is gone once its PGPROC is.  A process backend detaches its
+	 * PGPROC before it exits and closes its sockets, so for it wait on the
+	 * process itself, as callers such as postgres_fdw's connection check
+	 * expect.
+	 */
+	threaded_backend = proc != NULL && proc->pid == PostmasterPid &&
+		proc->backendId == (PgBackendId) pid;
+
+	/*
 	 * Check existence of the backend. If the backend still exists, then wait
 	 * for waittime milliseconds, again check for the existence. Repeat this
 	 * until timeout or an error occurs or a pending interrupt such as query
@@ -225,8 +238,21 @@ pg_wait_until_termination(int pid, int64 timeout)
 		if (remainingtime < waittime)
 			waittime = remainingtime;
 
-		if (!BackendSignalPidIsActive(pid))
-			return true;
+		if (threaded_backend)
+		{
+			if (!BackendSignalPidIsActive(pid))
+				return true;
+		}
+		else if (kill(pid, 0) == -1)
+		{
+			if (errno == ESRCH)
+				return true;
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_INTERNAL_ERROR),
+						 errmsg("could not check the existence of the backend with PID %d: %m",
+								pid)));
+		}
 
 		/* Process interrupts, if any, before waiting */
 		CHECK_FOR_INTERRUPTS();
