@@ -228,6 +228,7 @@
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/procarray.h"
+#include "storage/procsignal.h"
 #include "storage/smgr.h"
 #include "storage/subsystems.h"
 #include "tcop/tcopprot.h"
@@ -1168,7 +1169,7 @@ launcher_exit(int code, Datum arg)
 				(void) SendBackendInterrupt(worker_signal_pid,
 											PG_BACKEND_INTERRUPT_PROC_DIE,
 											MyProcPid,
-											getuid());
+											PgInterruptSenderUid());
 			else
 				kill(worker_signal_pid, SIGTERM);
 			DataChecksumState->worker_pid = InvalidPid;
