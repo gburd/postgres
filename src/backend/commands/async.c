@@ -2385,7 +2385,7 @@ SignalBackends(void)
 		 * just log a low-level debug message if it happens.
 		 */
 		if (SendBackendInterrupt(pid, PG_BACKEND_INTERRUPT_NOTIFY,
-								 my_signal_pid, getuid()) < 0 &&
+								 my_signal_pid, PgInterruptSenderUid()) < 0 &&
 			SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, signalProcnos[i]) < 0)
 			elog(DEBUG3, "could not signal backend with PID %d: %m", pid);
 	}

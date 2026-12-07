@@ -77,6 +77,20 @@ extern int	SendBackendInterrupt(int backend_pid,
 								 PgBackendInterruptType interrupt_type,
 								 int sender_pid, int sender_uid);
 extern void TerminateBackendByProc(struct PGPROC *proc);
+
+/*
+ * The sender uid that SendBackendInterrupt() records for the "terminated by"
+ * log detail.  0 means unknown, as for a signal without SA_SIGINFO.
+ */
+static inline int
+PgInterruptSenderUid(void)
+{
+#ifndef WIN32
+	return (int) getuid();
+#else
+	return 0;
+#endif
+}
 extern bool ProcSignalBackendInterruptsPending(void);
 extern PgBackendInterruptMask ConsumeBackendInterruptsFromProcSignal(int *sender_pid,
 																	 int *sender_uid);

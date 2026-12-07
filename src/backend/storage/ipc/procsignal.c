@@ -374,7 +374,7 @@ TerminateBackendByProc(PGPROC *proc)
 	if (pid == PostmasterPid && proc->backendId != 0)
 		(void) PgBackendSendInterruptById(proc->backendId,
 										  PG_BACKEND_INTERRUPT_PROC_DIE,
-										  MyProcPid, getuid());
+										  MyProcPid, PgInterruptSenderUid());
 	else
 		(void) kill(pid, SIGTERM);
 }
