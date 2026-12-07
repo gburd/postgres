@@ -9,6 +9,9 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
+plan skip_all => 'multithreaded mode needs a build with libxtc'
+  unless ($ENV{with_xtc} // '') eq 'yes';
+
 plan skip_all => 'startup publication coverage requires injection points'
   unless ($ENV{enable_injection_points} // '') eq 'yes';
 

@@ -32,6 +32,11 @@ REGRESS = test_backend_runtime
 
 TAP_TESTS = 1
 
+# The TAP tests run servers with multithreaded=on, which needs libxtc.
+ifdef USE_XTC_CARRIER
+export with_xtc = yes
+endif
+
 ifdef USE_PGXS
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
