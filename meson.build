@@ -1137,18 +1137,19 @@ endif
 # The Nix dev shell puts xtc.pc on PKG_CONFIG_PATH; a manual build can
 # point PKG_CONFIG_PATH at libxtc's build dir or install prefix.
 xtcopt = get_option('xtc')
-xtc = dependency('xtc', version: '>=2.2.0', required: xtcopt)
+xtc = dependency('xtc', required: xtcopt)
 if xtc.found()
+  # pkg-config's Version is libxtc's release name, a date on a development
+  # release, so it cannot order ABI levels.  Check the ABI level instead.
+  if not cc.compiles('''
+      #include <xtc_version.h>
+      #if XTC_VERSION_MAJOR < 3
+      #error too old
+      #endif''', dependencies: [xtc], name: 'libxtc ABI level is at least 3.0')
+    error('libxtc 3.0 or later is required')
+  endif
   cdata.set('USE_XTC_CARRIER', 1)
 
-  # xtc_recv_match_ex (symbol node XTC_2.3) shows the receiver whether the
-  # library sent a message.  The carrier supervisor uses it so that only a
-  # library-sent DOWN can escalate to a fail-stop.  Development snapshots of
-  # libxtc carry it before their version number changes, so probe the symbol
-  # rather than the version.
-  if cc.has_function('xtc_recv_match_ex', dependencies: [xtc])
-    cdata.set('HAVE_XTC_RECV_MATCH_EX', 1)
-  endif
 
   # Phase 19 Increment 2: a session that needs a process-only extension under
   # multithreaded=on is served by a forked+exec'd process-fallback backend
