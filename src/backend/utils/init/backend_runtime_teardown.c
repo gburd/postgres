@@ -1415,19 +1415,42 @@ PgSessionResetPlanCacheClosedState(PgSession *session)
 	}
 
 	/*
-	 * By the time this runs, every owner of a saved plan / cached expression
-	 * must have dropped it: prepared statements via
-	 * PgSessionResetPreparedStatementClosedState, and extension callers (most
-	 * importantly PL/pgSQL, which SPI_keepplan()s its statement plans) via
-	 * their registered session-reset callbacks in
-	 * PgSessionResetExtensionModuleClosedState.  Both of those reset buckets
-	 * are ordered BEFORE this one in backend_runtime_session_reset_buckets.def,
-	 * so the lists are empty here on a clean close.  (We must NOT drain them
-	 * ourselves: PL/pgSQL still holds and frees its own plans via SPI_freeplan
-	 * in its reset callback, so a blanket DropCachedPlan here would double-free.)
+	 * Every named owner of a saved plan or cached expression drops its own in
+	 * an earlier reset bucket: prepared statements in
+	 * PgSessionResetPreparedStatementClosedState, and SPI_keepplan() callers
+	 * (PL/pgSQL, SQL functions, ruleutils, RI) in their reset callbacks under
+	 * PgSessionResetExtensionModuleClosedState and PgSessionResetFunction
+	 * ManagerClosedState, all ordered before this bucket.  We must not touch
+	 * those: PL/pgSQL frees its own plans with SPI_freeplan(), so dropping one
+	 * here too would double-free.
+	 *
+	 * On a clean close the lists are therefore empty.  A session cut short
+	 * (a cancelled transaction with an open cursor, for one) can leave an
+	 * orphan that no named owner tracks.  In a process backend it dies with
+	 * the process, so we leave it.  A threaded runtime recycles the session's
+	 * memory, so an orphan would become a dangling entry on the next
+	 * session's list; drain it.  DropCachedPlan / FreeCachedExpression unlink
+	 * each node, so iterate by repeatedly taking the head.
 	 */
-	Assert(dlist_is_empty(&session->plan_cache.saved_plan_list));
-	Assert(dlist_is_empty(&session->plan_cache.cached_expression_list));
+	if (PgRuntimeIsThreadBacked(CurrentPgRuntime))
+	{
+		while (!dlist_is_empty(&session->plan_cache.saved_plan_list))
+		{
+			CachedPlanSource *plansource =
+				dlist_head_element(CachedPlanSource, node,
+								   &session->plan_cache.saved_plan_list);
+
+			DropCachedPlan(plansource);
+		}
+		while (!dlist_is_empty(&session->plan_cache.cached_expression_list))
+		{
+			CachedExpression *cexpr =
+				dlist_head_element(CachedExpression, node,
+								   &session->plan_cache.cached_expression_list);
+
+			FreeCachedExpression(cexpr);
+		}
+	}
 
 	PgSessionInitializePlanCacheState(&session->plan_cache);
 }
