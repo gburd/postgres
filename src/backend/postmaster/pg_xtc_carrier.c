@@ -46,15 +46,15 @@
 #include "xtc_loop.h"
 #include "xtc_proc.h"
 #include "xtc_orc.h"
-#include "xtc_version.h"		/* XTC_VERSION_* (installed from libxtc 2.2) */
+#include "xtc_version.h"		/* XTC_VERSION_* */
 /*
- * This file uses 2.2 API: xtc_sup_opts_t.on_child_down, XTC_DOWN_KIND_KILLED,
- * xtc_reg_put / xtc_reg_visit (backend_runtime_backend.c), and the 2.2 names
- * for the API 2.2 renamed.  Meson also requires xtc >= 2.2.0.
+ * The carrier needs libxtc ABI level 3: xtc_sup_opts_t.on_child_down,
+ * XTC_DOWN_KIND_KILLED, the xtc_down_info_t it passes, and xtc_reg_put /
+ * xtc_reg_visit (backend_runtime_backend.c).  Meson checks the same ABI
+ * level, because pkg-config's version is a release name, not an ABI level.
  */
-#if !defined(XTC_VERSION_MAJOR) || \
-	(XTC_VERSION_MAJOR == 2 && XTC_VERSION_MINOR < 2) || XTC_VERSION_MAJOR < 2
-#error "PostgreSQL requires libxtc 2.2 or later"
+#if !defined(XTC_VERSION_MAJOR) || XTC_VERSION_MAJOR < 3
+#error "PostgreSQL requires libxtc 3.0 or later"
 #endif
 #include "xtc_runtime.h"		/* xtc_runtime_set_stack_size */
 #include "xtc_stats.h"		/* xtc_counter_* (fusion F1 runtime counters); xtc_runtime_tuning_check (F0a) */
@@ -1073,7 +1073,14 @@ xtc_pg_wait_fd(int fd, int interest_pg, long timeout_ms)
 	PgRuntimeRestoreCurrentWorkLazy(&snap);
 	XtcPgVerifyCurrentWorkIsSelf();
 
-	if (rc != XTC_OK && rc != XTC_E_AGAIN)
+	/*
+	 * A plain timeout is not an error: libxtc 3.0 reports it as
+	 * XTC_E_TIMEDOUT with XTC_WAIT_TIMEOUT in revents (through 2.7 it was
+	 * XTC_OK with the same revents bit).  XTC_E_AGAIN is the XTC_NOWAIT
+	 * "nothing ready" case.  Anything else is a real failure of the wait
+	 * itself, which we cannot recover from inside a caller-owned wait.
+	 */
+	if (rc != XTC_OK && rc != XTC_E_AGAIN && rc != XTC_E_TIMEDOUT)
 	{
 		char		buf[128];
 		int			n;

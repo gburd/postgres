@@ -532,9 +532,10 @@ pg_fsync_no_writethrough(int fd)
 	 * completes on the issuing fiber.  Save/restore current-work across the
 	 * park (the loop may run other backend fibers meanwhile, clobbering PG's
 	 * per-backend current-work thread-locals -- same hazard as method_xtc.c and
-	 * xtc_pg_wait_fd()).  xtc_aio_fsync returns 0 or a NEGATIVE errno; map to
-	 * fsync's 0 / -1-with-errno convention.  Off a fiber, fall through to the
-	 * ordinary blocking syscall (process mode / aux backends unchanged).
+	 * xtc_pg_wait_fd()).  xtc_aio_fsync returns XTC_OK or XTC_E_SYS(errno);
+	 * map to fsync's 0 / -1-with-errno convention.  Off a fiber, fall through
+	 * to the ordinary blocking syscall (process mode / aux backends
+	 * unchanged).
 	 */
 	if (xtc_pg_in_backend_fiber())
 	{
@@ -545,9 +546,9 @@ pg_fsync_no_writethrough(int fd)
 		xrc = xtc_aio_fsync(fd);
 		PgRuntimeRestoreCurrentWork(&snap);
 		XtcPgVerifyCurrentWorkIsSelf();
-		if (xrc < 0)
+		if (xrc != XTC_OK)
 		{
-			errno = -xrc;
+			errno = xtc_err_errno(xrc);
 			return -1;
 		}
 		return 0;

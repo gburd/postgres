@@ -137,7 +137,7 @@ fiber_identity_supervisor(void *arg)
 		FIBER_IDENTITY_CHECK(test, xtc_recv(&msg, &len, 1000000000) == XTC_OK);
 		if (msg != NULL)
 		{
-			if (xtc_down_decode_ex(msg, len, &di) == XTC_OK)
+			if (xtc_down_info(msg, len, &di) == XTC_OK)
 				FIBER_IDENTITY_CHECK(test, di.reason == 0);
 			else
 				test->failures++;
