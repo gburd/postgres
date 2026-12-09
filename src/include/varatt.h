@@ -101,7 +101,7 @@ VARATT_EXTERNAL_OID8_SET_VALUEID(varatt_external_oid8 *toast_pointer, Oid8 id)
  * compresses with a dictionary from pg_dictionary?  toast_compression.h,
  * which defines the IDs, checks this against them.
  */
-#define VARLENA_CMID_USES_DICT(cmid)	((cmid) == 4)
+#define VARLENA_CMID_USES_DICT(cmid)	((cmid) == 4 || (cmid) == 5)
 
 /*
  * Size of the compression method ID byte that the VARTAG_ONDISK_*_LONG TOAST

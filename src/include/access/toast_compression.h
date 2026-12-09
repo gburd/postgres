@@ -53,16 +53,18 @@ typedef enum ToastCompressionId
 	TOAST_ZSTD_COMPRESSION_ID = 2,
 	TOAST_INVALID_COMPRESSION_ID = 3,
 	TOAST_ZSTD_DICT_COMPRESSION_ID = 4,
+	TOAST_LZ4_DICT_COMPRESSION_ID = 5,
 } ToastCompressionId;
 
 StaticAssertDecl(TOAST_INVALID_COMPRESSION_ID == VARLENA_COMPRESS_METHOD_LONG,
 				 "TOAST_INVALID_COMPRESSION_ID must match VARLENA_COMPRESS_METHOD_LONG");
 
 /* Largest compression method ID in use; IDs above it are not methods. */
-#define TOAST_LAST_COMPRESSION_ID	TOAST_ZSTD_DICT_COMPRESSION_ID
+#define TOAST_LAST_COMPRESSION_ID	TOAST_LZ4_DICT_COMPRESSION_ID
 
 /* varatt.h cannot see the method IDs, so check its list of them here. */
-StaticAssertDecl(VARLENA_CMID_USES_DICT(TOAST_ZSTD_DICT_COMPRESSION_ID),
+StaticAssertDecl(VARLENA_CMID_USES_DICT(TOAST_ZSTD_DICT_COMPRESSION_ID) &&
+				 VARLENA_CMID_USES_DICT(TOAST_LZ4_DICT_COMPRESSION_ID),
 				 "VARLENA_CMID_USES_DICT must accept the dictionary methods");
 
 /* Does this compression method ID compress with a dictionary? */
@@ -162,6 +164,7 @@ toast_inline_compression_id(const void *PTR)
 #define TOAST_LZ4_COMPRESSION			'l'
 #define TOAST_ZSTD_COMPRESSION			'z'
 #define TOAST_ZSTD_DICT_COMPRESSION		'd'
+#define TOAST_LZ4_DICT_COMPRESSION		'e'
 #define InvalidCompressionMethod		'\0'
 
 #define CompressionMethodIsValid(cm)  ((cm) != InvalidCompressionMethod)
