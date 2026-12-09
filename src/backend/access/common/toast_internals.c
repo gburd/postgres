@@ -88,8 +88,9 @@ toast_compress_datum(Datum value, char cmethod)
 
 /*
  * Like toast_compress_datum(), for a value to be stored in rel.attnum.
- * zstd_dict compresses with the column's dictionary only here; without a
- * column, or before the column has a usable dictionary, it uses plain zstd.
+ * zstd_dict and lz4_dict compress with the column's dictionary only here;
+ * without a column, or before the column has a usable dictionary, they use
+ * plain zstd or lz4.
  */
 Datum
 toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
@@ -126,21 +127,37 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 			cmid = TOAST_ZSTD_COMPRESSION_ID;
 			break;
 		case TOAST_ZSTD_DICT_COMPRESSION:
+		case TOAST_LZ4_DICT_COMPRESSION:
 			{
 				Oid			dictid = InvalidOid;
+				bool		zstd = (cmethod == TOAST_ZSTD_DICT_COMPRESSION);
 
 				if (rel != NULL)
 					dictid = toast_dictionary_current(rel, attnum);
 				if (OidIsValid(dictid))
 				{
-					tmp = zstd_dict_compress_datum((const varlena *) DatumGetPointer(value),
-												   dictid);
-					cmid = TOAST_ZSTD_DICT_COMPRESSION_ID;
+					if (zstd)
+					{
+						tmp = zstd_dict_compress_datum((const varlena *) DatumGetPointer(value),
+													   dictid);
+						cmid = TOAST_ZSTD_DICT_COMPRESSION_ID;
+					}
+					else
+					{
+						tmp = lz4_dict_compress_datum((const varlena *) DatumGetPointer(value),
+													  dictid);
+						cmid = TOAST_LZ4_DICT_COMPRESSION_ID;
+					}
 				}
-				else
+				else if (zstd)
 				{
 					tmp = zstd_compress_datum((const varlena *) DatumGetPointer(value));
 					cmid = TOAST_ZSTD_COMPRESSION_ID;
+				}
+				else
+				{
+					tmp = lz4_compress_datum((const varlena *) DatumGetPointer(value));
+					cmid = TOAST_LZ4_COMPRESSION_ID;
 				}
 			}
 			break;
