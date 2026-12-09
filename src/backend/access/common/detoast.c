@@ -398,10 +398,12 @@ toast_check_external_form(const toast_external_data *toast_ext_data)
 Oid
 toast_get_dictionary_id(varlena *attr)
 {
+	ToastCompressionId cmid = toast_get_compression_id(attr);
 	varlena    *head;
 	Oid			dictid;
 
-	if (toast_get_compression_id(attr) != TOAST_ZSTD_DICT_COMPRESSION_ID)
+	if (cmid != TOAST_ZSTD_DICT_COMPRESSION_ID &&
+		cmid != TOAST_LZ4_DICT_COMPRESSION_ID)
 		return InvalidOid;
 	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
 		return toast_dict_datum_get_id(attr);
@@ -586,6 +588,8 @@ toast_decompress_datum(varlena *attr)
 			return zstd_decompress_datum(attr);
 		case TOAST_ZSTD_DICT_COMPRESSION_ID:
 			return zstd_dict_decompress_datum(attr);
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
+			return lz4_dict_decompress_datum(attr);
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 			return NULL;		/* keep compiler quiet */
@@ -641,8 +645,9 @@ toast_decompress_datum_slice(varlena *attr, int32 slicelength)
 		case TOAST_ZSTD_COMPRESSION_ID:
 			return zstd_decompress_datum_slice(attr, slicelength);
 		case TOAST_ZSTD_DICT_COMPRESSION_ID:
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
 			/* no prefix decoding; the caller copies the slice out */
-			return zstd_dict_decompress_datum(attr);
+			return toast_decompress_datum(attr);
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 			return NULL;		/* keep compiler quiet */
