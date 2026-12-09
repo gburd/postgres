@@ -1,0 +1,12 @@
+-- Tests for lz4 TOAST compression with dictionaries.  When dictionaries
+-- are used and deleted does not depend on the compression method, and is
+-- tested in compression_zstd_dict.  This file checks what is specific to
+-- lz4: that values are compressed with the dictionary and read back, whole
+-- and sliced, and that the rest applies to lz4_dict columns too.
+-- Dictionaries are trained by zstd, so the tests need both libraries.
+SELECT NOT(enumvals @> '{lz4}' AND enumvals @> '{zstd}') AS skip_test
+  FROM pg_settings WHERE name = 'default_toast_compression' \gset
+\if :skip_test
+   \echo '*** skipping TOAST tests with lz4 dictionaries (lz4 and zstd both required) ***'
+*** skipping TOAST tests with lz4 dictionaries (lz4 and zstd both required) ***
+   \quit
