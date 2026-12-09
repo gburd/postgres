@@ -293,7 +293,8 @@ CREATE TYPE complex (
   array or a composite does, must detoast each such value before copying it
   into its own.  Besides being a TOAST pointer, a value it is handed may be
   compressed with a column's compression dictionary
-  (<literal>zstd_dict</literal>), and is then readable only while that
+  (<literal>zstd_dict</literal> or <literal>lz4_dict</literal>), and is
+  then readable only while that
   dictionary exists.  <function>PG_DETOAST_DATUM</function> and
   <function>PG_DETOAST_DATUM_PACKED</function> decompress such a value, as
   does converting the value to text with its output function; copying its

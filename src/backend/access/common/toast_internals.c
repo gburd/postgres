@@ -82,7 +82,7 @@ toast_pointer_build(vartag_external tag, const void *ptr,
  *	The value is to be stored in column attnum of rel, or somewhere else if
  *	rel is NULL.  Only a value stored in a table column can be compressed
  *	with a dictionary, and only once the column has a usable one; until
- *	then zstd_dict compresses like zstd.
+ *	then zstd_dict compresses like zstd, and lz4_dict like lz4.
  * ----------
  */
 Datum
@@ -132,6 +132,20 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 			{
 				tmp = zstd_compress_datum((const varlena *) DatumGetPointer(value));
 				cmid = TOAST_ZSTD_COMPRESSION_ID;
+			}
+			break;
+		case TOAST_LZ4_DICT_COMPRESSION:
+			dictid = toast_dictionary_current(rel, attnum);
+			if (OidIsValid(dictid))
+			{
+				tmp = lz4_dict_compress_datum((const varlena *) DatumGetPointer(value),
+											  dictid);
+				cmid = TOAST_LZ4_DICT_COMPRESSION_ID;
+			}
+			else
+			{
+				tmp = lz4_compress_datum((const varlena *) DatumGetPointer(value));
+				cmid = TOAST_LZ4_COMPRESSION_ID;
 			}
 			break;
 		default:
