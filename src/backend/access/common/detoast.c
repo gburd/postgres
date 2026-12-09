@@ -591,6 +591,8 @@ toast_decompress_datum(varlena *attr)
 			return zstd_decompress_datum(attr);
 		case TOAST_ZSTD_DICT_COMPRESSION_ID:
 			return zstd_dict_decompress_datum(attr);
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
+			return lz4_dict_decompress_datum(attr);
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 			return NULL;		/* keep compiler quiet */
@@ -646,6 +648,7 @@ toast_decompress_datum_slice(varlena *attr, int32 slicelength)
 		case TOAST_ZSTD_COMPRESSION_ID:
 			return zstd_decompress_datum_slice(attr, slicelength);
 		case TOAST_ZSTD_DICT_COMPRESSION_ID:
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
 			/* there is no routine to decompress only a prefix of these */
 			return toast_decompress_datum(attr);
 		default:
