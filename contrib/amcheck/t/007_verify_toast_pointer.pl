@@ -309,4 +309,38 @@ is( $node->safe_psql(
 	'',
 	'dictionary-compressed values are not reported');
 
+# The same for lz4_dict, whose values have a longer header.  lz4 cannot
+# compress a string of digests, so the large value has a phrase between them.
+if (check_pg_config("#define USE_LZ4 1"))
+{
+	$node->safe_psql(
+		'postgres', q(
+		CREATE TABLE tl (id int, f text COMPRESSION lz4_dict);
+		INSERT INTO tl
+			SELECT g, repeat('abcdefgh ', 300) || g FROM generate_series(1, 200) g;
+	));
+	$node->safe_psql('postgres',
+		q(SELECT pg_train_toast_dictionary('tl', 'f', 4096)));
+	$node->safe_psql(
+		'postgres', q(
+		INSERT INTO tl VALUES (1001, repeat('abcdefgh ', 300) || 1001);
+		INSERT INTO tl
+			SELECT 1002, string_agg(repeat('abcdefgh ', 4) ||
+									encode(sha256(i::text::bytea), 'hex'), '')
+			FROM generate_series(1, 200) i;
+	));
+	is( $node->safe_psql(
+			'postgres', q(
+		SELECT string_agg(pg_column_compression(f) || ':' ||
+						  (pg_column_toast_chunk_id(f) IS NULL), ',' ORDER BY id)
+			FROM tl WHERE id > 1000)),
+		'lz4_dict:true,lz4_dict:false',
+		'values are compressed with an lz4 dictionary, in line and out of line');
+	is( $node->safe_psql(
+			'postgres',
+			q(SELECT * FROM verify_heapam('tl', check_toast => true))),
+		'',
+		'lz4_dict values are not reported');
+}
+
 done_testing();

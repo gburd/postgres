@@ -101,7 +101,7 @@ VARATT_EXTERNAL_OID8_SET_VALUEID(varatt_external_oid8 *toast_pointer, Oid8 id)
  * dictionary from pg_dictionary, one bit per ID.  toast_compression.h,
  * which defines the IDs, checks this against them.
  */
-#define VARLENA_DICT_METHODS_MASK	(1U << 4)
+#define VARLENA_DICT_METHODS_MASK	((1U << 4) | (1U << 5))
 #define VARLENA_CMID_USES_DICT(cmid) \
 	((uint32) (cmid) < 32 && \
 	 ((VARLENA_DICT_METHODS_MASK >> (uint32) (cmid)) & 1) != 0)
