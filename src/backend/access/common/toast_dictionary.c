@@ -71,6 +71,7 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "pgstat.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -471,9 +472,13 @@ dict_get_cdict(Oid dictid)
 {
 	DictCacheEntry *entry = dict_cache_entry(dictid, false);
 
-	if (entry == NULL || entry->cdict == NULL)
+	if (entry != NULL && entry->cdict != NULL)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *dict = dict_fetch(dictid);
+
+		pgstat_count_toast_dict_cache_misses();
 
 		entry = dict_cache_entry(dictid, true);
 		entry->cdict = ZSTD_createCDict(VARDATA_ANY(dict),
@@ -496,9 +501,13 @@ dict_get_ddict(Oid dictid)
 {
 	DictCacheEntry *entry = dict_cache_entry(dictid, false);
 
-	if (entry == NULL || entry->ddict == NULL)
+	if (entry != NULL && entry->ddict != NULL)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *dict = dict_fetch(dictid);
+
+		pgstat_count_toast_dict_cache_misses();
 
 		entry = dict_cache_entry(dictid, true);
 		entry->ddict = ZSTD_createDDict(VARDATA_ANY(dict),
@@ -533,10 +542,14 @@ lz4_dict_get(Oid dictid)
 {
 	DictCacheEntry *entry = dict_cache_entry(dictid, false);
 
-	if (entry == NULL || entry->lz4dict == NULL)
+	if (entry != NULL && entry->lz4dict != NULL)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *dict = dict_fetch(dictid);
 		bytea	   *copy;
+
+		pgstat_count_toast_dict_cache_misses();
 
 		copy = MemoryContextAlloc(CacheMemoryContext, VARSIZE(dict));
 		memcpy(copy, dict, VARSIZE(dict));
@@ -670,6 +683,7 @@ zstd_dict_decompress_datum(const varlena *value)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg_internal("compressed zstd data is corrupt")));
 	SET_VARSIZE(result, rawsize + VARHDRSZ);
+	pgstat_count_toast_dict_decompressed();
 	return result;
 #endif
 }
@@ -765,6 +779,7 @@ lz4_dict_decompress_datum(const varlena *value)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg_internal("compressed lz4 data is corrupt")));
 	SET_VARSIZE(result, rawsize + VARHDRSZ);
+	pgstat_count_toast_dict_decompressed();
 	return result;
 #endif
 }
@@ -798,6 +813,8 @@ toast_dictionary_retire(Oid relid)
 	Relation	drel;
 	SysScanDesc scan;
 	HeapTuple	tup;
+	int			nretired = 0;
+	int			ndeleted = 0;
 
 	drel = table_open(ToastDictionaryRelationId, RowExclusiveLock);
 	scan = dict_beginscan(drel, relid, 0);
@@ -813,7 +830,11 @@ toast_dictionary_retire(Oid relid)
 			 * never updated, so its xmin is the transaction that retired it.
 			 */
 			if (!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tup->t_data)))
+			{
 				CatalogTupleDelete(drel, &tup->t_self);
+				pgstat_count_toast_dict_dicts_deleted();
+				ndeleted++;
+			}
 		}
 		else if (!d->tdcurrent || !dict_column_uses_dict(relid, d->tdattnum))
 		{
@@ -830,10 +851,17 @@ toast_dictionary_retire(Oid relid)
 			newd->tdretired = true;
 			CatalogTupleUpdate(drel, &newtup->t_self, newtup);
 			heap_freetuple(newtup);
+			pgstat_count_toast_dict_dicts_retired();
+			nretired++;
 		}
 	}
 	systable_endscan(scan);
 	table_close(drel, RowExclusiveLock);
+
+	if (nretired > 0 || ndeleted > 0)
+		ereport(DEBUG1,
+				errmsg_internal("retired %d and deleted %d compression dictionaries of relation %u",
+								nretired, ndeleted, relid));
 }
 
 /*
@@ -1111,6 +1139,7 @@ pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 			elog(ERROR, "trained compression dictionary has no dictionary ID");
 		dictid = dict_install(rel, attnum, InvalidOid, true, false,
 							  dictbuf, dictlen);
+		pgstat_count_toast_dict_dicts_trained();
 	}
 
 	MemoryContextSwitchTo(oldcxt);
