@@ -19,6 +19,7 @@
 #include "access/toast_helper.h"
 #include "access/toast_internals.h"
 #include "catalog/pg_type_d.h"
+#include "pgstat.h"
 #include "varatt.h"
 
 
@@ -191,6 +192,7 @@ toast_tuple_init(ToastTupleContext *ttc)
 				{
 					Assert((ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE) == 0);
 					new_value = detoast_attr(new_value);
+					pgstat_count_toast_dict_contained();
 					ttc->ttc_values[i] = PointerGetDatum(new_value);
 					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
 					ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
