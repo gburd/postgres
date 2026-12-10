@@ -24,6 +24,7 @@
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "utils/fmgroids.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
@@ -177,6 +178,17 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 			VARDATA_COMPRESSED_SET_TCINFO_LONG(tmp, valsize, cmid);
 		else
 			VARDATA_COMPRESSED_SET_TCINFO(tmp, valsize, cmid);
+
+		if (toast_compression_id_uses_dict(cmid))
+			pgstat_count_toast_dict_compressed();
+		else if (rel != NULL &&
+				 (cmethod == TOAST_ZSTD_DICT_COMPRESSION ||
+				  cmethod == TOAST_LZ4_DICT_COMPRESSION))
+		{
+			/* only a table column could have used a dictionary */
+			pgstat_count_toast_dict_compress_skipped();
+		}
+
 		return PointerGetDatum(tmp);
 	}
 	else
