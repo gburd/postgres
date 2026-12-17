@@ -27,6 +27,7 @@
 #include "nodes/execnodes.h"
 #include "portability/instr_time.h"
 #include "storage/fd.h"
+#include "utils/backend_runtime.h"
 #include "utils/fmgrprotos.h"
 
 /*
@@ -65,6 +66,21 @@ provider_init(void)
 	/* don't even try to load if not enabled */
 	if (!jit_enabled)
 		return false;
+
+	/*
+	 * A threaded backend cannot load the JIT provider: llvmjit keeps
+	 * process-wide LLVM state (its error handlers and inline caches) that is
+	 * not safe to share across the fibers of one process, so it ships as a
+	 * process-only module and the loader would reject it.  Disable JIT for
+	 * this session as if the provider were unavailable, which is the same
+	 * graceful fallback used when the shared library is missing; a query that
+	 * requested JIT runs without it instead of erroring.
+	 */
+	if (PgRuntimeIsThreadBacked(CurrentPgRuntime))
+	{
+		jit_provider_callbacks_failed_loading = true;
+		return false;
+	}
 
 	/*
 	 * Don't retry loading after failing - attempting to load JIT provider
