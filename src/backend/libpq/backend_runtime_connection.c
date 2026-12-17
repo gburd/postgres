@@ -483,7 +483,7 @@ PgConnectionResetClientConnectionInfoClosedState(PgConnection *connection)
 	if (connection->client_connection_info_authn_id_owned &&
 		connection->client_connection_info.authn_id != NULL &&
 		connection->client_connection_info_context == NULL)
-		pfree((void *) connection->client_connection_info.authn_id);
+		pfree(unconstify(char *, connection->client_connection_info.authn_id));
 
 	MemSet(&connection->client_connection_info, 0,
 		   sizeof(connection->client_connection_info));

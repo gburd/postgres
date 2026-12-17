@@ -309,7 +309,7 @@ timezone_cache_lookup(const char *uppername, const char *canonname,
 
 				/* Cached callbacks here must not allocate, throw, or yield. */
 				INJECTION_POINT_CACHED("timezone-cache-before-publish",
-									   (void *) uppername);
+									   unconstify(char *, uppername));
 
 				/* hash_search already copied uppername into the hash key */
 				strcpy(tzp->tz.TZname, canonname);

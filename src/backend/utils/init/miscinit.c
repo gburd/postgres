@@ -1140,7 +1140,7 @@ RestoreClientConnectionInfo(char *conninfo)
 		PgRuntimeDeleteOwnedMemoryContext(authn_id_context);
 	else if (*PgCurrentClientConnectionInfoAuthnIdOwnedRef() &&
 		MyClientConnectionInfo.authn_id != NULL)
-		pfree((void *) MyClientConnectionInfo.authn_id);
+		pfree(unconstify(char *, MyClientConnectionInfo.authn_id));
 	MyClientConnectionInfo.authn_id = NULL;
 	MyClientConnectionInfo.auth_method = serialized.auth_method;
 	*PgCurrentClientConnectionInfoAuthnIdOwnedRef() = false;
