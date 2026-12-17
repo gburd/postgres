@@ -1183,7 +1183,7 @@ PgSessionResetUserIdentityClosedState(PgSession *session)
 	if (session->user_identity.system_user_owned &&
 		session->user_identity.system_user != NULL &&
 		session->user_identity.system_user_context == NULL)
-		pfree((void *) session->user_identity.system_user);
+		pfree(unconstify(char *, session->user_identity.system_user));
 	PG_RUNTIME_DELETE_MEMORY_CONTEXT(session->user_identity.system_user_context);
 	session->user_identity.system_user = NULL;
 	session->user_identity.system_user_owned = false;
