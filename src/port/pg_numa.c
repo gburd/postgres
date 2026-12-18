@@ -122,6 +122,88 @@ pg_numa_get_max_node(void)
 }
 
 /*
+ * Is "node" one this process should place shared buffers on?
+ *
+ * The node must have memory, must be in the memory policy of the process
+ * (numactl --membind, or the cpuset when there is no binding policy, which
+ * numa_get_membind() falls back to), and, when "need_cpus" is set, must have
+ * a CPU the process may run on.  The CPU test is what makes a CPU-only
+ * restriction such as numactl --cpunodebind count: memory is then allocated
+ * on first touch near those CPUs anyway, and placing buffers on other nodes
+ * would make every access to them remote.
+ */
+static bool
+pg_numa_node_usable(int node, struct bitmask *mems, struct bitmask *cpunodes,
+					bool need_cpus)
+{
+	if (!numa_bitmask_isbitset(mems, node))
+		return false;
+	if (need_cpus && !numa_bitmask_isbitset(cpunodes, node))
+		return false;
+	return numa_node_size64(node, NULL) > 0;
+}
+
+/*
+ * pg_numa_allowed_node
+ *		return the idx-th usable node, or the number of them for idx < 0
+ *
+ * Nodes are reported by their system node number, in ascending order.
+ * Nodes that combine allowed memory and allowed CPUs are used when there is
+ * at least one; if the restrictions leave none (CPUs on one node, memory
+ * bound to another), the nodes with allowed memory are used instead.  The
+ * choice depends only on the policy, so every call agrees on it.  Without
+ * NUMA support, or if no node qualifies, there is a single node 0.
+ *
+ * This reads the policy of the calling process, so it gives the answer
+ * for the postmaster and every process forked from it, all of which share
+ * that policy.
+ */
+int
+pg_numa_allowed_node(int idx)
+{
+	struct bitmask *mems;
+	struct bitmask *cpunodes;
+	bool		need_cpus = false;
+	int			count = 0;
+	int			result = -1;
+
+	if (numa_available() < 0)
+		return (idx < 0) ? 1 : 0;
+
+	mems = numa_get_membind();
+	cpunodes = numa_get_run_node_mask();
+
+	for (int node = 0; node <= numa_max_node(); node++)
+	{
+		if (pg_numa_node_usable(node, mems, cpunodes, true))
+		{
+			need_cpus = true;
+			break;
+		}
+	}
+
+	for (int node = 0; node <= numa_max_node(); node++)
+	{
+		if (!pg_numa_node_usable(node, mems, cpunodes, need_cpus))
+			continue;
+		if (count == idx)
+		{
+			result = node;
+			break;
+		}
+		count++;
+	}
+
+	numa_bitmask_free(mems);
+	numa_bitmask_free(cpunodes);
+
+	if (idx < 0)
+		return Max(count, 1);
+
+	return (result < 0) ? 0 : result;
+}
+
+/*
  * pg_numa_move_to_node
  *		move memory to different NUMA nodes in larger chunks
  *
@@ -229,6 +311,12 @@ int
 pg_numa_get_max_node(void)
 {
 	return 0;
+}
+
+int
+pg_numa_allowed_node(int idx)
+{
+	return (idx < 0) ? 1 : 0;
 }
 
 void
