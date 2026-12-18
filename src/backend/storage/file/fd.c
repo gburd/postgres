@@ -544,7 +544,7 @@ pg_fsync_no_writethrough(int fd)
 
 		PgRuntimeSaveCurrentWork(&snap);
 		xrc = xtc_aio_fsync(fd);
-		PgRuntimeRestoreCurrentWork(&snap);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
 		XtcPgVerifyCurrentWorkIsSelf();
 		if (xrc != XTC_OK)
 		{
@@ -604,7 +604,7 @@ pg_fdatasync(int fd)
 
 		PgRuntimeSaveCurrentWork(&snap);
 		xrc = xtc_aio_fdatasync(fd);
-		PgRuntimeRestoreCurrentWork(&snap);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
 		XtcPgVerifyCurrentWorkIsSelf();
 		if (xrc < 0)
 		{
