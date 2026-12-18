@@ -266,21 +266,21 @@ BufferPartitionsInit(void)
 	/*
 	 * Now walk the partitions, and set the buffer range. Optionally, place
 	 * the partitions on a given node (for all partitions at once).
+	 *
+	 * "n" counts the nodes the server may use; "node" is the system number of
+	 * the n-th one, which is what memory placement and the views need.
 	 */
 	for (int n = 0; n < nnodes; n++)
 	{
+		int			node = pg_numa_allowed_node(n);
+
 		for (int p = 0; p < npartitions_per_node; p++)
 		{
 			int			idx = (n * npartitions_per_node) + p;
 			BufferPartition *part = &BufferPartitionsRegistry->partitions[idx];
 
-			/*
-			 * Assign to the NUMA node, but only with shared_buffers_numa=on.
-			 *
-			 * XXX we should get an actual node ID from the mask, in case the
-			 * task is restricted to only some nodes.
-			 */
-			part->numa_node = (shared_buffers_numa) ? n : -1;
+			/* Assign to the NUMA node, but only with shared_buffers_numa=on. */
+			part->numa_node = (shared_buffers_numa) ? node : -1;
 
 			/* The first couple partitions may get an extra buffer. */
 			part->num_buffers = buffers_per_partition;
@@ -332,7 +332,7 @@ BufferPartitionsInit(void)
 				(endptr != (char *) TYPEALIGN(numa_page_size, endptr)))
 			{
 				elog(WARNING, "buffers for node %d not well aligned [%p,%p]",
-					 n, startptr, endptr);
+					 node, startptr, endptr);
 			}
 
 			/* best effort: align the pointers, so that the mbind() works */
@@ -345,8 +345,8 @@ BufferPartitionsInit(void)
 				endptr = (char *) TYPEALIGN_DOWN(numa_page_size, endptr);
 
 			/* XXX or should we use pg_numa_move_to_node? */
-			if (pg_numa_bind_to_node(startptr, endptr, n) != 0)
-				elog(WARNING, "failed to bind shared buffers partition to node %d", n);
+			if (pg_numa_bind_to_node(startptr, endptr, node) != 0)
+				elog(WARNING, "failed to bind shared buffers partition to node %d", node);
 
 			/* buffer descriptors */
 
@@ -359,7 +359,7 @@ BufferPartitionsInit(void)
 				(endptr != (char *) TYPEALIGN(numa_page_size, endptr)))
 			{
 				elog(WARNING, "buffers descriptors for node %d not well aligned [%p,%p]",
-					 n, startptr, endptr);
+					 node, startptr, endptr);
 			}
 
 			/* best effort: align the pointers, so that the mbind() works */
@@ -371,8 +371,8 @@ BufferPartitionsInit(void)
 				endptr = (char *) TYPEALIGN_DOWN(numa_page_size, endptr);
 
 			/* XXX or should we use pg_numa_move_to_node? */
-			if (pg_numa_bind_to_node(startptr, endptr, n) != 0)
-				elog(WARNING, "failed to bind shared buffer descriptors partition to node %d", n);
+			if (pg_numa_bind_to_node(startptr, endptr, node) != 0)
+				elog(WARNING, "failed to bind shared buffer descriptors partition to node %d", node);
 		}
 #endif
 	}
@@ -384,6 +384,11 @@ BufferPartitionsInit(void)
  * BufferPartitionsCalculate
  *		Pick number of buffer partitions for the number of nodes and
  *		MIN_BUFFER_PARTITIONS.
+ *
+ * The nodes counted are the ones the server may use (see
+ * pg_numa_allowed_node()), not every node in the machine, so a server
+ * confined with numactl, a cpuset or systemd's AllowedCPUs and
+ * AllowedMemoryNodes partitions its buffers over those nodes only.
  *
  * Picks the smallest number of partitions higher thah MIN_BUFFER_PARTITIONS,
  * such that all nodes have the same number of partitions.
@@ -417,7 +422,7 @@ BufferPartitionsCalculate(int *num_nodes, int *num_partitions,
 				nparts_per_node;
 
 #if USE_LIBNUMA
-	nnodes = numa_num_configured_nodes();
+	nnodes = pg_numa_allowed_node(-1);
 
 	/*
 	 * Never create more partitions than MAX_BUFFER_PARTITIONS, or than there
