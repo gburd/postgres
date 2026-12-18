@@ -105,6 +105,7 @@
 #include "postmaster/pg_xtc_carrier.h"	/* xtc_in_backend_fiber */
 #include "xtc_aio.h"					/* xtc_aio_fsync / xtc_aio_fdatasync */
 #include "xtc_osproc.h"
+#include <sys/uio.h>					/* pwritev2 / RWF_NOWAIT (Linux glibc) */
 #endif
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
@@ -622,6 +623,85 @@ retry:
 		goto retry;
 
 	return rc;
+}
+
+/*
+ * pg_pwrite_fiber --- fiber-aware positioned write for the WAL write path.
+ *
+ * A backend running as an xtc carrier fiber must not block its carrier OS
+ * thread in a synchronous pwrite(2): that stalls every sibling fiber sharing
+ * the loop for the whole duration of the write, and the WAL write runs under
+ * WALWriteLock, so one slow write serializes the loop.  Route the write
+ * through libxtc instead, which parks the issuing fiber and keeps the loop
+ * live for siblings.
+ *
+ * As on the data-file write path in method_xtc.c, parking unconditionally on
+ * every write regresses throughput badly (the per-write carrier-scheduler wake
+ * costs more than it saves when the write would not actually block).  So first
+ * try a non-blocking pwritev2(RWF_NOWAIT): when the kernel absorbs the write
+ * into the page cache without blocking, it returns the full count with no park.
+ * Only when it would block (-EAGAIN, e.g. dirty-page or O_DIRECT backpressure)
+ * do we fall through to the parking xtc_aio_pwrite, where yielding the carrier
+ * is worth the wake.  Positional I/O is idempotent, so re-issuing the full
+ * write from the same offset after an EAGAIN is safe (no torn or double write;
+ * durability is still deferred to the following fsync, exactly as a plain
+ * pwrite would be).
+ *
+ * Returns the bytes written (possibly short, as pwrite(2)) or -1 with errno,
+ * the same contract pg_pwrite has, so the WAL write loop's short-write and
+ * error handling is unchanged.  Off a fiber (process mode, aux backends, or a
+ * non-xtc build) it is a plain pg_pwrite.
+ */
+ssize_t
+pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset)
+{
+#ifdef USE_XTC_CARRIER
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		/*
+		 * Non-blocking fast path: if the kernel absorbs the whole write
+		 * without blocking, return it with no fiber park.  A short or EAGAIN
+		 * result falls through to the parking path below.  Fiber-transparent
+		 * (no yield), so no current-work save/restore is needed here.
+		 */
+		{
+			struct iovec iov;
+			ssize_t		put;
+
+			iov.iov_base = unconstify(void *, buf);
+			iov.iov_len = nbytes;
+			put = pwritev2(fd, &iov, 1, (int64) offset, RWF_NOWAIT);
+			if (put == (ssize_t) nbytes)
+				return put;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		/*
+		 * Parking path: xtc_aio_pwrite yields the carrier loop for the
+		 * duration of the write, so save and (lazily) restore PG's
+		 * per-backend current-work thread-locals around it, exactly as the
+		 * fsync seam above does.
+		 */
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pwrite(fd, buf, nbytes, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+#endif
+
+	return pg_pwrite(fd, buf, nbytes, offset);
 }
 
 /*
