@@ -353,6 +353,30 @@ ClockSweepTick(ClockSweep *sweep)
 }
 
 /*
+ * ClockSweepNodeIndex
+ *		translate a system NUMA node number to the index of that node among
+ *		the nodes the buffer partitions were placed on
+ *
+ * The partitions cover only the nodes the server may use, numbered 0..n-1,
+ * so a system node number cannot be used as an index directly.  A CPU can
+ * belong to a node that holds no partition (its memory is not allowed, or it
+ * has none); spread such backends over the nodes by PID.
+ */
+#ifdef USE_LIBNUMA
+static int
+ClockSweepNodeIndex(int system_node, pid_t pid)
+{
+	for (int i = 0; i < StrategyControl->num_partitions; i++)
+	{
+		if (StrategyControl->sweeps[i].node == system_node)
+			return i / StrategyControl->num_partitions_per_node;
+	}
+
+	return pid % StrategyControl->num_nodes;
+}
+#endif
+
+/*
  * ClockSweepPartitionIndex
  *		pick the clock-sweep partition to use based on PID and NUMA node
  *
@@ -399,21 +423,19 @@ ClockSweepPartitionIndex(void)
 				elog(ERROR, "sched_getcpu failed: %m");
 
 			/* XXX/JW: use libnuma wrapper for this */
-			cached_node = numa_node_of_cpu(cpu);
+			cached_node = ClockSweepNodeIndex(numa_node_of_cpu(cpu), pid);
 		}
 		node = cached_node;
 	}
 #endif
 
 	/*
-	 * We should't get unexpected NUMA nodes, not considered when setting up
-	 * the buffer partitions. It could happen if the allowed NUMA nodes get
-	 * adjusted at runtime, but at this point we just create partitions for
-	 * all existing nodes. We could plan for allowed partitions, but then what
-	 * if those get disabled, and the user allows some other partitions?
+	 * ClockSweepNodeIndex() only returns indexes of nodes that hold
+	 * partitions, so this cannot happen even if the allowed nodes change
+	 * after startup; the partitions stay where they were placed.
 	 */
-	if ((node < 0) || (node > StrategyControl->num_nodes))
-		elog(ERROR, "node out of range: %d > %u", node, StrategyControl->num_nodes);
+	if ((node < 0) || (node >= StrategyControl->num_nodes))
+		elog(ERROR, "node out of range: %d >= %u", node, StrategyControl->num_nodes);
 
 	/*
 	 * Without shared_buffers_numa the partitions still exist, one or more per
