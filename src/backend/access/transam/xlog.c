@@ -2523,7 +2523,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 				start = pgstat_prepare_io_time(track_wal_io_timing);
 
 				pgstat_report_wait_start(WAIT_EVENT_WAL_WRITE);
-				written = pg_pwrite(openLogFile, from, nleft, startoffset);
+				written = pg_pwrite_fiber(openLogFile, from, nleft, startoffset);
 				pgstat_report_wait_end();
 
 				if (written <= 0)
