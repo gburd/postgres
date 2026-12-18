@@ -215,8 +215,11 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 		 * meanwhile.  That clobbers PG's per-backend current-work thread-locals
 		 * (the hot-field refs behind CurrentPgBackend/Session/Execution --
 		 * including PrivateRefCountArray).  Save them before parking and restore
-		 * after, exactly as xtc_pg_wait_fd() does for the waiteventset park;
-		 * without this a resumed fiber reads a sibling's PrivateRefCountArray and
+		 * after with the LAZY restore, exactly as xtc_pg_wait_fd() does for the
+		 * waiteventset park: the six roots are reinstalled and the ~130 derived
+		 * caches and session-rooted GUC arrays re-derive on first touch, which
+		 * avoids the ~230-entry eager GUC rebind on every IO completion.  Without
+		 * the restore a resumed fiber reads a sibling's PrivateRefCountArray and
 		 * BufferLockAcquire()/GetPrivateRefCountEntry() dereference a bogus entry
 		 * -> SIGSEGV (and short/garbage reads) under concurrent fiber IO.
 		 */
@@ -248,11 +251,11 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 					result = (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
 					break;
 				case PGAIO_OP_INVALID:
-					PgRuntimeRestoreCurrentWork(&snap);
+					PgRuntimeRestoreCurrentWorkLazy(&snap);
 					elog(ERROR, "trying to execute invalid IO operation");
 			}
 
-			PgRuntimeRestoreCurrentWork(&snap);
+			PgRuntimeRestoreCurrentWorkLazy(&snap);
 			XtcPgVerifyCurrentWorkIsSelf();
 		}
 
