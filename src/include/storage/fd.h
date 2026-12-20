@@ -213,6 +213,7 @@ extern int	pg_fsync(int fd);
 extern int	pg_fsync_no_writethrough(int fd);
 extern int	pg_fsync_writethrough(int fd);
 extern int	pg_fdatasync(int fd);
+extern ssize_t pg_pread_fiber(int fd, void *buf, size_t nbytes, off_t offset);
 extern ssize_t pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset);
 extern ssize_t pg_preadv_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
 extern ssize_t pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
