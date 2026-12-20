@@ -704,6 +704,120 @@ pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset)
 	return pg_pwrite(fd, buf, nbytes, offset);
 }
 
+#ifdef USE_XTC_CARRIER
+/*
+ * iovec total length helper for the fiber vectored-I/O seams.
+ */
+static size_t
+iov_total_len(const struct iovec *iov, int iovcnt)
+{
+	size_t		sum = 0;
+
+	for (int i = 0; i < iovcnt; i++)
+		sum += iov[i].iov_len;
+	return sum;
+}
+#endif
+
+/*
+ * pg_preadv_fiber / pg_pwritev_fiber --- fiber-aware vectored positioned I/O
+ * for the VFD layer (FileReadV/FileWriteV).
+ *
+ * These cover the synchronous VFD I/O that the AIO-managed relation path
+ * (method_xtc.c) does not: temp-file spills (BufFile: sorts, hash joins, hash
+ * aggregates that exceed work_mem), and any other FileReadV/FileWriteV
+ * consumer.  On an I/O-bound host a spill read/write that misses the page
+ * cache is a real disk wait; left as a plain preadv/pwritev it blocks the
+ * carrier OS thread and stalls every sibling fiber on that loop -- exactly the
+ * stall the AIO read path was fixed to avoid.  Routing it through libxtc parks
+ * the issuing fiber and keeps the loop live.
+ *
+ * Same shape as pg_pwrite_fiber: a non-blocking preadv2/pwritev2(RWF_NOWAIT)
+ * fast path first (no park when the kernel serves it immediately), parking
+ * xtc_aio_preadv/pwritev only when it would block.  A short result from the
+ * park path is returned as-is; the VFD caller handles short I/O (and BufFile
+ * loops on it).  Positional I/O is idempotent, so re-issuing the full request
+ * from the original offset after an EAGAIN is safe.
+ *
+ * Return the bytes moved (possibly short) or -1 with errno, the same contract
+ * pg_preadv/pg_pwritev have, so the VFD retry/error handling is unchanged.
+ * Off a fiber (process mode, aux backends, non-xtc build) they are plain
+ * pg_preadv/pg_pwritev.
+ */
+ssize_t
+pg_preadv_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+#ifdef USE_XTC_CARRIER
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		want = iov_total_len(iov, iovcnt);
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			ssize_t		got = preadv2(fd, iov, iovcnt, (int64) offset, RWF_NOWAIT);
+
+			if (got == (ssize_t) want)
+				return got;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_preadv(fd, iov, iovcnt, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+#endif
+
+	return pg_preadv(fd, iov, iovcnt, offset);
+}
+
+ssize_t
+pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+#ifdef USE_XTC_CARRIER
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		want = iov_total_len(iov, iovcnt);
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			ssize_t		put = pwritev2(fd, iov, iovcnt, (int64) offset, RWF_NOWAIT);
+
+			if (put == (ssize_t) want)
+				return put;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pwritev(fd, iov, iovcnt, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+#endif
+
+	return pg_pwritev(fd, iov, iovcnt, offset);
+}
+
 /*
  * pg_file_exists -- check that a file exists.
  *
@@ -2387,7 +2501,7 @@ FileReadV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = pg_preadv(vfdP->fd, iov, iovcnt, offset);
+	returnCode = pg_preadv_fiber(vfdP->fd, iov, iovcnt, offset);
 	pgstat_report_wait_end();
 
 	if (returnCode < 0)
@@ -2497,7 +2611,7 @@ FileWriteV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = pg_pwritev(vfdP->fd, iov, iovcnt, offset);
+	returnCode = pg_pwritev_fiber(vfdP->fd, iov, iovcnt, offset);
 	pgstat_report_wait_end();
 
 	if (returnCode >= 0)

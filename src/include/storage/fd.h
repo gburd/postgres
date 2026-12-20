@@ -214,6 +214,8 @@ extern int	pg_fsync_no_writethrough(int fd);
 extern int	pg_fsync_writethrough(int fd);
 extern int	pg_fdatasync(int fd);
 extern ssize_t pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset);
+extern ssize_t pg_preadv_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+extern ssize_t pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
 extern bool pg_file_exists(const char *name);
 extern void pg_flush_data(int fd, pgoff_t offset, pgoff_t nbytes);
 extern int	pg_truncate(const char *path, pgoff_t length);
