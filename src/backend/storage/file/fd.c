@@ -626,6 +626,62 @@ retry:
 }
 
 /*
+ * pg_pread_fiber --- fiber-aware scalar positioned read.
+ *
+ * Scalar counterpart of pg_preadv_fiber, for the SLRU page path
+ * (clog/multixact/subtrans), which reads one BLCKSZ buffer at a time with
+ * pg_pread.  A backend running as an xtc carrier fiber must not block its
+ * carrier OS thread in a synchronous pread(2): on a high-XID-rate,
+ * oversubscribed system an SLRU page that misses the page cache is a real disk
+ * wait that would stall every sibling fiber on the loop.  Route it through
+ * libxtc so the fiber parks and the loop stays live.
+ *
+ * Same shape as pg_pwrite_fiber: a non-blocking preadv2(RWF_NOWAIT) fast path
+ * first (no park when the kernel serves it immediately), parking xtc_aio_pread
+ * only when it would block; a short result is returned as-is.  Off a fiber
+ * (process mode, aux backends, a non-xtc build) it is a plain pg_pread.
+ */
+ssize_t
+pg_pread_fiber(int fd, void *buf, size_t nbytes, off_t offset)
+{
+#ifdef USE_XTC_CARRIER
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			struct iovec iov;
+			ssize_t		got;
+
+			iov.iov_base = buf;
+			iov.iov_len = nbytes;
+			got = preadv2(fd, &iov, 1, (int64) offset, RWF_NOWAIT);
+			if (got == (ssize_t) nbytes)
+				return got;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pread(fd, buf, nbytes, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+#endif
+
+	return pg_pread(fd, buf, nbytes, offset);
+}
+
+/*
  * pg_pwrite_fiber --- fiber-aware positioned write for the WAL write path.
  *
  * A backend running as an xtc carrier fiber must not block its carrier OS
