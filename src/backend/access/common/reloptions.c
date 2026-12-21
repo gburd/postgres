@@ -29,7 +29,9 @@
 #include "commands/tablespace.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#ifndef WIN32
 #include "port/pg_pthread.h"
+#endif
 #include "storage/lock.h"
 #include "utils/array.h"
 #include "utils/attoptcache.h"
