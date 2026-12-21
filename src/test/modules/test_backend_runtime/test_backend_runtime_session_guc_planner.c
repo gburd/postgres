@@ -554,6 +554,21 @@ test_session_query_memory_state_is_session_local(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/*
+ * The default costs 0.01, 0.005, 0.0025 and 0.1 are not exact in binary.  On
+ * 32-bit x86 the x87 unit can keep one side of an == in an 80-bit register,
+ * so a stored default and the same literal compare unequal.  Compare through
+ * volatile doubles, which forces both to their 64-bit stored form.
+ */
+static bool
+test_cost_is_default(double value, double default_value)
+{
+	volatile double a = value;
+	volatile double b = default_value;
+
+	return a == b;
+}
+
 PG_FUNCTION_INFO_V1(test_session_planner_cost_state_is_session_local);
 Datum
 test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
@@ -612,10 +627,10 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session1);
 		ok = ok && seq_page_cost == DEFAULT_SEQ_PAGE_COST;
 		ok = ok && random_page_cost == DEFAULT_RANDOM_PAGE_COST;
-		ok = ok && cpu_tuple_cost == DEFAULT_CPU_TUPLE_COST;
-		ok = ok && cpu_index_tuple_cost == DEFAULT_CPU_INDEX_TUPLE_COST;
-		ok = ok && cpu_operator_cost == DEFAULT_CPU_OPERATOR_COST;
-		ok = ok && parallel_tuple_cost == DEFAULT_PARALLEL_TUPLE_COST;
+		ok = ok && test_cost_is_default(cpu_tuple_cost, DEFAULT_CPU_TUPLE_COST);
+		ok = ok && test_cost_is_default(cpu_index_tuple_cost, DEFAULT_CPU_INDEX_TUPLE_COST);
+		ok = ok && test_cost_is_default(cpu_operator_cost, DEFAULT_CPU_OPERATOR_COST);
+		ok = ok && test_cost_is_default(parallel_tuple_cost, DEFAULT_PARALLEL_TUPLE_COST);
 		ok = ok && parallel_setup_cost == DEFAULT_PARALLEL_SETUP_COST;
 		ok = ok && recursive_worktable_factor ==
 			DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
@@ -666,10 +681,10 @@ test_session_planner_cost_state_is_session_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session2);
 		ok = ok && seq_page_cost == DEFAULT_SEQ_PAGE_COST;
 		ok = ok && random_page_cost == DEFAULT_RANDOM_PAGE_COST;
-		ok = ok && cpu_tuple_cost == DEFAULT_CPU_TUPLE_COST;
-		ok = ok && cpu_index_tuple_cost == DEFAULT_CPU_INDEX_TUPLE_COST;
-		ok = ok && cpu_operator_cost == DEFAULT_CPU_OPERATOR_COST;
-		ok = ok && parallel_tuple_cost == DEFAULT_PARALLEL_TUPLE_COST;
+		ok = ok && test_cost_is_default(cpu_tuple_cost, DEFAULT_CPU_TUPLE_COST);
+		ok = ok && test_cost_is_default(cpu_index_tuple_cost, DEFAULT_CPU_INDEX_TUPLE_COST);
+		ok = ok && test_cost_is_default(cpu_operator_cost, DEFAULT_CPU_OPERATOR_COST);
+		ok = ok && test_cost_is_default(parallel_tuple_cost, DEFAULT_PARALLEL_TUPLE_COST);
 		ok = ok && parallel_setup_cost == DEFAULT_PARALLEL_SETUP_COST;
 		ok = ok && recursive_worktable_factor ==
 			DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
