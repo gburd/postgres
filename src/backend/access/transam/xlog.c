@@ -3398,7 +3398,7 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 		 * indirect blocks are down on disk.  Therefore, fdatasync(2) or
 		 * O_DSYNC will be sufficient to sync future writes to the log file.
 		 */
-		rc = pg_pwrite_zeros(fd, wal_segment_size, 0);
+		rc = pg_pwrite_zeros_fiber(fd, wal_segment_size, 0);
 
 		if (rc < 0)
 			save_errno = errno;
@@ -3410,7 +3410,7 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 		 * enough.
 		 */
 		errno = 0;
-		if (pg_pwrite(fd, "\0", 1, wal_segment_size - 1) != 1)
+		if (pg_pwrite_fiber(fd, "\0", 1, wal_segment_size - 1) != 1)
 		{
 			/* if write didn't set errno, assume no disk space */
 			save_errno = errno ? errno : ENOSPC;

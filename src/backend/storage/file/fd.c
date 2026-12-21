@@ -875,6 +875,67 @@ pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset)
 }
 
 /*
+ * pg_pwrite_zeros_fiber --- pg_pwrite_zeros() through the fiber write path.
+ *
+ * Writes size bytes of zeros at offset and returns the total written, or -1
+ * with errno, like pg_pwrite_zeros().  Relation extension (FileZero) and WAL
+ * segment initialization zero-fill whole ranges, a WAL segment being 16 MB by
+ * default; each pwritev of that fill goes through pg_pwritev_fiber(), so on a
+ * backend fiber a write the kernel would block on parks the fiber instead of
+ * stalling the carrier loop.  Off a fiber pg_pwritev_fiber() is a plain
+ * pg_pwritev(), and this matches pg_pwrite_zeros() exactly.
+ */
+ssize_t
+pg_pwrite_zeros_fiber(int fd, size_t size, pgoff_t offset)
+{
+	static const PGIOAlignedBlock zbuffer = {0};	/* worth BLCKSZ */
+	void	   *zerobuf_addr = unconstify(PGIOAlignedBlock *, &zbuffer)->data;
+	struct iovec iov[PG_IOV_MAX];
+	size_t		remaining_size = size;
+	ssize_t		total_written = 0;
+
+	while (remaining_size > 0)
+	{
+		int			iovcnt = 0;
+		ssize_t		written;
+
+		for (; iovcnt < PG_IOV_MAX && remaining_size > 0; iovcnt++)
+		{
+			size_t		this_iov_size = Min(remaining_size, BLCKSZ);
+
+			iov[iovcnt].iov_base = zerobuf_addr;
+			iov[iovcnt].iov_len = this_iov_size;
+			remaining_size -= this_iov_size;
+		}
+
+		/* Write all of this batch, retrying short writes. */
+		do
+		{
+			written = pg_pwritev_fiber(fd, iov, iovcnt, offset);
+			if (written < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			if (written == 0)
+			{
+				/* no progress and no error: treat as out of space */
+				errno = ENOSPC;
+				return -1;
+			}
+			offset += written;
+			total_written += written;
+			iovcnt = compute_remaining_iovec(iov, iov, iovcnt, written);
+		} while (iovcnt > 0);
+	}
+
+	Assert(total_written == size);
+
+	return total_written;
+}
+
+/*
  * pg_file_exists -- check that a file exists.
  *
  * This requires an absolute path to the file.  Returns true if the file is
@@ -926,25 +987,52 @@ pg_flush_data(int fd, pgoff_t offset, pgoff_t nbytes)
 		if (not_implemented_by_kernel)
 			return;
 
-retry:
+#ifdef USE_XTC_CARRIER
 
 		/*
-		 * sync_file_range(SYNC_FILE_RANGE_WRITE), currently linux specific,
-		 * tells the OS that writeback for the specified blocks should be
-		 * started, but that we don't want to wait for completion.  Note that
-		 * this call might block if too much dirty data exists in the range.
-		 * This is the preferable method on OSs supporting it, as it works
-		 * reliably when available (contrast to msync()) and doesn't flush out
-		 * clean data (like FADV_DONTNEED).
+		 * On a backend fiber, start the write-back through libxtc so that a
+		 * range with too much dirty data, where sync_file_range() blocks,
+		 * parks this fiber instead of stalling the carrier loop.  The
+		 * checkpointer and bgwriter are fibers too, and their *_flush_after
+		 * hints are exactly such ranges.  Errors are reported as below.
 		 */
-		rc = sync_file_range(fd, offset, nbytes,
-							 SYNC_FILE_RANGE_WRITE);
+		if (xtc_pg_in_backend_fiber())
+		{
+			PgCurrentWorkSnapshot snap;
+
+			PgRuntimeSaveCurrentWork(&snap);
+			rc = xtc_aio_sync_range(fd, (int64) offset, (int64) nbytes, 0);
+			PgRuntimeRestoreCurrentWorkLazy(&snap);
+			XtcPgVerifyCurrentWorkIsSelf();
+			if (rc != XTC_OK)
+			{
+				errno = (rc == XTC_E_NOSYS) ? ENOSYS : xtc_err_errno(rc);
+				rc = -1;
+			}
+		}
+		else
+#endif
+		{
+retry:
+
+			/*
+			 * sync_file_range(SYNC_FILE_RANGE_WRITE), currently linux
+			 * specific, tells the OS that writeback for the specified blocks
+			 * should be started, but that we don't want to wait for
+			 * completion.  Note that this call might block if too much dirty
+			 * data exists in the range.  This is the preferable method on OSs
+			 * supporting it, as it works reliably when available (contrast to
+			 * msync()) and doesn't flush out clean data (like FADV_DONTNEED).
+			 */
+			rc = sync_file_range(fd, offset, nbytes,
+								 SYNC_FILE_RANGE_WRITE);
+			if (rc != 0 && errno == EINTR)
+				goto retry;
+		}
+
 		if (rc != 0)
 		{
 			int			elevel;
-
-			if (errno == EINTR)
-				goto retry;
 
 			/*
 			 * For systems that don't have an implementation of
@@ -2766,7 +2854,7 @@ FileZero(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info)
 		return returnCode;
 
 	pgstat_report_wait_start(wait_event_info);
-	written = pg_pwrite_zeros(VfdCache[file].fd, amount, offset);
+	written = pg_pwrite_zeros_fiber(VfdCache[file].fd, amount, offset);
 	pgstat_report_wait_end();
 
 	if (written < 0)
@@ -2812,7 +2900,35 @@ FileFallocate(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info)
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = posix_fallocate(VfdCache[file].fd, offset, amount);
+#ifdef USE_XTC_CARRIER
+
+	/*
+	 * On a backend fiber, allocate through libxtc so that the file system's
+	 * block allocation parks this fiber instead of stalling the carrier loop.
+	 * Map its result onto posix_fallocate's (0 or an errno value), with the
+	 * no-such-call case reported as EOPNOTSUPP so it falls back to FileZero()
+	 * like an unsupported posix_fallocate() does.
+	 */
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		int			xrc;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_fallocate(VfdCache[file].fd, (int64) offset,
+								(int64) amount, 0);
+		PgRuntimeRestoreCurrentWorkLazy(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc == XTC_OK)
+			returnCode = 0;
+		else if (xrc == XTC_E_NOSYS)
+			returnCode = EOPNOTSUPP;
+		else
+			returnCode = xtc_err_errno(xrc);
+	}
+	else
+#endif
+		returnCode = posix_fallocate(VfdCache[file].fd, offset, amount);
 	pgstat_report_wait_end();
 
 	if (returnCode == 0)
