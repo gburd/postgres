@@ -720,11 +720,13 @@ PgBackendResetMaintenanceWorkerClosedState(PgBackendMaintenanceWorkerState *main
 	if (maintenance_worker == NULL)
 		return;
 
-	if (maintenance_worker->arch_module_errdetail_string != NULL)
-	{
-		pfree(maintenance_worker->arch_module_errdetail_string);
-		maintenance_worker->arch_module_errdetail_string = NULL;
-	}
+	/*
+	 * The check-configured errdetail string comes from format_elog_string(),
+	 * which allocates it in ErrorContext; that context is reset after every
+	 * error, so the pointer may already dangle.  It owns no storage of its
+	 * own, so forget it rather than free it.
+	 */
+	maintenance_worker->arch_module_errdetail_string = NULL;
 	if (maintenance_worker->archive_module_state != NULL)
 	{
 		pfree(maintenance_worker->archive_module_state);
