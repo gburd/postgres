@@ -96,33 +96,143 @@ pgaio_xtc_needs_synchronous_execution(PgAioHandle *ioh)
 	return true;
 }
 
+#ifdef XTC_AIO_HAVE_NOWAIT
 /*
- * Execute each staged IO on the xtc loop and complete it immediately.  Called
- * in a critical section (like every submit()).  Because the fiber parks on the
- * xtc loop for the duration of the IO rather than blocking the carrier thread,
- * sibling fibers on the same loop keep running -- but the issuer's own handle
- * is COMPLETED_* before this returns, so there is nothing in flight and
- * pgaio_wref_wait() sees it done with no possible reordering.
+ * Total bytes an IO's iovec covers.
+ */
+static ssize_t
+pgaio_xtc_iov_bytes(const struct iovec *iov, int iovcnt)
+{
+	ssize_t		want = 0;
+
+	for (int k = 0; k < iovcnt; k++)
+		want += iov[k].iov_len;
+	return want;
+}
+#endif
+
+/*
+ * Try to complete one READV or WRITEV without parking.
  *
- * This mirrors pgaio_io_perform_synchronously() (aio_io.c); the only
- * difference is the vectored call -- xtc_aio_preadv/pwritev instead of
- * pg_preadv/pg_pwritev -- so the iovec, offset, result, and completion
- * handling are identical to the synchronous method.
+ * preadv2/pwritev2(RWF_NOWAIT) is a plain synchronous syscall that returns at
+ * once when the page cache can serve the read or absorb the write, and fails
+ * with EAGAIN when it would block.  Serving an IO here costs no fiber park
+ * and no carrier-scheduler wake, which matters because OLTP issues many small,
+ * mostly cached reads: parking for each one drove the scheduler's wake path
+ * into a futex storm (36% __x64_sys_futex at 192 clients, threaded mode at
+ * about 1% of fork).  No fiber switch happens, so no current-work save or
+ * restore is needed.  Returns true if the IO was completed.
+ *
+ * Buffered pwritev2(RWF_NOWAIT) is less uniform across kernels than the read
+ * side: some kernels always answer EAGAIN for a buffered write.  That is not a
+ * correctness problem, since the caller then issues the full write from the
+ * original offset (positional I/O is idempotent, and durability still waits
+ * for the fsync), but the write fast path may never fire on such a kernel.
+ */
+static bool
+pgaio_xtc_try_nowait(PgAioHandle *ioh, struct iovec *iov)
+{
+#ifdef XTC_AIO_HAVE_NOWAIT
+	ssize_t		want;
+	ssize_t		done;
+
+	if ((PgAioOp) ioh->op == PGAIO_OP_READV)
+	{
+		want = pgaio_xtc_iov_bytes(iov, ioh->op_data.read.iov_length);
+		done = preadv2(ioh->op_data.read.fd, iov,
+					   ioh->op_data.read.iov_length,
+					   (int64) ioh->op_data.read.offset, RWF_NOWAIT);
+	}
+	else
+	{
+		want = pgaio_xtc_iov_bytes(iov, ioh->op_data.write.iov_length);
+		done = pwritev2(ioh->op_data.write.fd, iov,
+						ioh->op_data.write.iov_length,
+						(int64) ioh->op_data.write.offset, RWF_NOWAIT);
+	}
+	if (done != want)
+		return false;			/* EAGAIN, short, or error: park instead */
+	ioh->result = (int) done;
+	pgaio_io_process_completion(ioh, ioh->result);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
+ * Run one IO with the scalar vectored call, parking the fiber until it
+ * finishes, and return its result in PG's convention (bytes, or a negative
+ * errno, as pg_preadv/pg_pwritev report).  The caller has saved current work
+ * and reports the wait event.
+ */
+static int
+pgaio_xtc_run_one(PgAioHandle *ioh, struct iovec *iov)
+{
+	size_t		n_out;
+	int			rc;
+
+	if ((PgAioOp) ioh->op == PGAIO_OP_READV)
+		rc = xtc_aio_preadv(ioh->op_data.read.fd, iov,
+							ioh->op_data.read.iov_length,
+							(int64) ioh->op_data.read.offset, &n_out);
+	else
+		rc = xtc_aio_pwritev(ioh->op_data.write.fd, iov,
+							 ioh->op_data.write.iov_length,
+							 (int64) ioh->op_data.write.offset, &n_out);
+	return (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
+}
+
+/*
+ * Execute the staged IOs on the xtc loop and complete every one before
+ * returning, exactly like method_sync, so nothing is left in flight and
+ * pgaio_wref_wait() sees each handle done with no possible reordering.
+ *
+ * First each IO tries the non-blocking fast path (pgaio_xtc_try_nowait).
+ * Those that would block are then run with the fiber parked, so sibling
+ * fibers on the loop keep running.  When more than one IO is left and each
+ * covers one contiguous buffer, they go to the kernel together through
+ * xtc_aio_submitn: one submit and one park for the whole batch, where issuing
+ * them one at a time cost a park and a carrier-scheduler wake per IO.  A
+ * read stream's prefetch batch is the common case.  An IO whose iovec has
+ * more than one element (its buffers are not adjacent in memory) has no
+ * single-buffer batch request, so it is run on its own; md.c merges adjacent
+ * buffers, so that is rare.
+ *
+ * The park clobbers PG's per-backend current-work thread-locals (the
+ * hot-field refs behind CurrentPgBackend/Session/Execution, including
+ * PrivateRefCountArray) because the loop runs other backend fibers on this OS
+ * thread meanwhile.  Save them before parking and restore after with the lazy
+ * restore, as xtc_pg_wait_fd() does: the six roots are reinstalled and the
+ * derived caches and session-rooted GUC arrays re-derive on first touch.
+ * Without the restore a resumed fiber reads a sibling's PrivateRefCountArray
+ * and BufferLockAcquire()/GetPrivateRefCountEntry() dereference a bogus entry.
  */
 static int
 pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 {
+	PgAioHandle *parked[PGAIO_SUBMIT_BATCH_SIZE];
+	bool		batched[PGAIO_SUBMIT_BATCH_SIZE];
+	xtc_aio_req_t reqs[PGAIO_SUBMIT_BATCH_SIZE];
+	int			nparked = 0;
+	int			nbatch = 0;
+	bool		any_write;
+	PgCurrentWorkSnapshot snap;
+
+	StaticAssertDecl(PGAIO_SUBMIT_BATCH_SIZE <= XTC_AIO_PREADN_MAX,
+					 "a staged batch must fit one xtc_aio_submitn call");
+
 	for (int i = 0; i < num_staged_ios; i++)
 	{
 		PgAioHandle *ioh = staged_ios[i];
-		struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
-		int			result = 0;
 
 		/*
 		 * needs_synchronous_execution() guarantees we only see READV/WRITEV
 		 * issued from a backend fiber.
 		 */
 		Assert(xtc_pg_in_backend_fiber());
+		if ((PgAioOp) ioh->op == PGAIO_OP_INVALID)
+			elog(ERROR, "trying to execute invalid IO operation");
 
 		/*
 		 * Advance the handle to SUBMITTED before running the IO, exactly like
@@ -132,143 +242,99 @@ pgaio_xtc_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 		 */
 		pgaio_io_prepare_submit(ioh);
 
-#ifdef XTC_AIO_HAVE_NOWAIT
-		/*
-		 * Cached-read fast path.  For a READV, first try preadv2(RWF_NOWAIT):
-		 * a plain synchronous syscall that returns immediately from the OS page
-		 * cache when the data is resident, WITHOUT parking the fiber (so no
-		 * carrier-scheduler wake, no futex).  This is a fiber-transparent op --
-		 * no fiber switch, so no current-work save/restore is needed.  If it
-		 * fully satisfies the read, complete the handle in-line and move on.
-		 * On -EAGAIN (would block) or a partial read, fall through to the async
-		 * park path below, which is where yielding the carrier actually pays.
-		 */
-		if ((PgAioOp) ioh->op == PGAIO_OP_READV)
-		{
-			ssize_t		want = 0;
-			ssize_t		got;
-
-			for (int k = 0; k < ioh->op_data.read.iov_length; k++)
-				want += iov[k].iov_len;
-
-			got = preadv2(ioh->op_data.read.fd, iov,
-						  ioh->op_data.read.iov_length,
-						  (int64) ioh->op_data.read.offset, RWF_NOWAIT);
-			if (got == want)
-			{
-				/* fully served from cache -- no park, no futex */
-				ioh->result = (int) got;
-				pgaio_io_process_completion(ioh, ioh->result);
-				continue;
-			}
-			/* EAGAIN / short / error -> fall through to the park path */
-		}
-
-		/*
-		 * Non-blocking-write fast path.  For a WRITEV, try pwritev2(RWF_NOWAIT):
-		 * when the write can be absorbed immediately (dirtying page-cache pages
-		 * with no synchronous stable-storage pressure) it returns the byte count
-		 * with NO fiber park -- avoiding the per-write carrier-scheduler wake
-		 * that made io=xtc regress writes ~36% vs io=sync.  Only when the kernel
-		 * would block (RWF_NOWAIT -> -EAGAIN, e.g. under dirty-page/O_DIRECT
-		 * backpressure) do we fall through to the async park path, where
-		 * yielding the carrier is worth the wake.  Mirrors the read fast path;
-		 * fiber-transparent (no switch), so no current-work save/restore.
-		 *
-		 * Kernel-behavior caveat: buffered (non-O_DIRECT) pwritev2(RWF_NOWAIT)
-		 * landed later and is less uniform than the read side -- on some kernels
-		 * a buffered write may ALWAYS return -EAGAIN (never taking this fast
-		 * path) rather than buffering.  That is not a correctness issue (we fall
-		 * through to the parking xtc_aio_pwritev, which re-issues the FULL write
-		 * from the original offset -- idempotent positional I/O, no double-write
-		 * or torn durable state; durability is still deferred to fsync exactly as
-		 * io=sync), but it means the write win may silently not materialize on
-		 * such kernels.  Confirm the fast path actually fires (A/B) on the target
-		 * kernel before relying on it.
-		 */
-		if ((PgAioOp) ioh->op == PGAIO_OP_WRITEV)
-		{
-			ssize_t		want = 0;
-			ssize_t		put;
-
-			for (int k = 0; k < ioh->op_data.write.iov_length; k++)
-				want += iov[k].iov_len;
-
-			put = pwritev2(ioh->op_data.write.fd, iov,
-						   ioh->op_data.write.iov_length,
-						   (int64) ioh->op_data.write.offset, RWF_NOWAIT);
-			if (put == want)
-			{
-				/* fully absorbed without blocking -- no park, no futex */
-				ioh->result = (int) put;
-				pgaio_io_process_completion(ioh, ioh->result);
-				continue;
-			}
-			/* EAGAIN / short / error -> fall through to the park path */
-		}
-#endif
-
-		/*
-		 * xtc_aio_preadv/pwritev PARK the issuing fiber for the duration of the
-		 * IO (they yield to the xtc loop rather than blocking the carrier
-		 * thread), so the loop may run OTHER backend fibers on this OS thread
-		 * meanwhile.  That clobbers PG's per-backend current-work thread-locals
-		 * (the hot-field refs behind CurrentPgBackend/Session/Execution --
-		 * including PrivateRefCountArray).  Save them before parking and restore
-		 * after with the LAZY restore, exactly as xtc_pg_wait_fd() does for the
-		 * waiteventset park: the six roots are reinstalled and the ~130 derived
-		 * caches and session-rooted GUC arrays re-derive on first touch, which
-		 * avoids the ~230-entry eager GUC rebind on every IO completion.  Without
-		 * the restore a resumed fiber reads a sibling's PrivateRefCountArray and
-		 * BufferLockAcquire()/GetPrivateRefCountEntry() dereference a bogus entry
-		 * -> SIGSEGV (and short/garbage reads) under concurrent fiber IO.
-		 */
-		{
-			PgCurrentWorkSnapshot snap;
-			size_t		n_out;
-			int			rc;
-
-			PgRuntimeSaveCurrentWork(&snap);
-
-			switch ((PgAioOp) ioh->op)
-			{
-				case PGAIO_OP_READV:
-					pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_READ);
-					rc = xtc_aio_preadv(ioh->op_data.read.fd, iov,
-										ioh->op_data.read.iov_length,
-										(int64) ioh->op_data.read.offset,
-										&n_out);
-					pgstat_report_wait_end();
-					result = (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
-					break;
-				case PGAIO_OP_WRITEV:
-					pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_WRITE);
-					rc = xtc_aio_pwritev(ioh->op_data.write.fd, iov,
-										 ioh->op_data.write.iov_length,
-										 (int64) ioh->op_data.write.offset,
-										 &n_out);
-					pgstat_report_wait_end();
-					result = (rc == XTC_OK) ? (int) n_out : -xtc_err_errno(rc);
-					break;
-				case PGAIO_OP_INVALID:
-					PgRuntimeRestoreCurrentWorkLazy(&snap);
-					elog(ERROR, "trying to execute invalid IO operation");
-			}
-
-			PgRuntimeRestoreCurrentWorkLazy(&snap);
-			XtcPgVerifyCurrentWorkIsSelf();
-		}
-
-		/*
-		 * libxtc 3.0 xtc_aio_p{read,write}v return XTC_OK with the byte count
-		 * in n_out, or an XTC_E_SYS(errno); the switch above turned that into
-		 * PG's convention (bytes >= 0, or a negative errno), the same that
-		 * pg_preadv/pg_pwritev report.  Store it and complete the handle
-		 * in-line (Invariant A: COMPLETED before submit() returns).
-		 */
-		ioh->result = result;
-		pgaio_io_process_completion(ioh, ioh->result);
+		if (!pgaio_xtc_try_nowait(ioh, &pgaio_ctl->iovecs[ioh->iovec_off]))
+			parked[nparked++] = ioh;
 	}
+
+	if (nparked == 0)
+		return num_staged_ios;
+
+	/*
+	 * Report the wait before parking and clear it after the restore:
+	 * my_wait_event_info resolves through current work, which points at a
+	 * sibling fiber's state until the restore runs.
+	 */
+	any_write = false;
+	for (int i = 0; i < nparked; i++)
+		if ((PgAioOp) parked[i]->op == PGAIO_OP_WRITEV)
+			any_write = true;
+	pgstat_report_wait_start(any_write ? WAIT_EVENT_DATA_FILE_WRITE :
+							 WAIT_EVENT_DATA_FILE_READ);
+	PgRuntimeSaveCurrentWork(&snap);
+
+	/*
+	 * Collect the single-buffer IOs into one batch.  Run the rest, and a lone
+	 * IO, with the scalar call; a batch of one would gain nothing.
+	 */
+	for (int i = 0; i < nparked; i++)
+	{
+		PgAioHandle *ioh = parked[i];
+		struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+		bool		is_read = ((PgAioOp) ioh->op == PGAIO_OP_READV);
+		int			iovcnt = is_read ? ioh->op_data.read.iov_length :
+			ioh->op_data.write.iov_length;
+
+		if (nparked == 1 || iovcnt != 1)
+		{
+			ioh->result = pgaio_xtc_run_one(ioh, iov);
+			batched[i] = false;
+			continue;
+		}
+		batched[i] = true;
+		reqs[nbatch] = (xtc_aio_req_t) XTC_AIO_REQ_INIT;
+		reqs[nbatch].fd = is_read ? ioh->op_data.read.fd : ioh->op_data.write.fd;
+		reqs[nbatch].buf = iov[0].iov_base;
+		reqs[nbatch].len = iov[0].iov_len;
+		reqs[nbatch].off = (int64) (is_read ? ioh->op_data.read.offset :
+									ioh->op_data.write.offset);
+		reqs[nbatch].op = is_read ? XTC_AIO_OP_READ : XTC_AIO_OP_WRITE;
+		nbatch++;
+	}
+
+	if (nbatch > 0)
+	{
+		int			rc;
+		int			b = 0;
+
+		rc = xtc_aio_submitn(reqs, nbatch, 0);
+
+		/*
+		 * The call either ran every request, leaving each outcome in its res,
+		 * or failed having submitted nothing (XTC_E_NOMEM for its one
+		 * allocation, or XTC_E_INVAL).  In the latter case run each IO with
+		 * the scalar call instead; nothing has touched the buffers yet.
+		 */
+		for (int i = 0; i < nparked; i++)
+		{
+			int64		res;
+
+			if (!batched[i])
+				continue;
+			if (rc != XTC_OK)
+			{
+				parked[i]->result =
+					pgaio_xtc_run_one(parked[i],
+									  &pgaio_ctl->iovecs[parked[i]->iovec_off]);
+				continue;
+			}
+			res = reqs[b++].res;
+			parked[i]->result = (res >= 0) ? (int) res : -xtc_err_errno((int) res);
+		}
+	}
+
+	PgRuntimeRestoreCurrentWorkLazy(&snap);
+	XtcPgVerifyCurrentWorkIsSelf();
+	pgstat_report_wait_end();
+
+	/*
+	 * Complete the parked IOs (Invariant A: COMPLETED before submit()
+	 * returns).  The fast-path IOs already completed in the first loop, so
+	 * completion is not in staged order; nothing depends on it, as a native
+	 * io_uring method completes out of order too.  Completion runs after the
+	 * restore, because the callbacks touch per-backend state.
+	 */
+	for (int i = 0; i < nparked; i++)
+		pgaio_io_process_completion(parked[i], parked[i]->result);
 
 	return num_staged_ios;
 }
