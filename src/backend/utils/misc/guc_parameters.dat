@@ -2456,11 +2456,11 @@
 },
 
 { name => 'multithreaded', type => 'bool', context => 'PGC_POSTMASTER', group => 'DEVELOPER_OPTIONS',
-  short_desc => 'Runs regular client backends with the experimental threaded backend runtime.',
-  long_desc => 'This experimental setting is only for the multithreaded PostgreSQL development branch.',
+  short_desc => 'Runs regular client backends with the threaded backend runtime.',
+  long_desc => 'On by default in a build with libxtc, where regular client backends run as fibers on the carrier instead of as forked processes.  Set off to use the fork-per-backend model.  A build without libxtc cannot run multithreaded and always defaults off.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'multithreaded',
-  boot_val => 'false',
+  boot_val => 'DEFAULT_MULTITHREADED',
 },
 
 { name => 'multixact_member_buffers', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',

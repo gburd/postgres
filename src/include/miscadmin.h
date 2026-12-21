@@ -322,6 +322,21 @@ extern PGDLLIMPORT PG_GLOBAL_RUNTIME int max_worker_processes;
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME int max_parallel_workers;
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME int autovacuum_max_parallel_workers;
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME bool multithreaded;
+
+/*
+ * Default for the multithreaded GUC (its boot_val; see guc_parameters.dat).
+ * The threaded backend runtime needs the libxtc carrier, which is compiled in
+ * only when USE_XTC_CARRIER is set, and the carrier seam is not built on
+ * Windows.  So the default is on only in a libxtc, non-Windows build; every
+ * other build defaults to the fork model, where multithreaded=on would be
+ * rejected at startup (see postmaster.c, "multithreaded mode requires a build
+ * with libxtc").
+ */
+#if defined(USE_XTC_CARRIER) && !defined(WIN32)
+#define DEFAULT_MULTITHREADED true
+#else
+#define DEFAULT_MULTITHREADED false
+#endif
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME bool xtc_force_process_fallback;
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME bool xtc_log_to_server;
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME int carrier_loops;
