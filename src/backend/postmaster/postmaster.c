@@ -919,6 +919,24 @@ PostmasterMain(int argc, char *argv[])
 				(errmsg("multithreaded=on: routing io_method=worker to the in-fiber \"xtc\" method"),
 				 errdetail("Forked io workers cannot wake in-process fiber backends; set io_method explicitly to override.")));
 	}
+#ifdef IOMETHOD_IO_URING_ENABLED
+
+	/*
+	 * io_method=io_uring makes each backend drive its own liburing ring and
+	 * block in io_uring_wait_cqes() for completions.  On a carrier fiber that
+	 * blocks the whole carrier loop, and threaded mode leaves io_uring to
+	 * libxtc, whose xtc method already submits through io_uring where the
+	 * host has it.  So route it to xtc too.  Unlike worker this overrides an
+	 * explicit setting, because the backend cannot use it safely; say so.
+	 */
+	if (multithreaded && io_method == IOMETHOD_IO_URING)
+	{
+		SetConfigOption("io_method", "xtc", PGC_POSTMASTER, PGC_S_OVERRIDE);
+		ereport(WARNING,
+				(errmsg("multithreaded=on: io_method=io_uring is not supported in threaded mode, using \"xtc\""),
+				 errdetail("The xtc method submits through io_uring via libxtc; a backend's own io_uring ring would block its carrier thread.")));
+	}
+#endif
 #endif
 
 	/*
