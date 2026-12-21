@@ -217,6 +217,7 @@ extern ssize_t pg_pread_fiber(int fd, void *buf, size_t nbytes, off_t offset);
 extern ssize_t pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset);
 extern ssize_t pg_preadv_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
 extern ssize_t pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+extern ssize_t pg_pwrite_zeros_fiber(int fd, size_t size, pgoff_t offset);
 extern bool pg_file_exists(const char *name);
 extern void pg_flush_data(int fd, pgoff_t offset, pgoff_t nbytes);
 extern int	pg_truncate(const char *path, pgoff_t length);
