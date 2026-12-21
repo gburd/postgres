@@ -24,6 +24,7 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "funcapi.h"
+#include "miscadmin.h"
 #include "optimizer/planner.h"
 #include "storage/dsm_registry.h"
 #include "utils/guc.h"
@@ -95,6 +96,37 @@ static bool pg_plan_advice_advice_check_hook(char **newval, void **extra,
 											 GucSource source);
 static DefElem *find_defelem_by_defname(List *deflist, char *defname);
 
+/* Per-session value cells of the session-scoped GUCs. */
+static char **
+pgpa_advice_ref(void)
+{
+	return &pg_plan_advice_session_state()->advice;
+}
+
+static bool *
+pgpa_always_explain_supplied_advice_ref(void)
+{
+	return &pg_plan_advice_session_state()->always_explain_supplied_advice;
+}
+
+static bool *
+pgpa_always_store_advice_details_ref(void)
+{
+	return &pg_plan_advice_session_state()->always_store_advice_details;
+}
+
+static bool *
+pgpa_feedback_warnings_ref(void)
+{
+	return &pg_plan_advice_session_state()->feedback_warnings;
+}
+
+static bool *
+pgpa_trace_mask_ref(void)
+{
+	return &pg_plan_advice_session_state()->trace_mask;
+}
+
 /*
  * Initialize this module.
  */
@@ -157,6 +189,25 @@ _PG_init(void)
 							 NULL);
 
 	MarkGUCPrefixReserved("pg_plan_advice");
+
+	/*
+	 * When preloaded, point each threaded session's GUCs at its own cells.
+	 * The accessors can be registered only during preload, and in process
+	 * mode they are no-ops.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+	{
+		RegisterCustomGUCSessionAccessorString("pg_plan_advice.advice",
+											   pgpa_advice_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.always_explain_supplied_advice",
+										 pgpa_always_explain_supplied_advice_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.always_store_advice_details",
+										 pgpa_always_store_advice_details_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.feedback_warnings",
+										 pgpa_feedback_warnings_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.trace_mask",
+										 pgpa_trace_mask_ref);
+	}
 
 	/* Get an ID that we can use to cache data in an ExplainState. */
 	es_extension_id = GetExplainExtensionId("pg_plan_advice");

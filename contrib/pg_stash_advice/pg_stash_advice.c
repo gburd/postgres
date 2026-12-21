@@ -19,6 +19,7 @@
 #include "pg_stash_advice.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm_registry.h"
+#include "storage/ipc.h"
 #include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -70,14 +71,29 @@ pg_stash_advice_backend_state_cleanup(void *arg)
 {
 	PgStashAdviceBackendState *state = (PgStashAdviceBackendState *) arg;
 
-	if (state->entry_dshash != NULL)
-		dshash_detach(state->entry_dshash);
-	if (state->stash_dshash != NULL)
-		dshash_detach(state->stash_dshash);
-	if (state->dsa_area != NULL)
-		dsa_detach(state->dsa_area);
+	/*
+	 * At backend exit, dsm_backend_shutdown() has already detached every DSM
+	 * segment, the area and the tables included, so detach them only when a
+	 * live threaded session is being reset.
+	 */
+	if (!PgBackendExitInProgress())
+	{
+		if (state->entry_dshash != NULL)
+			dshash_detach(state->entry_dshash);
+		if (state->stash_dshash != NULL)
+			dshash_detach(state->stash_dshash);
+		if (state->dsa_area != NULL)
+			dsa_detach(state->dsa_area);
+	}
 	if (state->context != NULL)
 		MemoryContextDelete(state->context);
+}
+
+/* Per-session value cell of pg_stash_advice.stash_name. */
+static char **
+pgsa_stash_name_ref(void)
+{
+	return &pg_stash_advice_session_state()->stash_name;
 }
 
 /*
@@ -131,6 +147,15 @@ _PG_init(void)
 							   NULL);
 
 	MarkGUCPrefixReserved("pg_stash_advice");
+
+	/*
+	 * When preloaded, point each threaded session's stash_name at its own
+	 * cell.  The accessor can be registered only during preload, and in
+	 * process mode it is a no-op.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+		RegisterCustomGUCSessionAccessorString("pg_stash_advice.stash_name",
+											   pgsa_stash_name_ref);
 
 	/* Start the background worker for persistence, if enabled. */
 	if (pg_stash_advice_persist)
