@@ -292,6 +292,8 @@ static bool postmaster_process_fallback_launch(PMChild *pmchild,
 											   void *startup_data,
 											   size_t startup_data_len,
 											   const ClientSocket *client_sock);
+/* Windows launches no threaded backends, so these go unused there. */
+pg_attribute_unused()
 static BackendThreadStart *backend_thread_start_alloc(void);
 static void backend_thread_start_release(BackendThreadStart *thread_start);
 /* The fiber body; a build without libxtc launches no fibers. */
@@ -310,6 +312,7 @@ static void backend_thread_init_random_state(void);
 static void backend_thread_clear_deleted_retained_memory_contexts(void);
 static void backend_thread_free_deleted_retained_memory_contexts(void);
 static void backend_thread_maybe_trim_reclaimed_memory(Size reclaimed);
+pg_attribute_unused()
 pg_noreturn static void backend_thread_exit(int code);
 pg_noreturn static void backend_thread_finish(int code);
 static int	backend_thread_exitstatus(int code);
@@ -663,7 +666,9 @@ postmaster_backend_thread_launch(PMChild *pmchild,
 								 void *startup_data, size_t startup_data_len,
 								 const ClientSocket *client_sock)
 {
+#ifndef WIN32
 	BackendThreadStart *thread_start;
+#endif
 
 	if (child_type != B_ARCHIVER &&
 		child_type != B_BACKEND &&

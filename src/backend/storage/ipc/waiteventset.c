@@ -224,7 +224,9 @@ static inline int WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 										WaitEvent *occurred_events, int nevents);
 static int WaitEventSetWaitInternal(void *callback_arg);
 static bool WaitEventLatchFdNeedsRefresh(WaitEvent *event);
+#if !defined(WAIT_USE_WIN32)
 static void WaitEventRefreshLatchFd(WaitEventSet *set, WaitEvent *event);
+#endif
 
 /* ResourceOwner support to hold WaitEventSets */
 static void ResOwnerReleaseWaitEventSet(Datum res);
@@ -2167,6 +2169,7 @@ WaitEventLatchFdNeedsRefresh(WaitEvent *event)
 #endif
 }
 
+#if !defined(WAIT_USE_WIN32)
 static void
 WaitEventRefreshLatchFd(WaitEventSet *set, WaitEvent *event)
 {
@@ -2201,6 +2204,7 @@ WaitEventRefreshLatchFd(WaitEventSet *set, WaitEvent *event)
 	(void) event;
 #endif
 }
+#endif
 
 #if defined(WAIT_USE_SELF_PIPE)
 

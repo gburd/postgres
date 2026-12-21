@@ -2933,11 +2933,11 @@ process_pm_fiber_exit(void)
 		if (top_memory_allocated > 0)
 			ereport(WARNING,
 					(errmsg_internal("fiber backend %d retained %zu bytes in TopMemoryContext at exit",
-									 signal_pid, top_memory_allocated)));
+									 (int) signal_pid, top_memory_allocated)));
 		if (top_memory_reclaimed > 0)
 			ereport(DEBUG1,
 					(errmsg_internal("fiber backend %d reclaimed %zu bytes from TopMemoryContext at exit",
-									 signal_pid, top_memory_reclaimed)));
+									 (int) signal_pid, top_memory_reclaimed)));
 
 		reap_aux_or_backend_child(pmchild, exitstatus);
 		reaped = true;

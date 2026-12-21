@@ -37,7 +37,7 @@ typedef struct ClusterParams
 } ClusterParams;
 
 #ifndef PgCurrentRepackMessagePendingRef
-extern PGDLLIMPORT volatile sig_atomic_t *PgCurrentRepackMessagePendingRef(void);
+extern volatile sig_atomic_t *PgCurrentRepackMessagePendingRef(void);
 #endif
 #define RepackMessagePending (*PgCurrentRepackMessagePendingRef())
 

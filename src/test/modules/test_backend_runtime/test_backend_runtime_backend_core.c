@@ -228,7 +228,7 @@ test_backend_command_log_state_is_backend_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session1);
 		*PgCurrentDoingCommandReadRef() = true;
 		*PgCurrentUserDOptionRef() = "data-one";
-		PgCurrentUsageSaveRusageRef()->ru_inblock = 11;
+		PgCurrentUsageSaveRusageRef()->ru_utime.tv_sec = 11;
 		PgCurrentUsageSaveTimevalRef()->tv_sec = 12;
 		strlcpy(PgCurrentFormattedStartTimeBuffer(), "start-one",
 				PG_BACKEND_FORMATTED_TS_LEN);
@@ -239,7 +239,7 @@ test_backend_command_log_state_is_backend_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session2);
 		ok = ok && !*PgCurrentDoingCommandReadRef();
 		ok = ok && *PgCurrentUserDOptionRef() == NULL;
-		ok = ok && PgCurrentUsageSaveRusageRef()->ru_inblock == 0;
+		ok = ok && PgCurrentUsageSaveRusageRef()->ru_utime.tv_sec == 0;
 		ok = ok && PgCurrentUsageSaveTimevalRef()->tv_sec == 0;
 		ok = ok && PgCurrentFormattedStartTimeBuffer()[0] == '\0';
 		ok = ok && *PgCurrentLogLineNumberRef() == 0;
@@ -247,7 +247,7 @@ test_backend_command_log_state_is_backend_local(PG_FUNCTION_ARGS)
 
 		*PgCurrentDoingCommandReadRef() = false;
 		*PgCurrentUserDOptionRef() = "data-two";
-		PgCurrentUsageSaveRusageRef()->ru_inblock = 21;
+		PgCurrentUsageSaveRusageRef()->ru_utime.tv_sec = 21;
 		PgCurrentUsageSaveTimevalRef()->tv_sec = 22;
 		strlcpy(PgCurrentFormattedStartTimeBuffer(), "start-two",
 				PG_BACKEND_FORMATTED_TS_LEN);
@@ -258,7 +258,7 @@ test_backend_command_log_state_is_backend_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session1);
 		ok = ok && *PgCurrentDoingCommandReadRef();
 		ok = ok && strcmp(*PgCurrentUserDOptionRef(), "data-one") == 0;
-		ok = ok && PgCurrentUsageSaveRusageRef()->ru_inblock == 11;
+		ok = ok && PgCurrentUsageSaveRusageRef()->ru_utime.tv_sec == 11;
 		ok = ok && PgCurrentUsageSaveTimevalRef()->tv_sec == 12;
 		ok = ok && strcmp(PgCurrentFormattedStartTimeBuffer(), "start-one") == 0;
 		ok = ok && *PgCurrentLogLineNumberRef() == 13;
@@ -268,7 +268,7 @@ test_backend_command_log_state_is_backend_local(PG_FUNCTION_ARGS)
 		PgSetCurrentSession(&fake_session2);
 		ok = ok && !*PgCurrentDoingCommandReadRef();
 		ok = ok && strcmp(*PgCurrentUserDOptionRef(), "data-two") == 0;
-		ok = ok && PgCurrentUsageSaveRusageRef()->ru_inblock == 21;
+		ok = ok && PgCurrentUsageSaveRusageRef()->ru_utime.tv_sec == 21;
 		ok = ok && PgCurrentUsageSaveTimevalRef()->tv_sec == 22;
 		ok = ok && strcmp(PgCurrentFormattedStartTimeBuffer(), "start-two") == 0;
 		ok = ok && *PgCurrentLogLineNumberRef() == 23;
