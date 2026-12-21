@@ -659,8 +659,6 @@ PgBackendAdoptEarlyUtilityState(PgBackend *backend)
 	Assert(early_backend_utility.async_global_channel_table == NULL);
 	Assert(early_backend_utility.async_global_channel_dsa == NULL);
 	Assert(early_backend_utility.extension_sibling_list == NULL);
-	Assert(early_backend_utility.injection_point_cache == NULL);
-	Assert(early_backend_utility.utility_cache_context == NULL);
 	Assert(early_backend_utility.resource_release_callbacks == NULL);
 	Assert(early_backend_utility.libxml_context == NULL);
 	Assert(early_backend_utility.missing_attr_cache == NULL);
@@ -1220,6 +1218,8 @@ void
 PgBackendResetEarlyFallbackAfterFork(int proc_pid)
 {
 	int			saved_num_external_fds;
+	HTAB	   *saved_injection_point_cache;
+	MemoryContext saved_utility_cache_context;
 
 	/*
 	 * A forked child INHERITS the postmaster's open external file descriptors
@@ -1237,10 +1237,24 @@ PgBackendResetEarlyFallbackAfterFork(int proc_pid)
 	 */
 	saved_num_external_fds = early_backend_fallback.storage.num_external_fds;
 
+	/*
+	 * Likewise keep the injection point cache the postmaster built.  A
+	 * library preloads its injection points from _PG_init or a shmem
+	 * callback (test_aio does) precisely so that a child can run them in a
+	 * critical section, where loading the library would allocate; upstream's
+	 * cache is a process global that the fork inherits.  The cache and its
+	 * memory context live in TopMemoryContext, which the child inherits
+	 * too, so carrying the two pointers over keeps them valid.
+	 */
+	saved_injection_point_cache = early_backend_utility.injection_point_cache;
+	saved_utility_cache_context = early_backend_utility.utility_cache_context;
+
 	PgBackendInitializeRuntimeObject(&early_backend_fallback, NULL, NULL,
 								 NULL, NULL, NULL, B_INVALID, NULL);
 	early_backend_core.proc_pid = proc_pid;
 	early_backend_fallback.storage.num_external_fds = saved_num_external_fds;
+	early_backend_utility.injection_point_cache = saved_injection_point_cache;
+	early_backend_utility.utility_cache_context = saved_utility_cache_context;
 }
 
 PgBackendActivityState *
