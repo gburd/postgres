@@ -769,6 +769,8 @@ test_backend_reset_closed_state(PG_FUNCTION_ARGS)
 	bool		ok = true;
 
 	MemSet(&fake_backend, 0, sizeof(fake_backend));
+	/* The reset below closes a non-negative WAL fd; 0 would be stdin. */
+	fake_backend.xlog.open_log_file = -1;
 	MemSet(&fake_runtime, 0, sizeof(fake_runtime));
 	fake_runtime.kind = PG_RUNTIME_THREAD_PER_SESSION;
 	fake_backend.runtime = &fake_runtime;

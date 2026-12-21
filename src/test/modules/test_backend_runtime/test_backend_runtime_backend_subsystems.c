@@ -2864,6 +2864,8 @@ test_backend_extension_module_state_is_backend_local(PG_FUNCTION_ARGS)
 	MemSet(&fake_backend1, 0, sizeof(fake_backend1));
 	MemSet(&fake_backend2, 0, sizeof(fake_backend2));
 	MemSet(&fake_backend_reset, 0, sizeof(fake_backend_reset));
+	/* The reset below closes a non-negative WAL fd; 0 would be stdin. */
+	fake_backend_reset.xlog.open_log_file = -1;
 
 	PG_TRY();
 	{
