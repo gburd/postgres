@@ -49,6 +49,14 @@ test_backend_dsm_shutdown_is_backend_local(PG_FUNCTION_ARGS)
 	fake_backend_with_dsm.my_proc = MyProc;
 	fake_backend_to_exit.my_proc = MyProc;
 
+	/*
+	 * Both fakes share this process's DSM attachment.  Without the flag,
+	 * dsm_create() would redo the startup attach, which an exec'd backend
+	 * (EXEC_BACKEND) does by mapping the control segment a second time.
+	 */
+	fake_backend_with_dsm.ipc.dsm_init_done = true;
+	fake_backend_to_exit.ipc.dsm_init_done = true;
+
 	PG_TRY();
 	{
 		/*
