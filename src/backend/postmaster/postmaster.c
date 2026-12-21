@@ -1153,18 +1153,20 @@ PostmasterMain(int argc, char *argv[])
 			rlim.rlim_cur != RLIM_INFINITY)
 		{
 			/*
-			 * One eventfd per PGPROC, plus one io_uring ring per carrier loop,
-			 * plus the usual per-connection socket and the shared/WAL/relation
-			 * files that max_safe_fds already accounts for.  NUM_RESERVED_FDS
-			 * worth of slack on top.
+			 * Each backend holds about four descriptors of its own (its PGPROC
+			 * eventfd, its client socket, and the epoll descriptors of its
+			 * wait-event sets), and its VFD cache needs at least FD_MINFREE
+			 * more for relation, WAL, and temporary files; set_max_safe_fds()
+			 * divides what the limit leaves over the backends.  Below that the
+			 * server starts but backends hit EMFILE under load.
 			 */
-			long		want = (long) MaxBackends * 2 + 1024;
+			long		want = (long) MaxBackends * (4 + 48) + 1024;	/* 48 = fd.c FD_MINFREE */
 
 			if ((long) rlim.rlim_cur < want)
 				ereport(WARNING,
 						(errmsg("open file limit %ld is too low for multithreaded mode with %d backends",
 								(long) rlim.rlim_cur, MaxBackends),
-						 errdetail("Threaded mode keeps one eventfd per backend plus one io_uring ring per carrier in a single process, so it needs roughly %ld descriptors.",
+						 errdetail("In threaded mode every backend shares one process's descriptor table, so the server needs roughly %ld descriptors.",
 								   want),
 						 errhint("Raise the open file limit (ulimit -n, LimitNOFILE= for systemd, or /etc/security/limits.conf) to at least %ld, or reduce max_connections.",
 								 want)));

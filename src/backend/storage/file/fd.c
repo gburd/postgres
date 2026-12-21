@@ -1508,6 +1508,56 @@ count_usable_fds(int max_to_probe, int *usable_fds, int *already_open)
 	*already_open = highestfd + 1 - used;
 }
 
+#if defined(USE_XTC_CARRIER) && defined(HAVE_GETRLIMIT)
+/*
+ * set_max_safe_fds_threaded --- set_max_safe_fds() for a threaded server.
+ *
+ * In process mode every backend has its own descriptor table, so each may use
+ * up to max_files_per_process descriptors.  In threaded mode every backend is
+ * a fiber of the one server process and they share one table, limited by the
+ * process's RLIMIT_NOFILE.  max_safe_fds is the limit each backend's VFD cache
+ * enforces on itself (ReleaseLruFiles, AcquireExternalFD, and the
+ * AllocateFile array all compare against it), so give each backend an even
+ * share of the process limit instead of the whole of it: otherwise a few
+ * hundred busy backends, each caching up to max_files_per_process files,
+ * exhaust the shared table and every backend starts failing with EMFILE.
+ *
+ * The share is what remains of the soft limit after the descriptors the
+ * server holds itself are set aside, divided over MaxBackends, capped at
+ * max_files_per_process, and never below FD_MINFREE.  The set-aside is the
+ * ones already open at startup (listen sockets, shared memory, logs), plus,
+ * per backend, the eventfd its PGPROC owns, its client socket, and the epoll
+ * descriptors of its wait-event sets, plus NUM_RESERVED_FDS for system().  A
+ * share below FD_MINFREE means the limit is too low for max_connections; the
+ * startup WARNING in PostmasterMain names the number to raise it to.
+ */
+static void
+set_max_safe_fds_threaded(void)
+{
+	struct rlimit rlim;
+	int			usable_fds;
+	int			already_open;
+	long		pool;
+	long		share;
+
+	/* Probe only a few FDs: we need already_open, not the full count. */
+	count_usable_fds(FD_MINFREE, &usable_fds, &already_open);
+
+	if (getrlimit(RLIMIT_NOFILE, &rlim) != 0 || rlim.rlim_cur == RLIM_INFINITY)
+		pool = (long) max_files_per_process * Max(MaxBackends, 1);
+	else
+		pool = (long) rlim.rlim_cur;
+
+	pool -= already_open + NUM_RESERVED_FDS + (long) MaxBackends * 4;
+	share = pool / Max(MaxBackends, 1);
+	share = Min(share, (long) max_files_per_process);
+	max_safe_fds = (int) Max(share, (long) FD_MINFREE);
+
+	elog(DEBUG2, "max_safe_fds = %d per backend (threaded), MaxBackends = %d, already_open = %d",
+		 max_safe_fds, MaxBackends, already_open);
+}
+#endif
+
 /*
  * set_max_safe_fds
  *		Determine number of file descriptors that fd.c is allowed to use
@@ -1527,6 +1577,14 @@ set_max_safe_fds(void)
 	 * additional files.
 	 *----------
 	 */
+#if defined(USE_XTC_CARRIER) && defined(HAVE_GETRLIMIT)
+	if (multithreaded)
+	{
+		set_max_safe_fds_threaded();
+		return;
+	}
+#endif
+
 	count_usable_fds(max_files_per_process,
 					 &usable_fds, &already_open);
 
