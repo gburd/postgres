@@ -216,13 +216,25 @@ PG_FUNCTION_INFO_V1(get_dsm_detach_count);
 Datum
 get_dsm_detach_count(PG_FUNCTION_ARGS)
 {
-	int			ret;
+	int			ret = 0;
 
 	tdr_attach_shmem();
 
-	LWLockAcquire(&tdr_dsm->lck, LW_SHARED);
-	ret = tdr_dsm->detach_count;
-	LWLockRelease(&tdr_dsm->lck);
+	/*
+	 * As in get_exit_callback_order(), the previous backend may still be
+	 * running its exit callbacks, so wait briefly for the detach to show.
+	 */
+	for (int i = 0; i < 500; i++)
+	{
+		LWLockAcquire(&tdr_dsm->lck, LW_SHARED);
+		ret = tdr_dsm->detach_count;
+		LWLockRelease(&tdr_dsm->lck);
+		if (ret != 0)
+			break;
+
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(10000L);
+	}
 
 	PG_RETURN_INT32(ret);
 }
