@@ -285,6 +285,18 @@ PgCurrentPasswordEncryptionRef(void)
 	return &PgCurrentSessionUserGUCState()->password_encryption_value;
 }
 
+bool *
+PgCurrentMd5PasswordWarningsRef(void)
+{
+	return &PgCurrentSessionUserGUCState()->md5_password_warnings_value;
+}
+
+int *
+PgCurrentScramSha256IterationsRef(void)
+{
+	return &PgCurrentSessionUserGUCState()->scram_sha_256_iterations_value;
+}
+
 char **
 PgCurrentCreateRoleSelfGrantRef(void)
 {

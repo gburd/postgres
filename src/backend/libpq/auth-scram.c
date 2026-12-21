@@ -189,11 +189,6 @@ static uint8 *scram_mock_salt(const char *username,
 							  int key_length);
 
 /*
- * The number of iterations to use when generating new secrets.
- */
-PG_GLOBAL_RUNTIME int scram_sha_256_iterations = SCRAM_SHA_256_DEFAULT_ITERATIONS;
-
-/*
  * Get a list of SASL mechanisms that this module supports.
  *
  * For the convenience of building the FE/BE packet that lists the

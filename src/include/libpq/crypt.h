@@ -30,7 +30,10 @@
 extern PGDLLIMPORT PG_GLOBAL_RUNTIME int password_expiration_warning_threshold;
 
 /* Enables deprecation warnings for MD5 passwords. */
-extern PGDLLIMPORT PG_GLOBAL_RUNTIME bool md5_password_warnings;
+#ifndef PgCurrentMd5PasswordWarningsRef
+extern bool *PgCurrentMd5PasswordWarningsRef(void);
+#endif
+#define md5_password_warnings (*PgCurrentMd5PasswordWarningsRef())
 
 /*
  * Types of password hashes or secrets.

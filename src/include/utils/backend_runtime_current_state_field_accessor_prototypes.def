@@ -140,6 +140,8 @@ extern List ** PgCurrentPLpythonExplicitSubxactsRef(void);
 extern void ** PgCurrentPLpythonGDRef(void);
 extern MemoryContext * PgCurrentPLsampleMemoryContextRef(void);
 extern int * PgCurrentPasswordEncryptionRef(void);
+extern bool * PgCurrentMd5PasswordWarningsRef(void);
+extern int * PgCurrentScramSha256IterationsRef(void);
 extern bool * PgCurrentPgOutputPublicationsValidRef(void);
 extern HTAB ** PgCurrentPgOutputRelationSyncCacheRef(void);
 extern List ** PgCurrentPgPlanAdviceAdvisorHookListRef(void);

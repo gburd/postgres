@@ -260,6 +260,10 @@
 	(&PgCurrentSessionStorageGUCState()->file_copy_method_value)
 #define PgCurrentPasswordEncryptionRef() \
 	(&PgCurrentSessionUserGUCState()->password_encryption_value)
+#define PgCurrentMd5PasswordWarningsRef() \
+	(&PgCurrentSessionUserGUCState()->md5_password_warnings_value)
+#define PgCurrentScramSha256IterationsRef() \
+	(&PgCurrentSessionUserGUCState()->scram_sha_256_iterations_value)
 #define PgCurrentCreateRoleSelfGrantRef() \
 	(&PgCurrentSessionUserGUCState()->createrole_self_grant_value)
 #define PgCurrentCreateRoleSelfGrantEnabledRef() \

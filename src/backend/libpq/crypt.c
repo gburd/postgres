@@ -29,9 +29,6 @@
 /* Threshold for password expiration warnings. */
 PG_GLOBAL_RUNTIME int password_expiration_warning_threshold = 604800;
 
-/* Enables deprecation warnings for MD5 passwords. */
-PG_GLOBAL_RUNTIME bool md5_password_warnings = true;
-
 /*
  * Fetch stored password for a user, for authentication.
  *

@@ -31,6 +31,7 @@
 #include "commands/repack.h"
 #include "commands/trigger.h"
 #include "commands/vacuum.h"
+#include "common/scram-common.h"
 #include "jit/jit.h"
 #include "libpq/crypt.h"
 #include "miscadmin.h"
@@ -368,6 +369,8 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 	.user_guc = {
 		.initialized = true,
 		.password_encryption_value = PASSWORD_TYPE_SCRAM_SHA_256,
+		.md5_password_warnings_value = true,
+		.scram_sha_256_iterations_value = SCRAM_SHA_256_DEFAULT_ITERATIONS,
 		.createrole_self_grant_value = "",
 		.createrole_self_grant_enabled = false,
 		.createrole_self_grant_options_specified = 0,
@@ -1103,6 +1106,8 @@ PgSessionInitializeUserGUCState(PgSessionUserGUCState *user_guc)
 
 	user_guc->initialized = true;
 	user_guc->password_encryption_value = PASSWORD_TYPE_SCRAM_SHA_256;
+	user_guc->md5_password_warnings_value = true;
+	user_guc->scram_sha_256_iterations_value = SCRAM_SHA_256_DEFAULT_ITERATIONS;
 	user_guc->createrole_self_grant_value = "";
 	user_guc->createrole_self_grant_enabled = false;
 	user_guc->createrole_self_grant_options_specified = 0;

@@ -20,7 +20,10 @@
 #include "utils/global_lifetime.h"
 
 /* Number of iterations when generating new secrets */
-extern PGDLLIMPORT PG_GLOBAL_RUNTIME int scram_sha_256_iterations;
+#ifndef PgCurrentScramSha256IterationsRef
+extern int *PgCurrentScramSha256IterationsRef(void);
+#endif
+#define scram_sha_256_iterations (*PgCurrentScramSha256IterationsRef())
 
 /* SASL implementation callbacks */
 extern PGDLLIMPORT const pg_be_sasl_mech pg_be_scram_mech;

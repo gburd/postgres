@@ -1473,6 +1473,8 @@ typedef struct PgSessionUserGUCState
 {
 	bool		initialized;
 	int			password_encryption_value;
+	bool		md5_password_warnings_value;
+	int			scram_sha_256_iterations_value;
 	char	   *createrole_self_grant_value;
 	bool		createrole_self_grant_enabled;
 	unsigned	createrole_self_grant_options_specified;
@@ -2613,6 +2615,8 @@ extern bool *PgCurrentQueryIdEnabledRef(void);
 extern bool *PgCurrentIgnoreChecksumFailureRef(void);
 extern int *PgCurrentFileCopyMethodRef(void);
 extern int *PgCurrentPasswordEncryptionRef(void);
+extern bool *PgCurrentMd5PasswordWarningsRef(void);
+extern int *PgCurrentScramSha256IterationsRef(void);
 extern char **PgCurrentCreateRoleSelfGrantRef(void);
 extern bool *PgCurrentCreateRoleSelfGrantEnabledRef(void);
 extern unsigned *PgCurrentCreateRoleSelfGrantOptionsSpecifiedRef(void);
