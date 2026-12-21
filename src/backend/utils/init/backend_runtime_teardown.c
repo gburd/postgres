@@ -493,7 +493,13 @@ PgBackendResetWalSenderClosedState(PgBackendWalSenderState *walsender)
 		walsender->xlogreader = NULL;
 	}
 
-	PG_RUNTIME_DELETE_MEMORY_CONTEXT(walsender->uploaded_manifest_mcxt);
+	/*
+	 * UploadManifest() re-parents the manifest context under
+	 * CacheMemoryContext, which session reset has already deleted, and with
+	 * it this context.  Forget the pointers; deleting it again would free
+	 * freed memory.
+	 */
+	walsender->uploaded_manifest_mcxt = NULL;
 	walsender->uploaded_manifest = NULL;
 
 	/*
