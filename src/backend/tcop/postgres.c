@@ -238,6 +238,21 @@ ClientInterruptsPending(PgBackend *backend,
 					ClientBackendInterruptsPending(backend));
 }
 
+/*
+ * A threaded backend receives SIGTERM and the like as bits in its interrupt
+ * mailbox, which reach the pending flags only when applied; a process
+ * backend's signal handler sets the flags at once.  Apply the mailbox before
+ * the client read and write paths test proc_die_pending, so that a backend
+ * blocked on the client outside a command read (the startup packet, an
+ * authentication exchange, a stuck write) notices it is asked to die.
+ */
+static inline void
+ClientApplyMailboxInterrupts(PgBackend *backend)
+{
+	if (ClientBackendInterruptsPending(backend))
+		PgCurrentBackendApplyInterrupts();
+}
+
 static inline bool
 ClientInterruptsCanProcessProcDie(PgBackend *backend)
 {
@@ -627,6 +642,7 @@ ProcessClientReadInterrupt(bool blocked)
 
 	backend = CurrentPgBackend;
 	pending_state = ClientPendingInterruptState(backend);
+	ClientApplyMailboxInterrupts(backend);
 
 	if (ClientReadDoingCommandRead(backend))
 	{
@@ -695,6 +711,7 @@ ProcessClientWriteInterrupt(bool blocked)
 
 	backend = CurrentPgBackend;
 	pending_state = ClientPendingInterruptState(backend);
+	ClientApplyMailboxInterrupts(backend);
 
 	if (pending_state->proc_die_pending)
 	{
