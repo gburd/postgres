@@ -1113,6 +1113,16 @@ PgSessionResetGUCClosedState(PgSession *session)
 {
 	Assert(session != NULL);
 
+	/*
+	 * A process backend's GUC strings, Log_line_prefix among them, are still
+	 * read by its last elog() calls on the way out, and the process exit
+	 * reclaims them anyway.  Only a threaded backend, whose session memory
+	 * outlives it, must release its GUC state here.
+	 */
+	if (PgBackendExitInProgress() &&
+		!PgRuntimeIsThreadBacked(CurrentPgRuntime))
+		return;
+
 	if (PgBackendExitInProgress())
 		ResetGUCStateAtBackendExit();
 	PG_RUNTIME_DELETE_MEMORY_CONTEXT(session->guc.memory_context);
