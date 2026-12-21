@@ -662,8 +662,14 @@ PgBackendAdoptEarlyUtilityState(PgBackend *backend)
 	Assert(early_backend_utility.resource_release_callbacks == NULL);
 	Assert(early_backend_utility.libxml_context == NULL);
 	Assert(early_backend_utility.missing_attr_cache == NULL);
-	for (i = 0; i < PG_BACKEND_MAX_SEQ_SCANS; i++)
-		Assert(early_backend_utility.seq_scan_tables[i] == NULL);
+
+	/*
+	 * A finished hash_seq_search scan leaves its table pointer behind in the
+	 * vacated seq_scan_tables slot, so only the count says whether a scan is
+	 * still open.  An EXEC_BACKEND child scans hash tables before it gets
+	 * here.
+	 */
+	Assert(early_backend_utility.num_seq_scans == 0);
 	for (i = 0; i < PG_BACKEND_MAX_DATE_FIELDS; i++)
 	{
 		Assert(early_backend_utility.date_cache[i] == NULL);
