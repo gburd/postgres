@@ -494,6 +494,19 @@ backend_exit_temp_file_removed(PG_FUNCTION_ARGS)
 
 	tdr_read_text_file(TDR_TEMP_FILE_PATH_FILE, path, sizeof(path));
 
+	/*
+	 * As in get_exit_callback_order(), the previous backend may still be
+	 * running its exit callbacks, so wait briefly for the file to go away.
+	 */
+	for (int i = 0; i < 500; i++)
+	{
+		if (stat(path, &statbuf) != 0)
+			break;
+
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(10000L);
+	}
+
 	if (stat(path, &statbuf) == 0)
 		PG_RETURN_BOOL(false);
 	if (errno != ENOENT)
