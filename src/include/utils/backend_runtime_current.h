@@ -127,8 +127,12 @@ typedef struct PgRuntimeCurrentBridge
 #include "utils/backend_runtime_hot_cells.def"
 #undef PG_RUNTIME_HOT_CELL
 
+/*
+ * The bucket members are pasted names, so the CurrentPg*RuntimeState aliases
+ * defined below cannot expand inside a member access.
+ */
 #define PG_RUNTIME_HOT_BUCKET(variable, type, owner, field) \
-	type	   *variable;
+	type	   *variable##Slot;
 #include "utils/backend_runtime_hot_buckets.def"
 #undef PG_RUNTIME_HOT_BUCKET
 
@@ -223,7 +227,7 @@ variable##Maybe(void) \
 { \
 	type	   *bucket; \
  \
-	bucket = PgRuntimeCurrentBridgeState.variable; \
+	bucket = PgRuntimeCurrentBridgeState.variable##Slot; \
 	if (likely(bucket != NULL)) \
 		return bucket; \
  \
@@ -232,7 +236,6 @@ variable##Maybe(void) \
 #include "utils/backend_runtime_hot_buckets.def"
 #undef PG_RUNTIME_HOT_BUCKET
 
-#ifndef BACKEND_RUNTIME_CURRENT_NO_BUCKET_ALIASES
 #define CurrentPgBackendExitRuntimeState \
 	(CurrentPgBackendExitRuntimeStateMaybe())
 #define CurrentPgBackendCoreRuntimeState \
@@ -477,6 +480,5 @@ variable##Maybe(void) \
 	(CurrentPgExecutionValgrindRuntimeStateMaybe())
 #define CurrentPgExecutionSnapBuildRuntimeState \
 	(CurrentPgExecutionSnapBuildRuntimeStateMaybe())
-#endif
 
 #endif							/* BACKEND_RUNTIME_CURRENT_H */

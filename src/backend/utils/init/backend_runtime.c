@@ -13,7 +13,6 @@
  *
  *-------------------------------------------------------------------------
  */
-#define BACKEND_RUNTIME_CURRENT_NO_BUCKET_ALIASES
 #define BACKEND_RUNTIME_NO_INLINE_BUCKET_ACCESSORS
 #include "postgres.h"
 
@@ -143,7 +142,7 @@ PgRuntimeClearHotBucketPointers(void)
 {
 #define PG_RUNTIME_HOT_BUCKET(variable, type, owner, field) \
 	do { \
-		PgRuntimeCurrentBridgeState.variable = NULL; \
+		PgRuntimeCurrentBridgeState.variable##Slot = NULL; \
 	} while (0);
 #include "utils/backend_runtime_hot_buckets.def"
 #undef PG_RUNTIME_HOT_BUCKET
@@ -204,7 +203,7 @@ PgRuntimeInstallHotBucketPointers(PgBackend *backend, PgSession *session,
 	do { \
 		type	   *bucket = (owner != NULL) ? &owner->field : NULL; \
  \
-		PgRuntimeCurrentBridgeState.variable = bucket; \
+		PgRuntimeCurrentBridgeState.variable##Slot = bucket; \
 	} while (0);
 #include "utils/backend_runtime_hot_buckets.def"
 #undef PG_RUNTIME_HOT_BUCKET
