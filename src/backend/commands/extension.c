@@ -401,20 +401,14 @@ ext_sibling_callback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 	}
 }
 
+/*
+ * Forget the sibling cache at backend reset.  The entries live in
+ * CacheMemoryContext, which the session reset deletes first, so freeing them
+ * here would touch freed memory.
+ */
 void
 ResetExtensionSiblingCache(void)
 {
-	ExtensionSiblingCache *cache_entry;
-
-	cache_entry = ext_sibling_list;
-	while (cache_entry != NULL)
-	{
-		ExtensionSiblingCache *next = cache_entry->next;
-
-		pfree(cache_entry);
-		cache_entry = next;
-	}
-
 	ext_sibling_list = NULL;
 }
 
