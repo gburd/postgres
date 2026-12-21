@@ -26,7 +26,6 @@ PG_MODULE_MAGIC_EXT(
 					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
-#define BASEBACKUP_TO_SHELL_SESSION_STATE_KEY "basebackup_to_shell.session"
 #define BASEBACKUP_TO_SHELL_RUNTIME_STATE_KEY "basebackup_to_shell.runtime"
 
 typedef struct bbsink_shell
@@ -47,15 +46,17 @@ typedef struct bbsink_shell
 	FILE	   *pipe;
 } bbsink_shell;
 
-typedef struct BasebackupToShellSessionState
-{
-	char	   *command;
-	char	   *required_role;
-} BasebackupToShellSessionState;
-
+/*
+ * Both GUCs are PGC_SIGHUP, so their values are server-wide: they live in
+ * runtime state, which the postmaster's _PG_init binds the GUCs to and every
+ * threaded session shares.  A session copy would leave each threaded session
+ * reading its own never-assigned cell.
+ */
 typedef struct BasebackupToShellRuntimeState
 {
 	bool		target_registered;
+	char	   *command;
+	char	   *required_role;
 } BasebackupToShellRuntimeState;
 
 static void *shell_check_detail(char *target, char *target_detail);
@@ -81,16 +82,6 @@ static const bbsink_ops bbsink_shell_ops = {
 	.cleanup = bbsink_forward_cleanup
 };
 
-static BasebackupToShellSessionState *
-basebackup_to_shell_session_state(void)
-{
-	return (BasebackupToShellSessionState *)
-		PgSessionEnsureExtensionPrivateState(
-			BASEBACKUP_TO_SHELL_SESSION_STATE_KEY,
-			sizeof(BasebackupToShellSessionState),
-			NULL);
-}
-
 static BasebackupToShellRuntimeState *
 basebackup_to_shell_runtime_state(void)
 {
@@ -102,9 +93,9 @@ basebackup_to_shell_runtime_state(void)
 }
 
 #define basebackup_to_shell_command \
-	(basebackup_to_shell_session_state()->command)
+	(basebackup_to_shell_runtime_state()->command)
 #define basebackup_to_shell_required_role \
-	(basebackup_to_shell_session_state()->required_role)
+	(basebackup_to_shell_runtime_state()->required_role)
 #define shell_target_registered \
 	(basebackup_to_shell_runtime_state()->target_registered)
 
