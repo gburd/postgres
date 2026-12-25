@@ -23,7 +23,10 @@ RETURNS text
 AS 'test_ext_backend_model', 'test_ext_backend_model_expect_set_error'
 LANGUAGE C STRICT;
 
-SELECT test_ext_backend_model_get();
+-- The starting model follows multithreaded.
+SELECT test_ext_backend_model_get() =
+  CASE WHEN current_setting('multithreaded')::bool THEN 'thread-safe' ELSE 'process' END
+  AS model_follows_multithreaded;
 SELECT test_ext_backend_model_expect_load_error('test_ext_bad_backend_model',
 											   'invalid backend model');
 SELECT test_ext_backend_model_expect_load_error('test_ext_short_magic',
