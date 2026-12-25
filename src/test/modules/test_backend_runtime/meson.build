@@ -94,6 +94,7 @@ tests += {
       't/032_promote_while_paused.pl',
       't/033_shell_commands.pl',
       't/034_database_locale.pl',
+      't/035_contention_yield.pl',
     ],
   },
 }

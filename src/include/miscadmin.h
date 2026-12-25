@@ -111,6 +111,9 @@ typedef struct PgBackendPendingInterruptState
 	volatile sig_atomic_t wakeup_stop_pending;
 	volatile sig_atomic_t autovac_launcher_pending;
 	volatile sig_atomic_t checkpointer_shutdown_xlog_pending;
+	volatile sig_atomic_t contention_yield_pending;
+	/* failed conditional lock attempts since the last contention yield */
+	int			conditional_lock_failures;
 } PgBackendPendingInterruptState;
 
 extern PgBackendPendingInterruptState *PgCurrentPendingInterruptStateRef(void);
@@ -160,6 +163,8 @@ PgCurrentPendingInterruptStateRefFast(void)
 	(PgCurrentPendingInterruptStateRefFast()->autovac_launcher_pending)
 #define CheckpointerShutdownXLOGPending \
 	(PgCurrentPendingInterruptStateRefFast()->checkpointer_shutdown_xlog_pending)
+#define ContentionYieldPending \
+	(PgCurrentPendingInterruptStateRefFast()->contention_yield_pending)
 
 #ifndef PgCurrentCheckClientConnectionPendingRef
 extern volatile sig_atomic_t *PgCurrentCheckClientConnectionPendingRef(void);
@@ -209,6 +214,7 @@ extern volatile uint32 *PgCurrentCritSectionCountRef(void);
 
 /* in tcop/postgres.c */
 extern void ProcessInterrupts(void);
+extern void NoteConditionalLockFailure(void);
 extern bool PgCurrentBackendHasPendingInterrupts(void);
 extern bool ProcSignalBackendInterruptsPending(void);
 extern void *PgCurrentBackendInterruptMaskRef(void);

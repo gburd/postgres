@@ -3606,6 +3606,40 @@ ProcessRecoveryConflictInterrupts(void)
 }
 
 /*
+ * Every this many failed conditional lock attempts, a threaded backend
+ * yields at its next CHECK_FOR_INTERRUPTS().  Code that retries a
+ * conditional lock (an SP-GiST insertion, for one) never waits, so a fiber
+ * retrying that way never gives its carrier loop back; if the lock holder is
+ * a fiber on the same loop, it never runs again to release the lock.  A
+ * process backend leaves that to the kernel scheduler.
+ */
+#define CONDITIONAL_LOCK_FAILURES_BEFORE_YIELD 64
+
+/*
+ * Record a failed conditional lock attempt.  The caller may still hold other
+ * locks, so this only asks for the yield.  ProcessInterrupts() performs it,
+ * and does nothing while interrupts are held off, which they are while any
+ * LWLock or buffer content lock is held.
+ */
+void
+NoteConditionalLockFailure(void)
+{
+	PgBackendPendingInterruptState *pending;
+
+	if (!PgRuntimeIsThreadBacked(CurrentPgRuntime) || CurrentPgBackend == NULL)
+		return;
+
+	pending = &CurrentPgBackend->pending_interrupts;
+	if (++pending->conditional_lock_failures <
+		CONDITIONAL_LOCK_FAILURES_BEFORE_YIELD)
+		return;
+
+	pending->conditional_lock_failures = 0;
+	pending->contention_yield_pending = true;
+	pending->interrupt_pending = true;
+}
+
+/*
  * ProcessInterrupts: out-of-line portion of CHECK_FOR_INTERRUPTS() macro
  *
  * If an interrupt condition is pending, and it's safe to service it,
@@ -3885,6 +3919,18 @@ ProcessInterrupts(void)
 
 	if (RepackMessagePending)
 		ProcessRepackMessages();
+
+	/*
+	 * A threaded backend that keeps failing to get a conditional lock parks
+	 * briefly, so that the other fibers on its carrier loop, perhaps the lock
+	 * holder, get to run and the loop gets to reap their I/O completions.
+	 * See NoteConditionalLockFailure().
+	 */
+	if (ContentionYieldPending)
+	{
+		ContentionYieldPending = false;
+		pg_usleep(1000L);
+	}
 }
 
 /*

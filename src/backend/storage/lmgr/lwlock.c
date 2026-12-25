@@ -1388,6 +1388,7 @@ LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
 	{
 		/* Failed to get lock, so release interrupt holdoff */
 		RESUME_INTERRUPTS();
+		NoteConditionalLockFailure();
 
 		LOG_LWDEBUG("LWLockConditionalAcquire", lock, "failed");
 		if (TRACE_POSTGRESQL_LWLOCK_CONDACQUIRE_FAIL_ENABLED())
