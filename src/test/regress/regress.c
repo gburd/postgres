@@ -42,6 +42,7 @@
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/postmaster.h"	/* for MAX_BACKENDS */
+#include "storage/procarray.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
@@ -608,6 +609,22 @@ wait_pid(PG_FUNCTION_ARGS)
 
 	if (!superuser())
 		elog(ERROR, "must be superuser to check PID liveness");
+
+	/*
+	 * Under multithreaded=on, pid is normally a threaded backend's id rather
+	 * than a process id, and kill() would probe whatever process happens to
+	 * have that number.  Wait for the backend's PGPROC instead, which for the
+	 * occasional process backend goes away just before its process does.
+	 */
+	if (multithreaded)
+	{
+		while (BackendSignalPidIsActive(pid))
+		{
+			CHECK_FOR_INTERRUPTS();
+			pg_usleep(50000);
+		}
+		PG_RETURN_VOID();
+	}
 
 	while (kill(pid, 0) == 0)
 	{
