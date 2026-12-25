@@ -862,6 +862,7 @@ static int	guc_custom_variable_count(void);
 static HTAB *ensure_guc_custom_hashtab(int nelem);
 static void InitializeGUCVariableStatePointers(void);
 static void InitializeGUCOptionsFromEnvironment(void);
+static bool GUCStringVariableIsProcessGlobal(const struct config_generic *record);
 static void InitializeOneGUCOption(struct config_generic *gconf);
 static void InitializeOneGUCOptionResetMetadata(struct config_generic *gconf);
 static const void *GUCOptionVariablePointer(struct config_generic *gconf);
@@ -2294,6 +2295,41 @@ guc_custom_variable_count(void)
 static PG_GLOBAL_RUNTIME struct config_generic **preload_custom_gucs = NULL;
 static PG_GLOBAL_RUNTIME int num_preload_custom_gucs = 0;
 static PG_GLOBAL_RUNTIME List *preload_reserved_prefixes = NIL;
+
+/*
+ * Does a string GUC's variable live in process-global storage that the
+ * postmaster's own GUC state maintains?  That holds for a built-in GUC whose
+ * variable has not been moved into the session, and for a custom GUC of a
+ * shared_preload_libraries module without a session accessor, whose
+ * SeedPreloadCustomGUCs() copy shares the postmaster's variable.
+ *
+ * Any other custom GUC, a placeholder included, was defined in this backend,
+ * whose definition already stored a boot value allocated in this session's
+ * GUC context.  NB: a module that is not preloaded may still back such a GUC
+ * with storage every session shares (a static, or runtime extension state);
+ * define_custom_variable() does not yet give those strings a lifetime beyond
+ * the defining session.
+ */
+static bool
+GUCStringVariableIsProcessGlobal(const struct config_generic *record)
+{
+	char	  **variable = GUC_VARIABLE_STRING(record);
+
+	if (PgCurrentOrEarlySessionOwnsPointer(variable))
+		return false;
+	if (GUCRecordIsCurrentSessionBuiltin(record))
+		return true;
+
+	for (int i = 0; i < num_preload_custom_gucs; i++)
+	{
+		const struct config_generic *tmpl = preload_custom_gucs[i];
+
+		if (tmpl->vartype == PGC_STRING && GUC_VARIABLE_STRING(tmpl) == variable)
+			return true;
+	}
+
+	return false;
+}
 
 /* Copy both list storage and strings; neither may borrow a session's lifetime. */
 static List *
@@ -5664,13 +5700,14 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 				 * That can happen when a backend replays another process's
 				 * non-default GUCs into its copied GUC table, or when it
 				 * rereads the config file on SIGHUP, which the postmaster
-				 * thread already applies to the shared values.  Ordinary SET
-				 * processing must still assign custom and extension GUCs.
+				 * thread already applies to the shared values.  Any other
+				 * string variable belongs to this session or to a module
+				 * loaded in this backend, and must be assigned.
 				 */
 				assign_variable =
 					!(GUCThreadedBackendReplayActive(is_reload) ||
 					  GUCThreadedBackendFileReload(source)) ||
-					PgCurrentOrEarlySessionOwnsPointer(GUC_VARIABLE_STRING(record));
+					!GUCStringVariableIsProcessGlobal(record);
 
 				if (value)
 				{
