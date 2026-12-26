@@ -1453,6 +1453,7 @@ typedef struct PgSessionPgStatState
 	bool		track_activities;
 	SessionEndType session_end_cause;
 	PgStat_Counter last_session_report_time;
+	bool		session_established;	/* pgstat_report_connect() has run */
 } PgSessionPgStatState;
 
 typedef struct PgSessionQueryIdState
@@ -2550,6 +2551,7 @@ extern int *PgCurrentPgStatFetchConsistencyRef(void);
 extern bool *PgCurrentPgStatTrackActivitiesRef(void);
 extern SessionEndType *PgCurrentPgStatSessionEndCauseRef(void);
 extern PgStat_Counter *PgCurrentPgStatLastSessionReportTimeRef(void);
+extern bool *PgCurrentPgStatSessionEstablishedRef(void);
 extern LocalPgBackendStatus **PgCurrentLocalBackendStatusTableRef(void);
 extern int *PgCurrentLocalNumBackendsRef(void);
 extern MemoryContext *PgCurrentBackendStatusSnapContextRef(void);

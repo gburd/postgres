@@ -58,6 +58,12 @@ PgCurrentPgStatLastSessionReportTimeRef(void)
 	return &PG_RUNTIME_FAST_INITIALIZED_BUCKET_ACCESSOR(CurrentPgSessionPgStatRuntimeState, PgCurrentSessionPgStatState)->last_session_report_time;
 }
 
+bool *
+PgCurrentPgStatSessionEstablishedRef(void)
+{
+	return &PG_RUNTIME_FAST_INITIALIZED_BUCKET_ACCESSOR(CurrentPgSessionPgStatRuntimeState, PgCurrentSessionPgStatState)->session_established;
+}
+
 LocalPgBackendStatus **
 PgCurrentLocalBackendStatusTableRef(void)
 {

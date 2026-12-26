@@ -354,7 +354,8 @@ static PG_THREAD_LOCAL PG_GLOBAL_SESSION PgSession early_session_fallback = {
 		.fetch_consistency = PGSTAT_FETCH_CONSISTENCY_CACHE,
 		.track_activities = true,
 		.session_end_cause = DISCONNECT_NORMAL,
-		.last_session_report_time = 0
+		.last_session_report_time = 0,
+		.session_established = false
 	},
 	.query_id = {
 		.initialized = true,
@@ -1062,6 +1063,7 @@ PgSessionInitializePgStatState(PgSessionPgStatState *pgstat)
 	pgstat->track_activities = true;
 	pgstat->session_end_cause = DISCONNECT_NORMAL;
 	pgstat->last_session_report_time = 0;
+	pgstat->session_established = false;
 }
 
 PG_RUNTIME_DEFINE_ADOPT_EARLY_INITIALIZED(PgSessionAdoptEarlyPgStatState,

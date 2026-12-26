@@ -27,8 +27,7 @@ static bool pgstat_should_report_connstat(void);
 
 
 #define pgLastSessionReportTime (*PgCurrentPgStatLastSessionReportTimeRef())
-
-static bool pgStatSessionEstablished = false;
+#define pgStatSessionEstablished (*PgCurrentPgStatSessionEstablishedRef())
 
 
 /*

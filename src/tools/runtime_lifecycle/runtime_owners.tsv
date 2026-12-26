@@ -20,6 +20,7 @@ pgstat_fetch_consistency	PgSession	pgstat	fetch_consistency	PgCurrentPgStatFetch
 pgstat_track_activities	PgSession	pgstat	track_activities	PgCurrentPgStatTrackActivitiesRef	src/backend/utils/activity/backend_runtime_pgstat.c	backend-status activity tracking GUC backing value
 pgStatSessionEndCause	PgSession	pgstat	session_end_cause	PgCurrentPgStatSessionEndCauseRef	src/backend/utils/activity/backend_runtime_pgstat.c	session-end cause reported through pgstat
 pgLastSessionReportTime	PgSession	pgstat	last_session_report_time	PgCurrentPgStatLastSessionReportTimeRef	src/backend/utils/activity/backend_runtime_pgstat.c	per-session last pgstat report timestamp
+pgStatSessionEstablished	PgSession	pgstat	session_established	PgCurrentPgStatSessionEstablishedRef	src/backend/utils/activity/backend_runtime_pgstat.c	whether pgstat_report_connect() has run in this session
 pgStatLocal	PgBackend	pgstat_pending	local	PgCurrentPgStatLocalState	src/backend/utils/activity/backend_runtime_pgstat.c	backend-local cumulative statistics anchor
 pgStatSnapshotContext	PgBackend	pgstat_pending	local	PgCurrentPgStatLocalState	src/backend/utils/activity/backend_runtime_pgstat.c	backend-local cumulative statistics snapshot hash context stored in pgStatLocal.snapshot.context and deleted on pgstat clear/closed-backend reset
 pgStatFixedSnapshotContext	PgBackend	pgstat_pending	fixed_snapshot_context	PgCurrentPgStatFixedSnapshotContextRef	src/backend/utils/activity/backend_runtime_pgstat.c	backend-owned context for fixed custom pgstat snapshot payloads allocated during pgstat_initialize()

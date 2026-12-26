@@ -1092,6 +1092,9 @@
 #define PgCurrentPgStatSessionEndCauseRef() \
 	PG_RUNTIME_CURRENT_INITIALIZED_FIELD_REF(CurrentPgSessionPgStatRuntimeState, PgCurrentPgStatSessionEndCauseRef, \
 									 session_end_cause)
+#define PgCurrentPgStatSessionEstablishedRef() \
+	PG_RUNTIME_CURRENT_INITIALIZED_FIELD_REF(CurrentPgSessionPgStatRuntimeState, PgCurrentPgStatSessionEstablishedRef, \
+									 session_established)
 #define PgCurrentPgStatSharedRefAgeRef() \
 	PG_RUNTIME_CURRENT_FIELD_REF(CurrentPgBackendPgStatPendingRuntimeState, PgCurrentPgStatSharedRefAgeRef, \
 									 shared_ref_age)

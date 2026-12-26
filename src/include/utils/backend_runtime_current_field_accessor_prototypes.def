@@ -374,6 +374,7 @@ extern WalUsage * PgCurrentPgStatPrevBackendWalUsageRef(void);
 extern WalUsage * PgCurrentPgStatPrevWalUsageRef(void);
 extern bool * PgCurrentPgStatReportFixedRef(void);
 extern SessionEndType * PgCurrentPgStatSessionEndCauseRef(void);
+extern bool * PgCurrentPgStatSessionEstablishedRef(void);
 extern int * PgCurrentPgStatSharedRefAgeRef(void);
 extern MemoryContext * PgCurrentPgStatSharedRefContextRef(void);
 extern instr_time * PgCurrentPgStatTotalFuncTimeRef(void);
