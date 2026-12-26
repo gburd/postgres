@@ -375,8 +375,15 @@ PostmasterChildSignalPid(const PMChild *pmchild)
 	if (!PostmasterChildHasLogicalBackendPublication(pmchild))
 		return pmchild->pid;
 
+	/*
+	 * A fiber that has stopped publishing itself keeps its id in
+	 * thread_exit_logical_signal_pid, which the postmaster still needs while
+	 * it cleans up after the child.
+	 */
 	PMChildLogicalBackendLock();
 	signal_pid = pmchild->logical_signal_pid;
+	if (signal_pid == 0)
+		signal_pid = pmchild->thread_exit_logical_signal_pid;
 	PMChildLogicalBackendUnlock();
 	return signal_pid;
 }
@@ -419,6 +426,8 @@ PostmasterChildUnpublishLogicalBackend(PMChild *pmchild)
 	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
 
 	PMChildLogicalBackendLock();
+	if (pmchild->logical_signal_pid != 0)
+		pmchild->thread_exit_logical_signal_pid = pmchild->logical_signal_pid;
 	pmchild->logical_backend = NULL;
 	pmchild->logical_signal_pid = 0;
 	PMChildLogicalBackendUnlock();
@@ -521,13 +530,10 @@ PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
 	 * visible, so later postmaster signal routing cannot race with teardown.
 	 */
 	PMChildLogicalBackendLock();
-	if (pmchild->logical_backend != NULL || pmchild->logical_signal_pid != 0)
-	{
-		pmchild->thread_exit_logical_signal_pid =
-			pmchild->logical_signal_pid;
-		pmchild->logical_backend = NULL;
-		pmchild->logical_signal_pid = 0;
-	}
+	if (pmchild->logical_signal_pid != 0)
+		pmchild->thread_exit_logical_signal_pid = pmchild->logical_signal_pid;
+	pmchild->logical_backend = NULL;
+	pmchild->logical_signal_pid = 0;
 	pmchild->thread_exitstatus = exitstatus;
 	pmchild->thread_exit_top_memory_allocated = top_memory_allocated;
 	pmchild->thread_exit_top_memory_reclaimed = top_memory_reclaimed;
