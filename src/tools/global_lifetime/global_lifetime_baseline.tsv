@@ -1,1 +1,2 @@
 # file	sha1	names	declaration
+src/backend/snowball/libstemmer/snowball_runtime.c	18490ee0858bf398105d4b0688c89c7e7ff8c25d	grouping_seen	static char grouping_seen[255];
