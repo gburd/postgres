@@ -184,6 +184,7 @@ extern void PostmasterChildPublishLogicalStartupComplete(PMChild *pmchild,
 extern bool PostmasterChildHasStartupComplete(PMChild *pmchild);
 extern void PostmasterChildPublishFiberExit(PMChild *pmchild,
 											int exitstatus,
+											pid_t exit_signal_pid,
 											Size top_memory_allocated,
 											Size top_memory_reclaimed,
 											struct Latch *postmaster_latch);

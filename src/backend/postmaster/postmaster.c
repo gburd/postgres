@@ -444,7 +444,7 @@ static void process_pm_shutdown_request(void);
 static void dummy_handler(SIGNAL_ARGS);
 static void process_pm_thread_startup_complete(void);
 static void process_pm_fiber_exit(void);
-static void CleanupBackend(PMChild *bp, int exitstatus);
+static void CleanupBackend(PMChild *bp, int exitstatus, pid_t exit_pid);
 static bool cleanup_archiver_child(PMChild *child, int exitstatus);
 static bool cleanup_autovac_launcher_child(PMChild *child, int exitstatus);
 static bool cleanup_bgwriter_child(PMChild *child, int exitstatus,
@@ -2829,7 +2829,7 @@ process_pm_child_exit(void)
 		pmchild = FindPostmasterChildByPid(pid);
 		if (pmchild)
 		{
-			CleanupBackend(pmchild, exitstatus);
+			CleanupBackend(pmchild, exitstatus, pid);
 		}
 
 		/*
@@ -2865,7 +2865,7 @@ process_pm_child_exit(void)
  * PM_WAIT_DEAD_END.
  */
 static void
-reap_aux_or_backend_child(PMChild *pmchild, int exitstatus)
+reap_aux_or_backend_child(PMChild *pmchild, int exitstatus, pid_t exit_pid)
 {
 	switch (pmchild->bkend_type)
 	{
@@ -2900,7 +2900,7 @@ reap_aux_or_backend_child(PMChild *pmchild, int exitstatus)
 			(void) cleanup_wal_summarizer_child(pmchild, exitstatus);
 			return;
 		default:
-			CleanupBackend(pmchild, exitstatus);
+			CleanupBackend(pmchild, exitstatus, exit_pid);
 			return;
 	}
 }
@@ -2939,7 +2939,7 @@ process_pm_fiber_exit(void)
 					(errmsg_internal("fiber backend %d reclaimed %zu bytes from TopMemoryContext at exit",
 									 (int) signal_pid, top_memory_reclaimed)));
 
-		reap_aux_or_backend_child(pmchild, exitstatus);
+		reap_aux_or_backend_child(pmchild, exitstatus, signal_pid);
 		reaped = true;
 	}
 
@@ -2972,11 +2972,14 @@ process_pm_thread_startup_complete(void)
  * CleanupBackend -- cleanup after terminated backend or background worker.
  *
  * Remove all local state associated with the child process and release its
- * PMChild slot.
+ * PMChild slot.  exit_pid is the child's process id, or for a fiber the
+ * signal id it published with its exit; by now the fiber no longer answers
+ * to that id through PostmasterChildSignalPid().
  */
 static void
 CleanupBackend(PMChild *bp,
-			   int exitstatus)	/* child's exit status. */
+			   int exitstatus,	/* child's exit status. */
+			   pid_t exit_pid)
 {
 	char		namebuf[MAXPGPATH];
 	const char *procname;
@@ -3029,7 +3032,7 @@ CleanupBackend(PMChild *bp,
 	 * If the process attached to shared memory, this also checks that it
 	 * detached cleanly.
 	 */
-	bp_pid = PostmasterChildSignalPid(bp);
+	bp_pid = exit_pid;
 	bp_bgworker_notify = bp->bgworker_notify;
 	bp_bkend_type = bp->bkend_type;
 	rw = bp->rw;
@@ -4243,11 +4246,15 @@ BackendStartup(ClientSocket *client_sock)
 		return STATUS_ERROR;
 	}
 
-	/* in parent, successful fork */
+	/*
+	 * In parent, successful fork.  Report the id the backend is known by,
+	 * which for a fiber is its signal id rather than a process id.
+	 */
 	ereport(DEBUG2,
 			(errmsg_internal("forked new %s, pid=%d socket=%d",
 							 GetBackendTypeDesc(bn->bkend_type),
-							 (int) bn->pid, (int) client_sock->sock)));
+							 (int) PostmasterChildSignalPid(bn),
+							 (int) client_sock->sock)));
 
 	/*
 	 * Everything's been successful, it's safe to add this backend to our list

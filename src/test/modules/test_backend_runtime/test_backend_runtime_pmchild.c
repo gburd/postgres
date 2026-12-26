@@ -131,7 +131,7 @@ test_pmchild_fiber_backend_reset_api(PG_FUNCTION_ARGS)
 
 	PostmasterChildPublishLogicalBackend(&fake_pmchild, &fake_backend);
 	PostmasterChildPublishLogicalStartupComplete(&fake_pmchild, &fake_latch);
-	PostmasterChildPublishFiberExit(&fake_pmchild, 17, 8192, 32768,
+	PostmasterChildPublishFiberExit(&fake_pmchild, 17, 0, 8192, 32768,
 									&fake_latch);
 	ok = ok && PostmasterChildHasStartupComplete(&fake_pmchild);
 	ok = ok && PostmasterChildHasExitedFiber(&fake_pmchild, &exitstatus,
@@ -204,7 +204,7 @@ test_pmchild_fiber_backend_signal_api(PG_FUNCTION_ARGS)
 											  &top_memory_reclaimed,
 											  &exit_signal_pid);
 
-	PostmasterChildPublishFiberExit(&fake_pmchild, 19, 4096, 8192,
+	PostmasterChildPublishFiberExit(&fake_pmchild, 19, 0, 4096, 8192,
 									&fake_latch);
 	ok = ok && PostmasterChildSignalPid(&fake_pmchild) == 0;
 	ok = ok && PostmasterChildHasExitedFiber(&fake_pmchild,
@@ -233,6 +233,18 @@ test_pmchild_fiber_backend_signal_api(PG_FUNCTION_ARGS)
 	ok = ok && !PostmasterChildRaiseThreadInterrupt(&fake_pmchild,
 													PG_BACKEND_INTERRUPT_QUERY_CANCEL);
 	ok = ok && !PostmasterChildWakeThreadBackend(&fake_pmchild);
+
+	/* An unpublished fiber reports the exit id it passes. */
+	PostmasterChildPublishFiberExit(&fake_pmchild, 21, 23456, 0, 0,
+									&fake_latch);
+	ok = ok && PostmasterChildSignalPid(&fake_pmchild) == 0;
+	ok = ok && PostmasterChildHasExitedFiber(&fake_pmchild,
+											 &exitstatus,
+											 &top_memory_allocated,
+											 &top_memory_reclaimed,
+											 &exit_signal_pid);
+	ok = ok && exitstatus == 21;
+	ok = ok && exit_signal_pid == 23456;
 
 	if (!ok)
 		elog(ERROR, "PMChild fiber backend signal API failed");
@@ -322,7 +334,7 @@ test_pmchild_fiber_backend_publication_race(PG_FUNCTION_ARGS)
 					pg_usleep(100L);
 			}
 			PostmasterChildUnpublishLogicalBackend(&fake_pmchild);
-			PostmasterChildPublishFiberExit(&fake_pmchild, i,
+			PostmasterChildPublishFiberExit(&fake_pmchild, i, 0,
 											(Size) i * 16,
 											(Size) i * 32, &fake_latch);
 			ok = ok && PostmasterChildHasExitedFiber(&fake_pmchild,

@@ -69,6 +69,7 @@ static void PMChildLogicalBackendUnlock(void);
 static void PMChildResetLogicalPublicationState(PMChild *pmchild,
 												pid_t logical_signal_pid);
 static void PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
+									   pid_t exit_signal_pid,
 									   Size top_memory_allocated,
 									   Size top_memory_reclaimed,
 									   Latch *postmaster_latch);
@@ -508,6 +509,7 @@ PostmasterChildHasStartupComplete(PMChild *pmchild)
 
 static void
 PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
+						   pid_t exit_signal_pid,
 						   Size top_memory_allocated,
 						   Size top_memory_reclaimed,
 						   Latch *postmaster_latch)
@@ -519,6 +521,11 @@ PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
 	 * the postmaster.  Clear the volatile logical-backend pointer under the
 	 * same lock used by signal/wakeup delivery before making the exited flag
 	 * visible, so later postmaster signal routing cannot race with teardown.
+	 *
+	 * A backend that is still published reports the id it is published
+	 * under.  One that has already stopped publishing itself, as an exiting
+	 * fiber does, passes the id it had in exit_signal_pid, or 0 if it never
+	 * had one.
 	 */
 	PMChildLogicalBackendLock();
 	if (pmchild->logical_backend != NULL || pmchild->logical_signal_pid != 0)
@@ -528,6 +535,8 @@ PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
 		pmchild->logical_backend = NULL;
 		pmchild->logical_signal_pid = 0;
 	}
+	else
+		pmchild->thread_exit_logical_signal_pid = exit_signal_pid;
 	pmchild->thread_exitstatus = exitstatus;
 	pmchild->thread_exit_top_memory_allocated = top_memory_allocated;
 	pmchild->thread_exit_top_memory_reclaimed = top_memory_reclaimed;
@@ -544,14 +553,16 @@ PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
 
 void
 PostmasterChildPublishFiberExit(PMChild *pmchild, int exitstatus,
+								pid_t exit_signal_pid,
 								Size top_memory_allocated,
 								Size top_memory_reclaimed,
 								Latch *postmaster_latch)
 {
 	Assert(PostmasterChildIsFiber(pmchild));
 
-	PostmasterChildPublishExit(pmchild, exitstatus, top_memory_allocated,
-							   top_memory_reclaimed, postmaster_latch);
+	PostmasterChildPublishExit(pmchild, exitstatus, exit_signal_pid,
+							   top_memory_allocated, top_memory_reclaimed,
+							   postmaster_latch);
 }
 
 static bool

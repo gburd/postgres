@@ -1287,7 +1287,7 @@ ReapOrphanedThreadedWorker(BackendType child_type, int min_age_ms)
 								 pmchild->child_slot)));
 		pmchild->carrier_orphan_start = NULL;
 		PostmasterChildUnpublishLogicalBackend(pmchild);
-		PostmasterChildPublishFiberExit(pmchild, 0, 0, 0,
+		PostmasterChildPublishFiberExit(pmchild, 0, 0, 0, 0,
 										thread_start->publication.postmaster_latch);
 		return true;
 	}
@@ -1320,6 +1320,7 @@ backend_thread_finish(int code)
 	PgBackendExitState *exit_state;
 	MemoryContext retained_top_context;
 	int			exitstatus;
+	pid_t		exit_signal_pid;
 	Size		top_memory_allocated = 0;
 	Size		top_memory_accounted = 0;
 	Size		top_memory_reclaimed = 0;
@@ -1364,8 +1365,11 @@ backend_thread_finish(int code)
 	 * keeps later signal routing from observing a backend pointer after the
 	 * carrier has committed to teardown.  Retained TopMemoryContext accounting
 	 * is kept as a postmaster-side regression probe; normal thread teardown
-	 * must delete the saved root before publishing PMChild exit.
+	 * must delete the saved root before publishing PMChild exit.  Remember the
+	 * backend's signal id first: the postmaster reports and cleans up after
+	 * the child under that id.
 	 */
+	exit_signal_pid = PostmasterChildSignalPid(thread_start->publication.pmchild);
 	PostmasterChildUnpublishLogicalBackend(thread_start->publication.pmchild);
 	if (retained_top_context != NULL)
 	{
@@ -1389,7 +1393,7 @@ backend_thread_finish(int code)
 		top_memory_allocated = 0;
 	}
 	PostmasterChildPublishFiberExit(thread_start->publication.pmchild,
-									exitstatus,
+									exitstatus, exit_signal_pid,
 									top_memory_allocated,
 									top_memory_reclaimed,
 									thread_start->publication.postmaster_latch);
