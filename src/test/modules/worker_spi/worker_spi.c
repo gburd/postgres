@@ -52,11 +52,37 @@ PG_FUNCTION_INFO_V1(worker_spi_launch);
 
 pg_noreturn PGDLLEXPORT void worker_spi_main(Datum main_arg);
 
-/* GUC variables */
-static int	worker_spi_naptime = 10;
+/*
+ * GUC variables.  naptime, database, and role live in session state, because
+ * a threaded session that loads this library runs _PG_init() again and
+ * defines them again; each session (a background worker included) then gets
+ * its own copy, set from the config file, as each process does in process
+ * mode.  total_workers is only defined and read while the postmaster loads
+ * shared_preload_libraries, so a plain static does.
+ */
+#define WORKER_SPI_SESSION_STATE_KEY "worker_spi.session"
+
+typedef struct WorkerSpiSessionState
+{
+	int			naptime;
+	char	   *database;
+	char	   *role;
+} WorkerSpiSessionState;
+
+static WorkerSpiSessionState *
+worker_spi_session_state(void)
+{
+	return (WorkerSpiSessionState *)
+		PgSessionEnsureExtensionPrivateState(WORKER_SPI_SESSION_STATE_KEY,
+											 sizeof(WorkerSpiSessionState),
+											 NULL);
+}
+
+#define worker_spi_naptime (worker_spi_session_state()->naptime)
+#define worker_spi_database (worker_spi_session_state()->database)
+#define worker_spi_role (worker_spi_session_state()->role)
+
 static int	worker_spi_total_workers = 2;
-static char *worker_spi_database = NULL;
-static char *worker_spi_role = NULL;
 
 /*
  * Value cached after lookup in the shared custom wait-event registry.  This is
@@ -76,6 +102,25 @@ worker_spi_threaded_runtime(void)
 {
 	return CurrentPgRuntime != NULL &&
 		CurrentPgRuntime->kind == PG_RUNTIME_THREAD_PER_SESSION;
+}
+
+/* Per-session value cells, for RegisterCustomGUCSessionAccessor*(). */
+static int *
+worker_spi_naptime_ref(void)
+{
+	return &worker_spi_naptime;
+}
+
+static char **
+worker_spi_database_ref(void)
+{
+	return &worker_spi_database;
+}
+
+static char **
+worker_spi_role_ref(void)
+{
+	return &worker_spi_role;
 }
 
 /*
@@ -363,6 +408,18 @@ _PG_init(void)
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+
+	/*
+	 * When preloaded, point each threaded session's copy of these GUCs at its
+	 * own cell.  The accessors can be registered only during preload, and in
+	 * process mode they are no-ops.
+	 */
+	RegisterCustomGUCSessionAccessorInt("worker_spi.naptime",
+										worker_spi_naptime_ref);
+	RegisterCustomGUCSessionAccessorString("worker_spi.database",
+										   worker_spi_database_ref);
+	RegisterCustomGUCSessionAccessorString("worker_spi.role",
+										   worker_spi_role_ref);
 
 	DefineCustomIntVariable("worker_spi.total_workers",
 							"Number of workers.",
