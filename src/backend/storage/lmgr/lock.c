@@ -3104,7 +3104,8 @@ FastPathGetRelationLockEntry(LOCALLOCK *locallock)
 VirtualTransactionId *
 GetLockConflicts(const LOCKTAG *locktag, LOCKMODE lockmode, int *countp)
 {
-	static VirtualTransactionId *vxids;
+	static VirtualTransactionId *standby_vxids;
+	VirtualTransactionId *vxids;
 	LOCKMETHODID lockmethodid = locktag->locktag_lockmethodid;
 	LockMethod	lockMethodTable;
 	LOCK	   *lock;
@@ -3126,14 +3127,21 @@ GetLockConflicts(const LOCKTAG *locktag, LOCKMODE lockmode, int *countp)
 	 * Allocate memory to store results, and fill with InvalidVXID.  We only
 	 * need enough space for MaxBackends + max_prepared_xacts + a terminator.
 	 * InHotStandby allocate once in TopMemoryContext.
+	 *
+	 * Only the startup process takes the InHotStandby path, so only it uses
+	 * the static.  Every other caller must keep its array in a local: a
+	 * threaded backend can wait for an LWLock below, and another backend
+	 * thread running this function meanwhile would replace a shared pointer,
+	 * leaving both callers to return, and later free, the same array.
 	 */
 	if (InHotStandby)
 	{
-		if (vxids == NULL)
-			vxids = (VirtualTransactionId *)
+		if (standby_vxids == NULL)
+			standby_vxids = (VirtualTransactionId *)
 				MemoryContextAlloc(TopMemoryContext,
 								   sizeof(VirtualTransactionId) *
 								   (MaxBackends + max_prepared_xacts + 1));
+		vxids = standby_vxids;
 	}
 	else
 		vxids = palloc0_array(VirtualTransactionId, (MaxBackends + max_prepared_xacts + 1));
