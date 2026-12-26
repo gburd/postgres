@@ -180,12 +180,17 @@ pgsa_advisor(PlannerGlobal *glob, Query *parse,
 	pgsa_entry_key key;
 	pgsa_entry *entry;
 	char	   *advice_string;
+	char	   *stash_name;
 	uint64		stash_id;
 
 	/*
-	 * Exit quickly if the stash name is empty or there's no query ID.
+	 * Exit quickly if the stash name is empty or there's no query ID.  The
+	 * stash name is NULL in a threaded session that has not loaded this
+	 * module: every session shares pg_plan_advice's advisor list, so this
+	 * hook also runs where _PG_init() has not yet defined the GUC.
 	 */
-	if (pg_stash_advice_stash_name[0] == '\0' || parse->queryId == 0)
+	stash_name = pg_stash_advice_stash_name;
+	if (stash_name == NULL || stash_name[0] == '\0' || parse->queryId == 0)
 		return NULL;
 
 	/* Attach to dynamic shared memory if not already done. */

@@ -236,10 +236,20 @@ _PG_init(void)
 MemoryContext
 pg_plan_advice_get_mcxt(void)
 {
-	return PgRuntimeGetOwnedMemoryContextWithSizes(
-		PgCurrentPgPlanAdviceContextRef(),
-		"pg_plan_advice",
-		ALLOCSET_DEFAULT_SIZES);
+	MemoryContext *context = PgCurrentPgPlanAdviceContextRef();
+
+	/*
+	 * The context holds the advisor hook list, which every threaded session
+	 * shares, so it must outlive the session that happens to create it.  Make
+	 * it a child of the runtime's extension context rather than of the
+	 * calling backend's TopMemoryContext.
+	 */
+	if (*context == NULL)
+		*context = AllocSetContextCreate(PgCurrentRuntimeExtensionModuleMemoryContext(),
+										 "pg_plan_advice",
+										 ALLOCSET_DEFAULT_SIZES);
+
+	return *context;
 }
 
 /*
@@ -297,6 +307,14 @@ void
 pg_plan_advice_add_advisor(pg_plan_advice_advisor_hook hook)
 {
 	MemoryContext oldcontext;
+
+	/*
+	 * A module that is not preloaded has its _PG_init() run again in each
+	 * threaded session that loads it, while every session shares this list.
+	 * Add each advisor only once.
+	 */
+	if (list_member_ptr(advisor_hook_list, hook))
+		return;
 
 	oldcontext = MemoryContextSwitchTo(pg_plan_advice_get_mcxt());
 	advisor_hook_list = lappend(advisor_hook_list, hook);
