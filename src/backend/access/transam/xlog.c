@@ -5095,6 +5095,19 @@ SetLocalDataChecksumState(uint32 data_checksum_version)
 }
 
 /*
+ * GetLocalDataChecksumState
+ *
+ * Return this backend's cached data checksum state.  NB: data_checksums is
+ * not a substitute.  Threaded backends share that variable, so it shows
+ * the state of whichever backend last called SetLocalDataChecksumState().
+ */
+uint32
+GetLocalDataChecksumState(void)
+{
+	return LocalDataChecksumState;
+}
+
+/*
  * CheckReplayedDataChecksumState
  *		Cross-check the data checksum state carried by a replayed checkpoint
  *		record against the state of this node.
