@@ -98,6 +98,15 @@ SKIP:
 	test_checksum_state($node, 'off');
 }
 
+# The rest signals the launcher with SIGINT through the pid it reports, which
+# is not a process id on a multithreaded server.
+if (!$node->backends_are_processes)
+{
+	$node->stop;
+	done_testing();
+	exit 0;
+}
+
 # Test interrupting the processing with SIGINT to make sure the launcher and
 # worker are cancelled.  Create a barrier for checksum enablement to block on
 # using the same technique as earlier with a temporary table.

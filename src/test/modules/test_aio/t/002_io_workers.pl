@@ -21,6 +21,14 @@ io_max_workers=32
 
 $node->start();
 
+# A multithreaded server runs io_method=worker as its in-fiber xtc method, so
+# it has no I/O worker processes to count or signal.
+if (!$node->backends_are_processes)
+{
+	$node->stop();
+	plan skip_all => 'I/O worker processes do not exist on a multithreaded server';
+}
+
 # Test changing the number of I/O worker processes while also evaluating the
 # handling of their termination.
 test_number_of_io_workers_dynamic($node);
