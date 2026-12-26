@@ -508,7 +508,7 @@ bool
 AbsorbDataChecksumsBarrier(ProcSignalBarrierType barrier)
 {
 	uint32		target_state;
-	int			current = data_checksums;
+	int			current = GetLocalDataChecksumState();
 	bool		found = false;
 
 	/*
@@ -1011,7 +1011,7 @@ ProcessDatabase(DataChecksumsWorkerDatabase *db)
 	snprintf(bgw.bgw_name, BGW_MAXLEN, "datachecksums worker");
 	snprintf(bgw.bgw_type, BGW_MAXLEN, "datachecksums worker");
 	bgw.bgw_restart_time = BGW_NEVER_RESTART;
-	bgw.bgw_notify_pid = MyProcPid;
+	bgw.bgw_notify_pid = PgCurrentBackendSignalPid();
 	/* pass the invocation number to the worker process */
 	bgw.bgw_main_arg = UInt64GetDatum(invocation);
 
