@@ -18,6 +18,9 @@
 
 #include "miscadmin.h"
 #include "port/pg_numa.h"
+#include "storage/pg_shmem.h"
+
+int			numa_flags;
 
 /*
  * At this point we provide support only for Linux thanks to libnuma, but in
@@ -118,6 +121,183 @@ pg_numa_get_max_node(void)
 	return numa_max_node();
 }
 
+/*
+ * Is "node" one this process should place shared buffers on?
+ *
+ * The node must have memory, must be in the memory policy of the process
+ * (numactl --membind, or the cpuset when there is no binding policy, which
+ * numa_get_membind() falls back to), and, when "need_cpus" is set, must have
+ * a CPU the process may run on.  The CPU test is what makes a CPU-only
+ * restriction such as numactl --cpunodebind count: memory is then allocated
+ * on first touch near those CPUs anyway, and placing buffers on other nodes
+ * would make every access to them remote.
+ */
+static bool
+pg_numa_node_usable(int node, struct bitmask *mems, struct bitmask *cpunodes,
+					bool need_cpus)
+{
+	if (!numa_bitmask_isbitset(mems, node))
+		return false;
+	if (need_cpus && !numa_bitmask_isbitset(cpunodes, node))
+		return false;
+	return numa_node_size64(node, NULL) > 0;
+}
+
+/*
+ * pg_numa_allowed_node
+ *		return the idx-th usable node, or the number of them for idx < 0
+ *
+ * Nodes are reported by their system node number, in ascending order.
+ * Nodes that combine allowed memory and allowed CPUs are used when there is
+ * at least one; if the restrictions leave none (CPUs on one node, memory
+ * bound to another), the nodes with allowed memory are used instead.  Without
+ * NUMA support, or if no node qualifies, there is a single node 0.
+ *
+ * The first call reads the policy of the calling process and settles the
+ * answer.  Shared memory is sized from the number of nodes and initialized
+ * later, so the two must agree even if the policy changes in between.  A
+ * policy the server applies to itself must therefore be in place before
+ * shared memory is requested.
+ */
+int
+pg_numa_allowed_node(int idx)
+{
+	static struct bitmask *allowed = NULL;
+	int			count = 0;
+
+	if (numa_available() < 0)
+		return (idx < 0) ? 1 : 0;
+
+	if (allowed == NULL)
+	{
+		struct bitmask *mems = numa_get_membind();
+		struct bitmask *cpunodes = numa_get_run_node_mask();
+		bool		need_cpus = false;
+
+		for (int node = 0; node <= numa_max_node(); node++)
+		{
+			if (pg_numa_node_usable(node, mems, cpunodes, true))
+			{
+				need_cpus = true;
+				break;
+			}
+		}
+
+		allowed = numa_allocate_nodemask();
+		for (int node = 0; node <= numa_max_node(); node++)
+		{
+			if (pg_numa_node_usable(node, mems, cpunodes, need_cpus))
+				numa_bitmask_setbit(allowed, node);
+		}
+
+		numa_bitmask_free(mems);
+		numa_bitmask_free(cpunodes);
+	}
+
+	for (int node = 0; node <= numa_max_node(); node++)
+	{
+		if (!numa_bitmask_isbitset(allowed, node))
+			continue;
+		if (count == idx)
+			return node;
+		count++;
+	}
+
+	return (idx < 0) ? Max(count, 1) : 0;
+}
+
+/*
+ * pg_numa_move_to_node
+ *		move memory to different NUMA nodes in larger chunks
+ *
+ * startptr - start of the region (should be aligned to page size)
+ * endptr - end of the region (doesn't need to be aligned)
+ * node - node to move the memory to
+ *
+ * The "startptr" is expected to be a multiple of system memory page size, as
+ * determined by pg_numa_page_size.
+ *
+ * XXX We only expect to do this during startup, when the shared memory is
+ * still being setup.
+ */
+void
+pg_numa_move_to_node(char *startptr, char *endptr, int node)
+{
+	Size		sz = (endptr - startptr);
+
+	Assert((int64) startptr % pg_numa_page_size() == 0);
+
+	/*
+	 * numa_tonode_memory does not actually cause a page fault, and thus does
+	 * not locate the memory on the node. So it's fast, at least compared to
+	 * pg_numa_query_pages, and does not make startup longer. But it also
+	 * means the expensive part happen later, on the first access.
+	 */
+	numa_tonode_memory(startptr, sz, node);
+}
+
+int
+pg_numa_bind_to_node(char *startptr, char *endptr, int node)
+{
+	int			ret;
+	struct bitmask *nodemask;
+
+	if (node < 0)
+	{
+		errno = EINVAL;
+		return -1;
+	}
+
+	nodemask = numa_allocate_nodemask();
+	if (nodemask == NULL)
+	{
+		errno = ENOMEM;
+		return -1;
+	}
+
+	numa_bitmask_setbit(nodemask, node);
+
+	/*
+	 * MPOL_BIND places the pages strictly on the node, and MPOL_MF_MOVE
+	 * migrates pages already faulted in to that node. If mbind() fails, leave
+	 * the default placement in effect, and report the failure.
+	 *
+	 * The kernel looks at one bit less than the size it is given, so pass one
+	 * more than the mask has, as libnuma does.  Otherwise it rejects the
+	 * highest node of a full mask.
+	 */
+	ret = mbind(startptr, (endptr - startptr),
+				MPOL_BIND, nodemask->maskp, nodemask->size + 1, MPOL_MF_MOVE);
+
+	numa_free_nodemask(nodemask);
+
+	return ret;
+}
+
+Size
+pg_numa_page_size(void)
+{
+	Size		os_page_size;
+	Size		huge_page_size;
+
+#ifdef WIN32
+	SYSTEM_INFO sysinfo;
+
+	GetSystemInfo(&sysinfo);
+	os_page_size = sysinfo.dwPageSize;
+#else
+	os_page_size = sysconf(_SC_PAGESIZE);
+#endif
+
+	/* assume huge pages get used, unless HUGE_PAGES_OFF */
+	if (huge_pages_status != HUGE_PAGES_OFF)
+		GetHugePageSize(&huge_page_size, NULL);
+	else
+		huge_page_size = 0;
+
+	return Max(os_page_size, huge_page_size);
+}
+
 #else
 
 /* Empty wrappers */
@@ -137,6 +317,35 @@ pg_numa_query_pages(int pid, unsigned long count, void **pages, int *status)
 int
 pg_numa_get_max_node(void)
 {
+	return 0;
+}
+
+int
+pg_numa_allowed_node(int idx)
+{
+	return (idx < 0) ? 1 : 0;
+}
+
+void
+pg_numa_move_to_node(char *startptr, char *endptr, int node)
+{
+	/* we don't expect to ever get here in builds without libnuma */
+	Assert(false);
+}
+
+int
+pg_numa_bind_to_node(char *startptr, char *endptr, int node)
+{
+	/* we don't expect to ever get here in builds without libnuma */
+	Assert(false);
+	return -1;
+}
+
+Size
+pg_numa_page_size(void)
+{
+	/* we don't expect to ever get here in builds without libnuma */
+	Assert(false);
 	return 0;
 }
 
