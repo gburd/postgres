@@ -12347,13 +12347,10 @@ dynamic_library_path = '/usr/local/lib/postgresql:$libdir'
       </term>
       <listitem>
        <para>
-        When set to on, which is the default, <productname>PostgreSQL</productname>
-        will automatically reinitialize after a backend crash.  Leaving this
-        value set to on is normally the best way to maximize the availability
-        of the database.  However, in some circumstances, such as when
-        <productname>PostgreSQL</productname> is being invoked by clusterware, it may be
-        useful to disable the restart so that the clusterware can gain
-        control and take any actions it deems appropriate.
+        This parameter has no effect.  Server processes share one address space
+        with each other, so when one of them crashes, the whole server exits.
+        Use a service manager that starts it again, for example
+        <systemitem>systemd</systemitem> with <literal>Restart=on-failure</literal>.
        </para>
 
        <para>
