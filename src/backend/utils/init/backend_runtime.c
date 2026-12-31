@@ -289,6 +289,19 @@ void
 PgRuntimeRestoreCurrentWork(const PgCurrentWorkSnapshot *snap)
 {
 	Assert(snap != NULL);
+
+	/*
+	 * If no other backend ran on the thread meanwhile, which is usual with
+	 * fewer backends than loops, everything is still in place.
+	 */
+	if (CurrentPgBackend == snap->backend &&
+		CurrentPgSession == snap->session &&
+		CurrentPgConnection == snap->connection &&
+		CurrentPgExecution == snap->execution &&
+		CurrentPgCarrier == snap->carrier &&
+		CurrentPgRuntime == snap->runtime)
+		return;
+
 	PgRuntimeSetCurrentWork(snap->runtime, snap->carrier, snap->backend,
 							snap->session, snap->connection, snap->execution,
 							false);
