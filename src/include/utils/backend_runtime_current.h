@@ -137,8 +137,7 @@ typedef struct PgRuntimeCurrentBridge
 #undef PG_RUNTIME_HOT_BUCKET
 
 #define PG_RUNTIME_HOT_FIELD(variable, owner, type, expr) \
-	type	   *variable; \
-	const void *variable##Owner;
+	type	   *variable;
 #include "utils/backend_runtime_hot_fields.def"
 #undef PG_RUNTIME_HOT_FIELD
 } PgRuntimeCurrentBridge;
@@ -200,13 +199,10 @@ variable##MaybeRef(type *(*fallback) (void)) \
 static inline type * \
 variable##MaybeRef(type *(*fallback) (void)) \
 { \
-	PgRuntimeCurrentBridge *bridge = &PgRuntimeCurrentBridgeState; \
 	type	   *slot; \
  \
-	slot = bridge->variable; \
-	if (likely(slot != NULL && \
-			   bridge->variable##Owner == \
-			   (const void *) bridge->owner)) \
+	slot = PgRuntimeCurrentBridgeState.variable; \
+	if (likely(slot != NULL)) \
 		return slot; \
  \
 	return fallback(); \

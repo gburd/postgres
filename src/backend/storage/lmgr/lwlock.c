@@ -197,8 +197,6 @@ LWLockEnsureHeldLockCapacity(int needed)
 	locks->held_lwlocks_array = new_held_lwlocks;
 	locks->held_lwlocks_capacity = new_capacity;
 	PgRuntimeCurrentBridgeState.PgCurrentHeldLWLocksHotRef = new_held_lwlocks;
-	PgRuntimeCurrentBridgeState.PgCurrentHeldLWLocksHotRefOwner =
-		CurrentPgBackend;
 	return locks->held_lwlocks_array;
 }
 

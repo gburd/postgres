@@ -181,7 +181,6 @@ PgRuntimeClearHotFieldPointers(void)
 #define PG_RUNTIME_HOT_FIELD(variable, owner, type, expr) \
 	do { \
 		PgRuntimeCurrentBridgeState.variable = NULL; \
-		PgRuntimeCurrentBridgeState.variable##Owner = NULL; \
 	} while (0);
 #include "utils/backend_runtime_hot_fields.def"
 #undef PG_RUNTIME_HOT_FIELD
@@ -210,16 +209,12 @@ static void
 PgRuntimeInstallHotFieldPointers(void)
 {
 	/*
-	 * Derived slots carry an owner token.  Inline hot paths must compare the
-	 * token with the current owner before using the slot.
+	 * Users of a slot do not check that it belongs to the current work, so
+	 * anything that changes a CurrentPg* pointer must call this.
 	 */
 #define PG_RUNTIME_HOT_FIELD(variable, owner, type, expr) \
 	do { \
-		type	   *slot = (expr); \
-		const void *slot_owner = PgRuntimeCurrentBridgeState.owner; \
- \
-		PgRuntimeCurrentBridgeState.variable = slot; \
-		PgRuntimeCurrentBridgeState.variable##Owner = slot_owner; \
+		PgRuntimeCurrentBridgeState.variable = (expr); \
 	} while (0);
 #include "utils/backend_runtime_hot_fields.def"
 #undef PG_RUNTIME_HOT_FIELD

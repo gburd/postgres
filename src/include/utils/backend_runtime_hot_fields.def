@@ -5,8 +5,8 @@
  *
  * This file is included with PG_RUNTIME_HOT_FIELD(variable, owner, type, expr)
  * defined by the includer.  The slots do not own state; they cache addresses
- * into the current runtime objects and carry an owner token so inline users can
- * reject stale slots after direct current-pointer switches.
+ * into the current runtime objects, and are filled again whenever one of the
+ * current pointers changes.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  *
