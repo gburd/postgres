@@ -254,6 +254,15 @@ InitializeParallelDSM(ParallelContext *pcxt)
 		pcxt->nworkers = 0;
 
 	/*
+	 * A process-fallback backend runs because it loaded, or may load, a
+	 * library that is not marked thread-safe.  Its workers would be threaded
+	 * backends, which cannot load that library, so run the plan in the
+	 * leader alone, as when no worker slot is free.
+	 */
+	if (PG_BACKEND_WAS_FORKEXECED)
+		pcxt->nworkers = 0;
+
+	/*
 	 * Normally, the user will have requested at least one worker process, but
 	 * if by chance they have not, we can skip a bunch of things here.
 	 */

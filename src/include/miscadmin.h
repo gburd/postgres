@@ -320,6 +320,30 @@ extern PGDLLIMPORT int MaxConnections;
 extern PGDLLIMPORT int max_worker_processes;
 extern PGDLLIMPORT int autovacuum_max_parallel_workers;
 
+/*
+ * True once the xtc carrier is up in this process, so CHECK_FOR_INTERRUPTS()
+ * can skip the fiber-yield seam cheaply in the postmaster before start, in
+ * process-fallback backends, and in frontend code.  Defined in
+ * pg_xtc_carrier.c.
+ */
+extern PGDLLIMPORT bool xtc_pg_carrier_active;
+
+extern PGDLLIMPORT bool xtc_force_process_fallback;
+extern PGDLLIMPORT int carrier_loops;
+extern PGDLLIMPORT bool carrier_cpu_pinning;
+extern PGDLLIMPORT bool pg_backend_was_forkexeced;
+
+/*
+ * Was this process started with fork() and exec()?  If so, it did not inherit
+ * the postmaster's memory, and must attach shared memory and set up its own
+ * state.  Under EXEC_BACKEND that is true of every child; otherwise, only of
+ * process-fallback backends.
+ */
+#ifdef EXEC_BACKEND
+#define PG_BACKEND_WAS_FORKEXECED	true
+#else
+#define PG_BACKEND_WAS_FORKEXECED	(pg_backend_was_forkexeced)
+#endif
 
 extern PGDLLIMPORT int commit_timestamp_buffers;
 extern PGDLLIMPORT int multixact_member_buffers;
@@ -373,7 +397,7 @@ extern char *PgCurrentOutputFileNameRef(void);
 extern PGDLLIMPORT char my_exec_path[];
 extern PGDLLIMPORT char pkglib_path[];
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 extern PGDLLIMPORT char postgres_exec_path[];
 #endif
 

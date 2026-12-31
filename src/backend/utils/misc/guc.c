@@ -7570,6 +7570,26 @@ read_nondefault_variables(void)
 		if (fread(&varsrole, 1, sizeof(varsrole), fp) != sizeof(varsrole))
 			elog(FATAL, "invalid format of exec config params file");
 
+		/*
+		 * Threaded backends share the postmaster address space.  Postmaster
+		 * and internal GUCs are already present in runtime-global storage; a
+		 * thread carrier must not replay them through a session GUC context,
+		 * because doing so can replace/free strings owned by the postmaster's
+		 * GUC context.  Still replay backend/session/user settings so logical
+		 * backends see the same effective configuration as forked children.
+		 * Exec children have fresh globals and must replay every setting.
+		 */
+		if (IsUnderPostmaster &&
+			!pg_backend_was_forkexeced &&
+			(record->context == PGC_POSTMASTER ||
+			 record->context == PGC_INTERNAL))
+		{
+			guc_free(varname);
+			guc_free(varvalue);
+			guc_free(varsourcefile);
+			continue;
+		}
+
 		(void) set_config_option_ext(varname, varvalue,
 									 varscontext, varsource, varsrole,
 									 GUC_ACTION_SET, true, 0, true);

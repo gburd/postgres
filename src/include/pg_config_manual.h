@@ -132,6 +132,16 @@
 #endif
 
 /*
+ * FORKEXEC_BACKEND compiles in the code to start a child with fork() and
+ * exec().  EXEC_BACKEND starts every child that way.  Without it, only
+ * process-fallback backends are: the postmaster has threads, so a child that
+ * does not exec could inherit a lock that some other thread held.
+ */
+#if defined(EXEC_BACKEND) || defined(USE_XTC_PROCESS_FALLBACK)
+#define FORKEXEC_BACKEND 1
+#endif
+
+/*
  * USE_POSIX_FADVISE controls whether Postgres will attempt to use the
  * posix_fadvise() kernel call.  Usually the automatic configure tests are
  * sufficient, but some older Linux distributions had broken versions of

@@ -43,7 +43,7 @@ int			data_directory_mode = PG_DIR_MODE_OWNER;
 char		my_exec_path[MAXPGPATH];	/* full path to my executable */
 char		pkglib_path[MAXPGPATH]; /* full path to lib directory */
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 char		postgres_exec_path[MAXPGPATH];	/* full path to backend */
 
 /* note: currently this is not valid in backend processes */
@@ -78,6 +78,20 @@ int			MaxConnections = 100;
 int			max_worker_processes = 8;
 int			autovacuum_max_parallel_workers = 0;
 int			MaxBackends = 0;
+
+/* Carrier loop count (0 = one per allowed CPU) and per-loop CPU pinning. */
+
+/*
+ * True in a backend that was started via fork()+exec() (arriving through
+ * SubPostmasterMain) and therefore did NOT inherit the postmaster's address
+ * space -- it must re-attach shared memory / re-derive backend-local state.
+ * Under a plain EXEC_BACKEND build every child is exec'd, so this is always
+ * true there (see the PG_BACKEND_WAS_FORKEXECED macro in miscadmin.h).  Under
+ * USE_XTC_PROCESS_FALLBACK only the process-fallback backend is exec'd, so the
+ * flag distinguishes it from normally-forked children (aux procs, carriers'
+ * host), which DO inherit and must NOT re-attach.
+ */
+bool pg_backend_was_forkexeced = false;
 
 /* configurable SLRU buffer sizes */
 int			commit_timestamp_buffers = 0;

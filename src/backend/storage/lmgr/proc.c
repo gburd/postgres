@@ -554,13 +554,14 @@ InitProcess(void)
 	InitLWLockAccess();
 	InitDeadLockChecking();
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 
 	/*
 	 * Initialize backend-local pointers to all the shared data structures.
-	 * (We couldn't do this until now because it needs LWLocks.)
+	 * (We couldn't do this until now because it needs LWLocks.)  A child that
+	 * was not started with exec has inherited them.
 	 */
-	if (IsUnderPostmaster)
+	if (IsUnderPostmaster && PG_BACKEND_WAS_FORKEXECED)
 		AttachSharedMemoryStructs();
 #endif
 }
@@ -735,13 +736,14 @@ InitAuxiliaryProcess(void)
 	 */
 	InitLWLockAccess();
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 
 	/*
 	 * Initialize backend-local pointers to all the shared data structures.
-	 * (We couldn't do this until now because it needs LWLocks.)
+	 * (We couldn't do this until now because it needs LWLocks.)  A child that
+	 * was not started with exec has inherited them.
 	 */
-	if (IsUnderPostmaster)
+	if (IsUnderPostmaster && PG_BACKEND_WAS_FORKEXECED)
 		AttachSharedMemoryStructs();
 #endif
 }

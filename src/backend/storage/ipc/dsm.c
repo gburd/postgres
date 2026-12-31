@@ -500,8 +500,14 @@ dsm_postmaster_shutdown(int code, Datum arg)
 static void
 dsm_backend_startup(void)
 {
-#ifdef EXEC_BACKEND
-	if (IsUnderPostmaster)
+#ifdef FORKEXEC_BACKEND
+	/*
+	 * A child that was started with exec did not inherit the mapping of the
+	 * control segment, so attach it, using the handle that
+	 * dsm_set_control_handle() recorded.  Other children did inherit it, and
+	 * have no handle.
+	 */
+	if (IsUnderPostmaster && PG_BACKEND_WAS_FORKEXECED)
 	{
 		void	   *control_address = NULL;
 
@@ -527,7 +533,7 @@ dsm_backend_startup(void)
 	dsm_init_done = true;
 }
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 /*
  * When running under EXEC_BACKEND, we get a callback here when the main
  * shared memory segment is re-attached, so that we can record the control
