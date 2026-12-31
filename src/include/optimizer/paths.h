@@ -15,18 +15,62 @@
 #define PATHS_H
 
 #include "nodes/pathnodes.h"
+#include "utils/backend_runtime_current.h"
 
 
 /*
  * allpaths.c
  */
-extern PGDLLIMPORT bool enable_geqo;
-extern PGDLLIMPORT bool enable_eager_aggregate;
-extern PGDLLIMPORT int geqo_threshold;
-extern PGDLLIMPORT double min_eager_agg_group_size;
-extern PGDLLIMPORT int min_parallel_table_scan_size;
-extern PGDLLIMPORT int min_parallel_index_scan_size;
-extern PGDLLIMPORT bool enable_group_by_reordering;
+#ifndef PgCurrentEnableGeqoRef
+extern bool *PgCurrentEnableGeqoRef(void);
+#endif
+#ifndef PgCurrentEnableEagerAggregateRef
+extern bool *PgCurrentEnableEagerAggregateRef(void);
+#endif
+#ifndef PgCurrentGeqoThresholdRef
+extern int *PgCurrentGeqoThresholdRef(void);
+#endif
+#ifndef PgCurrentMinEagerAggGroupSizeRef
+extern double *PgCurrentMinEagerAggGroupSizeRef(void);
+#endif
+#ifndef PgCurrentMinParallelTableScanSizeRef
+extern int *PgCurrentMinParallelTableScanSizeRef(void);
+#endif
+#ifndef PgCurrentMinParallelIndexScanSizeRef
+extern int *PgCurrentMinParallelIndexScanSizeRef(void);
+#endif
+#ifndef PgCurrentEnableGroupByReorderingRef
+extern bool *PgCurrentEnableGroupByReorderingRef(void);
+#endif
+
+#define enable_geqo \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentEnableGeqoHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentEnableGeqoRef))
+#define enable_eager_aggregate \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentEnableEagerAggregateHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentEnableEagerAggregateRef))
+#define geqo_threshold \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentGeqoThresholdHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentGeqoThresholdRef))
+#define min_eager_agg_group_size \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentMinEagerAggGroupSizeHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentMinEagerAggGroupSizeRef))
+#define min_parallel_table_scan_size \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentMinParallelTableScanSizeHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentMinParallelTableScanSizeRef))
+#define min_parallel_index_scan_size \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentMinParallelIndexScanSizeHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentMinParallelIndexScanSizeRef))
+#define enable_group_by_reordering \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentEnableGroupByReorderingHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentEnableGroupByReorderingRef))
 
 /* Hooks for plugins to get control in set_rel_pathlist() */
 typedef void (*join_path_setup_hook_type) (PlannerInfo *root,
@@ -286,27 +330,5 @@ extern PathKey *make_canonical_pathkey(PlannerInfo *root,
 									   CompareType cmptype, bool nulls_first);
 extern void add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 									List *live_childrels);
-
-#ifndef PgCurrentEnableGeqoRef
-extern bool *PgCurrentEnableGeqoRef(void);
-#endif
-#ifndef PgCurrentEnableEagerAggregateRef
-extern bool *PgCurrentEnableEagerAggregateRef(void);
-#endif
-#ifndef PgCurrentGeqoThresholdRef
-extern int *PgCurrentGeqoThresholdRef(void);
-#endif
-#ifndef PgCurrentMinEagerAggGroupSizeRef
-extern double *PgCurrentMinEagerAggGroupSizeRef(void);
-#endif
-#ifndef PgCurrentMinParallelTableScanSizeRef
-extern int *PgCurrentMinParallelTableScanSizeRef(void);
-#endif
-#ifndef PgCurrentMinParallelIndexScanSizeRef
-extern int *PgCurrentMinParallelIndexScanSizeRef(void);
-#endif
-#ifndef PgCurrentEnableGroupByReorderingRef
-extern bool *PgCurrentEnableGroupByReorderingRef(void);
-#endif
 
 #endif							/* PATHS_H */

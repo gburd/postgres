@@ -28,6 +28,11 @@
 
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+/*
+ * This must come before readfuncs.h, which defines restore_location_fields as
+ * a macro.  A struct in backend_runtime.h has a field of that name.
+ */
+#include "utils/backend_runtime.h"
 #include "nodes/readfuncs.h"
 
 

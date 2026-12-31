@@ -24,6 +24,12 @@
 #include "common/string.h"
 #include "nodes/bitmapset.h"
 #include "nodes/pg_list.h"
+/*
+ * This must come before readfuncs.h, which defines restore_location_fields
+ * and write_location_fields as macros.  Structs in backend_runtime.h have
+ * fields of those names.
+ */
+#include "utils/backend_runtime.h"
 #include "nodes/readfuncs.h"
 #include "nodes/value.h"
 

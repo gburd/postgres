@@ -23,10 +23,23 @@
 #include "nodes/bitmapset.h"
 #include "nodes/nodes.h"
 #include "nodes/pg_list.h"
+#include "utils/backend_runtime.h"
 #include "utils/datum.h"
 
 /* State flag that determines how nodeToStringInternal() should treat location fields */
-static bool write_location_fields = false;
+/*
+ * Call the accessor function itself.  backend_runtime.h also defines a macro
+ * of that name, which would expand write_location_fields inside its own
+ * definition.
+ */
+#undef PgCurrentNodeWriteLocationFieldsRef
+extern bool *PgCurrentNodeWriteLocationFieldsRef(void);
+static inline bool *
+pg_outfuncs_write_loc_ref(void)
+{
+	return PgCurrentNodeWriteLocationFieldsRef();
+}
+#define write_location_fields (*pg_outfuncs_write_loc_ref())
 
 static void outChar(StringInfo str, char c);
 static void outDouble(StringInfo str, double d);

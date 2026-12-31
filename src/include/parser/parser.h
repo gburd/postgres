@@ -16,6 +16,7 @@
 #define PARSER_H
 
 #include "nodes/parsenodes.h"
+#include "utils/backend_runtime_current.h"
 
 
 /*
@@ -52,8 +53,14 @@ typedef enum
 	BACKSLASH_QUOTE_SAFE_ENCODING,
 }			BackslashQuoteType;
 
-/* GUC variable in scan.l */
-extern PGDLLIMPORT int backslash_quote;
+#ifndef PgCurrentBackslashQuoteRef
+extern int *(PgCurrentBackslashQuoteRef)(void);
+#endif
+
+#define backslash_quote \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentBackslashQuoteHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentBackslashQuoteRef))
 
 
 /* Primary entry point for the raw parsing functions */
@@ -62,9 +69,5 @@ extern List *raw_parser(const char *str, RawParseMode mode);
 /* Utility functions exported by gram.y (perhaps these should be elsewhere) */
 extern List *SystemFuncName(char *name);
 extern TypeName *SystemTypeName(char *name);
-
-#ifndef PgCurrentBackslashQuoteRef
-extern int *(PgCurrentBackslashQuoteRef)(void);
-#endif
 
 #endif							/* PARSER_H */
