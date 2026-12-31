@@ -762,6 +762,17 @@
 /* Define to select Win32-style shared memory. */
 #undef USE_WIN32_SHARED_MEMORY
 
+/* Always 1: every backend runs as an xtc fiber on the libxtc carrier. The
+   meson build sets it too. Keep both build systems in sync when this symbol
+   changes. */
+#undef USE_XTC_CARRIER
+
+/* Always 1: compile the fork+exec process-fallback backend machinery, which
+   serves a session that needs a process-only extension with a forked+exec'd
+   process backend. The meson build sets it too. Keep both build systems in
+   sync. */
+#undef USE_XTC_PROCESS_FALLBACK
+
 /* Define to 1 to build with ZSTD support. (--with-zstd) */
 #undef USE_ZSTD
 

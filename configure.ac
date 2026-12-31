@@ -1131,6 +1131,14 @@ if test "$with_libnuma" = yes ; then
 fi
 
 #
+# libxtc, which every backend runs on, so it is required
+#
+PKG_CHECK_MODULES(XTC, xtc, [],
+                  [AC_MSG_ERROR([libxtc is required; set PKG_CONFIG_PATH to the directory holding xtc.pc])])
+AC_DEFINE([USE_XTC_CARRIER], 1, [Always 1: every backend runs as an xtc fiber on the libxtc carrier. The meson build sets it too. Keep both build systems in sync when this symbol changes.])
+AC_DEFINE([USE_XTC_PROCESS_FALLBACK], 1, [Always 1: compile the fork+exec process-fallback backend machinery, which serves a session that needs a process-only extension with a forked+exec'd process backend. The meson build sets it too. Keep both build systems in sync.])
+
+#
 # XML
 #
 AC_MSG_CHECKING([whether to build with XML support])

@@ -710,6 +710,8 @@ XML2_LIBS
 XML2_CFLAGS
 XML2_CONFIG
 with_libxml
+XTC_LIBS
+XTC_CFLAGS
 LIBNUMA_LIBS
 LIBNUMA_CFLAGS
 with_libnuma
@@ -916,6 +918,8 @@ LIBCURL_CFLAGS
 LIBCURL_LIBS
 LIBNUMA_CFLAGS
 LIBNUMA_LIBS
+XTC_CFLAGS
+XTC_LIBS
 XML2_CONFIG
 XML2_CFLAGS
 XML2_LIBS
@@ -1644,6 +1648,8 @@ Some influential environment variables:
               C compiler flags for LIBNUMA, overriding pkg-config
   LIBNUMA_LIBS
               linker flags for LIBNUMA, overriding pkg-config
+  XTC_CFLAGS  C compiler flags for XTC, overriding pkg-config
+  XTC_LIBS    linker flags for XTC, overriding pkg-config
   XML2_CONFIG path to xml2-config utility
   XML2_CFLAGS C compiler flags for XML2, overriding pkg-config
   XML2_LIBS   linker flags for XML2, overriding pkg-config
@@ -9351,6 +9357,87 @@ $as_echo "yes" >&6; }
 
 fi
 fi
+
+#
+# libxtc, which every backend runs on, so it is required
+#
+
+pkg_failed=no
+{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for xtc" >&5
+$as_echo_n "checking for xtc... " >&6; }
+
+if test -n "$XTC_CFLAGS"; then
+    pkg_cv_XTC_CFLAGS="$XTC_CFLAGS"
+ elif test -n "$PKG_CONFIG"; then
+    if test -n "$PKG_CONFIG" && \
+    { { $as_echo "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"xtc\""; } >&5
+  ($PKG_CONFIG --exists --print-errors "xtc") 2>&5
+  ac_status=$?
+  $as_echo "$as_me:${as_lineno-$LINENO}: \$? = $ac_status" >&5
+  test $ac_status = 0; }; then
+  pkg_cv_XTC_CFLAGS=`$PKG_CONFIG --cflags "xtc" 2>/dev/null`
+		      test "x$?" != "x0" && pkg_failed=yes
+else
+  pkg_failed=yes
+fi
+ else
+    pkg_failed=untried
+fi
+if test -n "$XTC_LIBS"; then
+    pkg_cv_XTC_LIBS="$XTC_LIBS"
+ elif test -n "$PKG_CONFIG"; then
+    if test -n "$PKG_CONFIG" && \
+    { { $as_echo "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"xtc\""; } >&5
+  ($PKG_CONFIG --exists --print-errors "xtc") 2>&5
+  ac_status=$?
+  $as_echo "$as_me:${as_lineno-$LINENO}: \$? = $ac_status" >&5
+  test $ac_status = 0; }; then
+  pkg_cv_XTC_LIBS=`$PKG_CONFIG --libs "xtc" 2>/dev/null`
+		      test "x$?" != "x0" && pkg_failed=yes
+else
+  pkg_failed=yes
+fi
+ else
+    pkg_failed=untried
+fi
+
+
+
+if test $pkg_failed = yes; then
+        { $as_echo "$as_me:${as_lineno-$LINENO}: result: no" >&5
+$as_echo "no" >&6; }
+
+if $PKG_CONFIG --atleast-pkgconfig-version 0.20; then
+        _pkg_short_errors_supported=yes
+else
+        _pkg_short_errors_supported=no
+fi
+        if test $_pkg_short_errors_supported = yes; then
+	        XTC_PKG_ERRORS=`$PKG_CONFIG --short-errors --print-errors --cflags --libs "xtc" 2>&1`
+        else
+	        XTC_PKG_ERRORS=`$PKG_CONFIG --print-errors --cflags --libs "xtc" 2>&1`
+        fi
+	# Put the nasty error message in config.log where it belongs
+	echo "$XTC_PKG_ERRORS" >&5
+
+	as_fn_error $? "libxtc is required; set PKG_CONFIG_PATH to the directory holding xtc.pc" "$LINENO" 5
+elif test $pkg_failed = untried; then
+        { $as_echo "$as_me:${as_lineno-$LINENO}: result: no" >&5
+$as_echo "no" >&6; }
+	as_fn_error $? "libxtc is required; set PKG_CONFIG_PATH to the directory holding xtc.pc" "$LINENO" 5
+else
+	XTC_CFLAGS=$pkg_cv_XTC_CFLAGS
+	XTC_LIBS=$pkg_cv_XTC_LIBS
+        { $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+$as_echo "yes" >&6; }
+
+fi
+
+$as_echo "#define USE_XTC_CARRIER 1" >>confdefs.h
+
+
+$as_echo "#define USE_XTC_PROCESS_FALLBACK 1" >>confdefs.h
+
 
 #
 # XML

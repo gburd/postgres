@@ -124,6 +124,21 @@
     <listitem>
      <para>
       <indexterm>
+       <primary>libxtc</primary>
+      </indexterm>
+
+      <productname>libxtc</productname> (ABI version 3.0 or later) is
+      required.  Every server process except the logger runs as a fiber on
+      libxtc's carrier threads.  It is found through
+      <command>pkg-config</command>, so to use an installation in an unusual
+      location, add the directory holding its <filename>xtc.pc</filename>
+      to <envar>PKG_CONFIG_PATH</envar>.  Windows is not supported.
+     </para>
+    </listitem>
+
+    <listitem>
+     <para>
+      <indexterm>
        <primary>readline</primary>
       </indexterm>
       <indexterm>

@@ -1128,6 +1128,34 @@ endif
 
 
 ###############################################################
+# Library: libxtc (xtc carrier)
+###############################################################
+
+# Every backend runs as an xtc fiber on libxtc's carrier loops (see
+# pg_xtc_carrier.c), so libxtc is required.  The Nix dev shell puts xtc.pc on
+# PKG_CONFIG_PATH; a manual build can point PKG_CONFIG_PATH at libxtc's build
+# dir or install prefix.  The carrier is not built for Windows.
+if host_system == 'windows'
+  error('this branch runs every backend on the libxtc carrier, which is not built for Windows')
+endif
+xtc = dependency('xtc', required: true)
+# pkg-config's Version is libxtc's release name, a date on a development
+# release, so it cannot order ABI levels.  Check the ABI level instead.
+if not cc.compiles('''
+    #include <xtc_version.h>
+    #if XTC_VERSION_MAJOR < 3
+    #error too old
+    #endif''', dependencies: [xtc], name: 'libxtc ABI level is at least 3.0')
+  error('libxtc 3.0 or later is required')
+endif
+cdata.set('USE_XTC_CARRIER', 1)
+
+# A session that needs a process-only extension is served by a forked+exec'd
+# process-fallback backend (the carrier process is multithreaded, so plain
+# fork() is unsafe; only fork+exec gives a clean child).
+cdata.set('USE_XTC_PROCESS_FALLBACK', 1)
+
+###############################################################
 # Library: libxml
 ###############################################################
 
@@ -3674,6 +3702,7 @@ backend_both_deps += [
   pam,
   ssl,
   systemd,
+  xtc,
   zlib,
   zstd,
 ]

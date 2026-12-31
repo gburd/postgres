@@ -229,6 +229,8 @@ LIBNUMA_LIBS		= @LIBNUMA_LIBS@
 
 LIBURING_CFLAGS		= @LIBURING_CFLAGS@
 LIBURING_LIBS		= @LIBURING_LIBS@
+XTC_CFLAGS		= @XTC_CFLAGS@
+XTC_LIBS		= @XTC_LIBS@
 
 TCLSH			= @TCLSH@
 TCL_LIBS		= @TCL_LIBS@
@@ -254,7 +256,7 @@ CPP = @CPP@
 CPPFLAGS = @CPPFLAGS@
 PG_SYSROOT = @PG_SYSROOT@
 
-override CPPFLAGS += $(ICU_CFLAGS) $(LIBNUMA_CFLAGS) $(LIBURING_CFLAGS)
+override CPPFLAGS += $(ICU_CFLAGS) $(LIBNUMA_CFLAGS) $(LIBURING_CFLAGS) $(XTC_CFLAGS)
 
 ifdef PGXS
 override CPPFLAGS := -I$(includedir_server) -I$(includedir_internal) $(CPPFLAGS)
@@ -302,7 +304,7 @@ ZIC = @ZIC@
 
 AR = @AR@
 AROPT = crs
-LIBS = @LIBS@
+LIBS = @LIBS@ $(XTC_LIBS)
 LDAP_LIBS_FE = @LDAP_LIBS_FE@
 LDAP_LIBS_BE = @LDAP_LIBS_BE@
 UUID_LIBS = @UUID_LIBS@
@@ -434,6 +436,16 @@ with_temp_install = \
 	INITDB_TEMPLATE='$(abs_top_builddir)'/tmp_install/initdb-template \
 	$(with_temp_install_extra)
 
+define fix_temp_install_darwin_libpq
+	if test x'$(PORTNAME)' = xdarwin; then \
+	  find '$(abs_top_builddir)'/tmp_install$(bindir) '$(abs_top_builddir)'/tmp_install$(libdir) -type f | while read f; do \
+	    if otool -L "$$f" 2>/dev/null | grep -q '$(libdir)/libpq.5$(DLSUFFIX)'; then \
+	      install_name_tool -change '$(libdir)/libpq.5$(DLSUFFIX)' '$(abs_top_builddir)'/tmp_install$(libdir)/libpq.5$(DLSUFFIX) "$$f"; \
+	    fi; \
+	  done; \
+	fi
+endef
+
 temp-install: | submake-generated-headers
 ifndef NO_TEMP_INSTALL
 ifneq ($(abs_top_builddir),)
@@ -442,6 +454,7 @@ ifeq ($(MAKELEVEL),0)
 	$(MKDIR_P) '$(abs_top_builddir)'/tmp_install/log
 	$(MAKE) -C '$(top_builddir)' DESTDIR='$(abs_top_builddir)'/tmp_install install >'$(abs_top_builddir)'/tmp_install/log/install.log 2>&1
 	$(MAKE) -j1 $(if $(CHECKPREP_TOP),-C $(CHECKPREP_TOP),) checkprep >>'$(abs_top_builddir)'/tmp_install/log/install.log 2>&1
+	$(fix_temp_install_darwin_libpq)
 
 	$(with_temp_install) initdb --auth trust --no-sync --no-instructions --lc-messages=C --no-clean '$(abs_top_builddir)'/tmp_install/initdb-template >>'$(abs_top_builddir)'/tmp_install/log/initdb-template.log 2>&1
 endif

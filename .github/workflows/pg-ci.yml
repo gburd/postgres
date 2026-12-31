@@ -61,13 +61,18 @@ env:
   TEMP_CONFIG: ${{ github.workspace }}/src/tools/ci/pg_ci_base.conf
   PG_TEST_EXTRA: kerberos ldap ssl libpq_encryption load_balance oauth
 
+  # The server requires libxtc.  Each job builds this release of it into
+  # LIBXTC_PREFIX with src/tools/ci/install_libxtc.sh before configuring.
+  LIBXTC_VERSION: v2026.12.26
+  LIBXTC_PREFIX: /tmp/libxtc
+  PKG_CONFIG_PATH: /tmp/libxtc/lib/pkgconfig
+
   # Postgres config args for the meson builds, shared between all meson tasks
   # except the 'SanityCheck' task
   MESON_COMMON_PG_CONFIG_ARGS: -Dcassert=true -Dinjection_points=true
 
   # Meson feature flags shared by all meson tasks, except:
   # SanityCheck: uses almost no dependencies.
-  # Windows - VS: has fewer dependencies than listed here, so defines its own.
   # Linux: uses the 'auto' feature option to test meson feature autodetection.
   MESON_COMMON_FEATURES: >-
     -Dauto_features=disabled
@@ -117,7 +122,7 @@ env:
 
   # The full set of OS / job selectors recognized by the `ci-os-only:`
   # commit-message directive parsed in the `setup` job below.
-  CI_OS_ONLY_JOBS: "linux macos windows mingw compilerwarnings sanitycheck"
+  CI_OS_ONLY_JOBS: "linux macos compilerwarnings sanitycheck"
 
   ###
   # A few variables to make expressions later on shorter
@@ -193,8 +198,6 @@ jobs:
       # Are certain tasks enabled?
       linux: ${{ steps.os.outputs.linux }}
       macos: ${{ steps.os.outputs.macos }}
-      windows: ${{ steps.os.outputs.windows }}
-      mingw: ${{ steps.os.outputs.mingw }}
       compilerwarnings: ${{ steps.os.outputs.compilerwarnings }}
       sanitycheck: ${{ steps.os.outputs.sanitycheck }}
 
@@ -204,12 +207,11 @@ jobs:
       # repository / org level variables influencing that choice on a
       # per-host-operating-system basis.  See also src/tools/ci/README
       #
-      # This also makes it easier to change the version of linux / windows
+      # This also makes it easier to change the version of linux / macos
       # used centrally. We don't just want to use ubuntu-latest, as it's not
       # implausible there will be breakage when that switches to the next
       # ubuntu version.
       runs_on_linux: ${{ vars.PG_CI_RUNS_ON_LINUX || 'ubuntu-26.04' }}
-      runs_on_windows: ${{ vars.PG_CI_RUNS_ON_WINDOWS || 'windows-2022' }}
       runs_on_macos: ${{ vars.PG_CI_RUNS_ON_MACOS || 'macos-26' }}
 
       # Exports:
@@ -357,6 +359,10 @@ jobs:
             127.0.0.2 pg-loadbalancetest
             127.0.0.3 pg-loadbalancetest
           EOF
+
+      - &install_libxtc_step
+        name: Install libxtc
+        run: src/tools/ci/install_libxtc.sh "$LIBXTC_PREFIX"
 
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
@@ -520,6 +526,7 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *install_libxtc_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -596,6 +603,11 @@ jobs:
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
 
+      - name: Install libxtc (32-bit)
+        env:
+          PKG_CONFIG_PATH: /usr/lib/i386-linux-gnu/pkgconfig
+        run: src/tools/ci/install_libxtc.sh "$LIBXTC_PREFIX" CC="gcc -m32"
+
       - name: Configure
         shell: *su_postgres_shell
         run: |
@@ -603,7 +615,7 @@ jobs:
             ${MESON_COMMON_PG_CONFIG_ARGS} \
             -Duuid=e2fs \
             --buildtype=debug \
-            --pkg-config-path /usr/lib/i386-linux-gnu/pkgconfig/ \
+            --pkg-config-path /usr/lib/i386-linux-gnu/pkgconfig/,${LIBXTC_PREFIX}/lib/pkgconfig \
             -DPERL=perl5.40-i386-linux-gnu \
             -Dlibnuma=disabled \
             build
@@ -687,6 +699,7 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *install_libxtc_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -826,9 +839,14 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
 
-      - name: Configure
+      - name: Install libxtc
         env:
           PKG_CONFIG_PATH: /opt/local/lib/pkgconfig/
+        run: src/tools/ci/install_libxtc.sh "$LIBXTC_PREFIX"
+
+      - name: Configure
+        env:
+          PKG_CONFIG_PATH: /opt/local/lib/pkgconfig/:/tmp/libxtc/lib/pkgconfig
         run: |
           meson setup \
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} \
@@ -855,338 +873,6 @@ jobs:
       - name: Core backtraces
         if: failure() && !cancelled()
         run: src/tools/ci/cores_backtrace.sh macos "$HOME/cores"
-
-      - *upload_logs_step
-
-
-  # Job: Windows - Visual Studio
-  #
-  # If we were to execute tests in this job serially, this would be the
-  # slowest job by a good margin. To avoid that, use a matrix in combination
-  # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
-  # across two runners.
-  windows-vs:
-    name: Windows - Visual Studio - Slice ${{ matrix.slice}}/${{ matrix.num_slices}}
-    needs: [setup, sanity-check]
-    if: |
-      !cancelled() &&
-      needs.setup.outputs.windows == 'true' &&
-      needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
-
-    # As described at the top of the task, split the tests across two runners
-    # for performance. The gains from additional concurrency diminish
-    # relatively quickly, due to each instance having to install dependencies
-    # and build postgres.
-    strategy:
-      fail-fast: false
-      matrix:
-        num_slices: [2]
-        slice: [1, 2]
-
-    env:
-      # Avoid port conflicts between concurrent tap tests
-      PG_TEST_USE_UNIX_SOCKETS: 1
-      TAR: "c:/windows/system32/tar.exe"
-
-      MESON_FEATURES: >-
-        -Dauto_features=disabled
-        -Dcpp_args=/std:c++20
-        -Dldap=enabled
-        -Dplperl=enabled
-        -Dplpython=enabled
-        -Dssl=openssl
-        -Dtap_tests=enabled
-
-    defaults:
-      run:
-        shell: cmd
-
-    steps:
-      - &windows_disable_defender_step
-        name: Disable Windows Defender
-        shell: pwsh
-        run: |
-          Set-MpPreference -DisableRealtimeMonitoring $true -SubmitSamplesConsent NeverSend -MAPSReporting Disable
-          # Verify Defender status
-          $status = Get-MpComputerStatus -ErrorAction SilentlyContinue
-          if ($status) {
-              Write-Host "RealTimeProtectionEnabled: $($status.RealTimeProtectionEnabled)"
-              Write-Host "AntivirusEnabled: $($status.AntivirusEnabled)"
-          }
-
-      - *checkout_step
-
-      - name: Sysinfo
-        run: |
-          echo Number of logical processors: %NUMBER_OF_PROCESSORS%
-
-          echo codepage:
-          chcp
-
-          echo ::group::systeminfo
-          systeminfo
-          echo ::endgroup::
-
-          echo ::group::env
-          set
-          echo ::endgroup::
-
-      # The TAP tests build an initdb template under build/tmp_install and
-      # then `robocopy` it into per-test data directories. Robocopy with the
-      # default /COPY:DAT flag doesn't copy ACLs — destinations inherit from
-      # their parent dir. On GitHub-hosted Windows runners the workspace's
-      # inherited ACL grants Administrators:(F) and Users:(RX) but does NOT
-      # grant the runner user (runneradmin) directly. That matters because
-      # pg_ctl on Windows uses CreateRestrictedProcess to drop admin
-      # privileges from postmaster, so the postmaster process has the user
-      # SID in its token but no longer the Administrators group — leaving it
-      # with only "Users:(RX)" on pg_control and friends, which causes
-      # "PANIC: could not open file global/pg_control: Permission denied".
-      #
-      # Fix it once on the workspace dir with (OI)(CI) inheritance flags so
-      # every file/dir created underneath gets an explicit grant for the
-      # current user.
-      - name: Grant workspace ACL to runner user
-        shell: pwsh
-        run: |
-          icacls "${{ github.workspace }}" /grant "${env:USERNAME}:(OI)(CI)F" /Q | Out-Null
-          Write-Host "Granted Full Control to $env:USERNAME on ${{ github.workspace }}"
-
-      # postgres' plpython3u loads python3.dll (the stable-ABI forwarder)
-      # which in turn loads whichever python3NN.dll the Windows loader finds
-      # first on PATH. On windows-2022 `C:\Program Files\Mercurial\` ships
-      # its own python3.dll + python39.dll and appears on PATH *before* the
-      # hostedtoolcache Python 3.12 — so without intervention the backend
-      # ends up running Python 3.9 while postgres' stdlib search uses 3.12,
-      # producing `ImportError: cannot import name 'text_encoding' from
-      # 'io'` (the 3.12 `io.py` calling into 3.9's `_io`).
-      #
-      # Drop Mercurial's directory from PATH so the hostedtoolcache
-      # python3.dll wins the DLL search. The windows-2025 image doesn't
-      # include Mercurial anymore, but for now we use 2022 and even after
-      # changing the default, older images can still be selected via
-      # PG_CI_RUNS_ON_WINDOWS.
-      - name: Remove Mercurial from PATH
-        shell: pwsh
-        run: |
-          $filtered = ($env:PATH -split ';' |
-            Where-Object { $_ -and ($_ -notmatch '\\Mercurial\\?$') }) -join ';'
-          Add-Content $env:GITHUB_ENV "PATH=$filtered"
-          Write-Host "Removed Mercurial entries from PATH"
-
-      # Install some dependencies via msys64, that seems to be the fastest and
-      # most reliable
-      - name: Install dependencies, Mingw
-        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail "{0}"'
-        run: |
-          # Install some dependencies via msys64, that seems to be the fastest
-          # and most reliable
-          pacman -S --noconfirm --needed --asdeps \
-            bison flex
-
-          # Make bison and flex visible
-          echo C:/msys64/usr/bin >> "$GITHUB_PATH"
-
-          # Don't prefer mingw's perl
-          echo C:/Strawberry/perl/bin >> "$GITHUB_PATH"
-
-      - name: Install dependencies
-        shell: pwsh
-        run: |
-          # meson is not preinstalled on the runner images. Install via pip
-          echo ::group::pip
-          python -m pip install --upgrade meson
-          if (!$?) { throw 'cmdfail' }
-          echo ::endgroup::
-
-          # Install IPC::Run.
-          # - recommends_policy=0 keeps cpan from pulling in IO::Tty / IO::Pty,
-          #   which don't build on Windows ("This module requires a POSIX
-          #   compliant system to work").
-          # - Pin to NJM/IPC-Run-20250809.0 because TODDR/IPC-Run-20260322.0
-          #   broke postgres tap tests on Windows (changed pipe stdio
-          #   handling). See upstream pg-vm-images commit ff5238afa3 and
-          #   the thread at
-          #   https://postgr.es/m/CAN55FZ06xanSbJdHe-CurjX_qNuBWZDEvS1kAk36L38YCtZXnw%40mail.gmail.com
-          echo ::group::cpan_ipc_run
-          "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
-          if (!$?) { throw 'cmdfail' }
-          perl -mIPC::Run -e 1
-          if (!$?) { throw 'cmdfail' }
-          echo ::endgroup::
-
-      - &window_setup_hosts_step
-        name: Setup hosts file
-        shell: pwsh
-        run: |
-          Add-Content c:\Windows\System32\Drivers\etc\hosts "127.0.0.1 pg-loadbalancetest"
-          Add-Content c:\Windows\System32\Drivers\etc\hosts "127.0.0.2 pg-loadbalancetest"
-          Add-Content c:\Windows\System32\Drivers\etc\hosts "127.0.0.3 pg-loadbalancetest"
-
-      - &windows_setup_socket_dir_step
-        name: Setup socket directory
-        shell: cmd
-        run: |
-          mkdir "%RUNNER_TEMP%\pgsock"
-          echo PG_REGRESS_SOCK_DIR=%RUNNER_TEMP%\pgsock>>"%GITHUB_ENV%"
-
-      - &windows_setup_debugger_step
-        name: Setup Windows debugger
-        shell: pwsh
-        run: src/tools/ci/gha_setup_windows_debugger.ps1
-
-      # The Visual Studio version and edition depend on the runner image.
-      - name: Locate Visual Studio
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
-          if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
-          Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
-
-      - name: Configure
-        run: |
-          call "%VCVARSALL%" x64
-          meson setup ^
-            --backend ninja ^
-            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
-            ${{env.MESON_FEATURES}} ^
-            --buildtype debug ^
-            -Db_pch=true ^
-            -DTAR=${{env.TAR}} ^
-            build
-
-      - name: Build
-        run: |
-          call "%VCVARSALL%" x64
-          ninja -C build ${{env.MBUILD_TARGET}} || exit 1
-          ninja -C build -t missingdeps
-
-      - name: Test world
-        env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
-          ADDITIONAL_SETUP: |
-            call "%VCVARSALL%" x64
-        run: *meson_test_world_cmd
-
-      - *upload_logs_step
-
-
-  # Job: Windows - MinGW - Meson
-  windows-mingw:
-    name: Windows - MinGW - Meson
-    needs: [setup, sanity-check]
-    if: |
-      !cancelled() &&
-      needs.setup.outputs.mingw == 'true' &&
-      needs.sanity-check.result != 'failure'
-    runs-on: ${{ needs.setup.outputs.runs_on_windows }}
-    timeout-minutes: 60
-    env:
-      # Avoid port conflicts between concurrent tap tests
-      PG_TEST_USE_UNIX_SOCKETS: 1
-      TAR: "c:/windows/system32/tar.exe"
-
-      MSYS: winjitdebug
-
-      # Keep -Dnls explicitly disabled, as the number of files it creates
-      # causes a noticeable slowdown.
-      MESON_FEATURES: >-
-        -Dnls=disabled
-
-      CCACHE_MAXSIZE: "500M"
-      CCACHE_SLOPPINESS: pch_defines,time_macros
-      CCACHE_DEPEND: 1
-
-    defaults:
-      run:
-        shell: msys2 {0}
-
-    steps:
-      - *windows_disable_defender_step
-      - *window_setup_hosts_step
-      - *checkout_step
-
-      # The pre-existing msys install is on C:\, often a rather slow system
-      # disk, whereas the workspace is often on a faster, ephemeral disk.
-      # Using the pre-existing msys would often increase the total runtime of
-      # this task by ~15 minutes.
-      #
-      # Instead we use msys2/setup-msys2 to set up our own install. That's
-      # faster than moving the install from C:\, and also works when the
-      # workspace is not on a separate disk. setup-msys2 automatically chooses
-      # a path relative to the temp dir, which is not on C:\ for GitHub hosted
-      # runners.
-      - name: Install MSYS2
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
-        with:
-          msystem: UCRT64
-          # We don't want using an msys bash to "hide" all the other already
-          # installed tools, that would require us to install tools into msys
-          # that are already available otherwise.
-          path-type: inherit
-          update: true
-          install: >-
-            bison flex
-          # name:p means MINGW_PACKAGE_PREFIX-only
-          pacboy: >-
-            ccache:p
-            gcc:p
-            icu:p
-            libxml2:p
-            libxslt:p
-            lz4:p
-            make:p
-            meson:p
-            perl:p
-            pkgconf:p
-            readline:p
-            zlib:p
-            zstd:p
-
-      - *nix_sysinfo_step
-
-      - name: Install additional dependencies
-        run: |
-          # Pin IPC::Run to NJM/IPC-Run-20250809.0; TODDR/IPC-Run-20260322.0
-          # broke postgres tap tests on Windows (pipe stdio handling).
-          # See pg-vm-images commit ff5238afa3.
-          echo ::group::cpan_ipc_run
-          (echo; echo o conf recommends_policy 0; echo notest install NJM/IPC-Run-20250809.0.tar.gz) | cpan
-          perl -mIPC::Run -e 1
-          echo ::endgroup::
-
-      - *windows_setup_socket_dir_step
-
-      - *windows_setup_debugger_step
-
-      - *ccache_restore_default_step
-      - *ccache_restore_branch_step
-
-      - name: Configure
-        run: |
-          meson setup \
-            ${{env.MESON_COMMON_PG_CONFIG_ARGS}} \
-            -Db_pch=true \
-            ${{env.MESON_COMMON_FEATURES}} \
-            ${{env.MESON_FEATURES}} \
-            -DTAR=${{env.TAR}} \
-            build
-
-      - name: Build
-        run: *ninja_build_cmd
-
-      - *ccache_decide_save_step
-      - *ccache_save_step
-
-      - name: Test world
-        run: *meson_test_world_cmd
 
       - *upload_logs_step
 
@@ -1226,15 +912,16 @@ jobs:
         -Dsystemd=enabled
         -Duuid=ossp
 
-      PARALLEL_CHECKS: 7
+      PARALLEL_CHECKS: 6
 
     steps:
       - *nix_sysinfo_step
       - *checkout_step
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
+      - *install_libxtc_step
 
-      # Share the runner's CPUs between the seven parallel builds below,
+      # Share the runner's CPUs between the six parallel builds below,
       # rather than letting each ninja invocation use all of them.
       - name: Set build concurrency
         run: |
@@ -1294,19 +981,6 @@ jobs:
               CONF: ${{env.MESON_COMMON_FEATURES}} ${{env.MESON_FEATURES}} -Dcassert=true -Ddtrace=enabled
               CC: ccache clang
               CXX: ccache clang++
-            run: *compiler_warnings_cmd
-
-          - name: mingw warnings (cross compilation)
-            if: ${{ !cancelled() }}
-            env:
-              BUILD_DIR: build/mingw
-              CONF: >-
-                --cross-file src/tools/ci/mingw-cross-file.txt
-                -Db_pch=true
-                -Dcassert=true
-                -Dauto_features=disabled
-                -Dzlib=enabled
-              MBUILD_TARGET: all
             run: *compiler_warnings_cmd
 
           ###
