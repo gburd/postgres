@@ -809,7 +809,7 @@ incompatible_module_backend_model_error(const char *libname,
 					libname),
 			 errdetail("The active backend model is \"%s\", but the library is process-only.",
 					   module_backend_model_name(required_backend_model)),
-			 errhint("Connect to the port that \"%s\" specifies to use this library.",
+			 errhint("Set \"%s\" and connect to that port to use this library.",
 					 "process_port")));
 }
 

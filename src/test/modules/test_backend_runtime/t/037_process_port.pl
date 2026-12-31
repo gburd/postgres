@@ -10,6 +10,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes qw(usleep);
 
 my $node = PostgreSQL::Test::Cluster->new('process_port');
 my $process_port = PostgreSQL::Test::Cluster::get_free_port();
@@ -42,7 +43,7 @@ my ($ret, $stdout, $stderr) =
   $node->psql('postgres', 'CREATE EXTENSION test_radixtree',
 	connstr => $connstr{fiber});
 isnt($ret, 0, 'a fiber cannot load the library');
-like($stderr, qr/Connect to the port that "process_port" specifies/,
+like($stderr, qr/Set "process_port" and connect to that port/,
 	'the error says how to use it');
 $node->safe_psql('postgres', 'CREATE EXTENSION test_radixtree',
 	connstr => $connstr{process});
@@ -82,11 +83,14 @@ UPDATE t SET v = v + 1;
 
 	$two->query_safe('LISTEN c');
 	$one->query_safe("NOTIFY c, 'hello'");
-	ok( $node->poll_query_until(
-			'postgres',
-			"SELECT pg_notification_queue_usage() = 0"),
-		"$label: the notification is consumed");
-	like($two->query('SELECT 1'), qr/hello/, "$label: and is received");
+	my $received = '';
+	for (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+	{
+		$received = $two->query('SELECT 1');
+		last if $received =~ /hello/;
+		usleep(100_000);
+	}
+	like($received, qr/hello/, "$label: the second is notified");
 
 	# Sleep in this session, not in a parallel worker.
 	$two->query_safe('SET debug_parallel_query = off');
@@ -131,6 +135,59 @@ SELECT count(*) = 7200 AND
 FROM pgbench_history}),
 	't',
 	'no update was lost');
+
+# A program that a fiber waits for must not hold up a new process, nor may the
+# process keep the program's input open.
+my $dir = PostgreSQL::Test::Utils::tempdir();
+my $copy = $node->background_psql('postgres');
+$copy->query_until(
+	qr/start/, qq{
+\\echo start
+COPY t (id) FROM PROGRAM 'while ! test -e $dir/go; do sleep 0.1; done; echo 2';
+});
+my $process =
+  $node->background_psql('postgres', connstr => $connstr{process});
+is($process->query_safe('SELECT 1'),
+	'1', 'a process starts during COPY FROM PROGRAM');
+append_to_file("$dir/go", "x\n");
+is($copy->query_safe('SELECT count(*) FROM t'), '2', 'and COPY goes on');
+$copy->query_until(
+	qr/start/, qq{
+\\echo start
+COPY (SELECT 1 FROM pg_sleep(1)) TO PROGRAM 'cat > /dev/null';
+});
+my $process2 =
+  $node->background_psql('postgres', connstr => $connstr{process});
+$process2->query_safe('SELECT 1');
+is($copy->query_safe('SELECT 3'), '3', 'COPY TO PROGRAM sees the end of input');
+$copy->quit;
+
+# When a backend crashes, no process is left that could still write, even one
+# that does not wait for anything.
+my $busy = $process->query_safe('SELECT pg_backend_pid()');
+my $victim = $process2->query_safe('SELECT pg_backend_pid()');
+$process->query_until(
+	qr/start/, q{
+\echo start
+DO $$ BEGIN LOOP END LOOP; END $$;
+});
+ok( $node->poll_query_until(
+		'postgres',
+		"SELECT state = 'active' FROM pg_stat_activity WHERE pid = $busy"),
+	'a process is busy');
+kill 'KILL', $victim;
+for (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+{
+	last if !-e $node->data_dir . '/postmaster.pid';
+	usleep(100_000);
+}
+ok(!-e $node->data_dir . '/postmaster.pid', 'the server exits');
+ok(!kill(0, $busy), 'and the busy process is gone');
+$process->{run}->finish;
+$process2->{run}->finish;
+$node->_update_pid(0);
+$node->start;
+is($node->safe_psql('postgres', 'SELECT 1'), '1', 'the server starts again');
 
 $node->stop;
 done_testing();

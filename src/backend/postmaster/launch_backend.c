@@ -540,7 +540,9 @@ postmaster_backend_thread_launch(PMChild *pmchild,
 	{
 		thread_start->startup_data = *((BackendStartupData *) startup_data);
 		thread_start->client_sock = *client_sock;
-		thread_start->client_sock.sock = dup(client_sock->sock);
+		/* Processes started later must not keep the connection open. */
+		thread_start->client_sock.sock =
+			fcntl(client_sock->sock, F_DUPFD_CLOEXEC, 0);
 	}
 	else if (child_type == B_BG_WORKER)
 	{
@@ -659,6 +661,7 @@ postmaster_process_fallback_launch(PMChild *pmchild, int child_slot,
 		return false;
 	}
 
+	((BackendStartupData *) startup_data)->fork_started = GetCurrentTimestamp();
 	pid = internal_forkexec(B_BACKEND, child_slot,
 							startup_data, startup_data_len, client_sock);
 	if (pid < 0)
@@ -1348,8 +1351,11 @@ internal_forkexec(BackendType child_kind, int child_slot,
 			ereport(LOG,
 					(errmsg("could not execute server process \"%s\": %m",
 							postgres_exec_path)));
-			/* We're already in the child process here, can't return */
-			exit(1);
+			/*
+			 * We're already in the child process here, can't return.  Do not
+			 * flush copies of other sessions' streams, as exit() would.
+			 */
+			_exit(1);
 		}
 	}
 

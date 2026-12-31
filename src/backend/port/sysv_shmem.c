@@ -265,7 +265,12 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 
 	/* The address space can be too small for our choice of address. */
 	if (memAddress == (void *) -1 && address_is_default)
-		memAddress = shmat(shmid, NULL, PG_SHMAT_FLAGS);
+	{
+		elog(DEBUG1, "shmat(id=%d, addr=%p, flags=0x%x) failed: %m",
+			 shmid, requestedAddress, PG_SHMAT_FLAGS);
+		requestedAddress = NULL;
+		memAddress = shmat(shmid, requestedAddress, PG_SHMAT_FLAGS);
+	}
 
 	if (memAddress == (void *) -1)
 		elog(FATAL, "shmat(id=%d, addr=%p, flags=0x%x) failed: %m",

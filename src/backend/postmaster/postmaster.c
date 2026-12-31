@@ -488,6 +488,7 @@ static bool thread_child_signal_interrupt(PMChild *pmchild, int signal,
 										  PgBackendInterruptType *interrupt);
 static bool SignalChildren(int signal, BackendTypeMask targetMask);
 static void TerminateChildren(int signal);
+static void KillProcessChildren(void);
 static int	CountChildren(BackendTypeMask targetMask);
 static void LaunchMissingBackgroundProcesses(void);
 static void maybe_start_bgworkers(void);
@@ -1589,6 +1590,11 @@ OpenProcessPort(void)
 		}
 	}
 
+	if (elemlist != NIL && NumListenSockets == first)
+		ereport(FATAL,
+				(errmsg("could not create any TCP/IP sockets for \"%s\"",
+						"process_port")));
+
 	elemlist = NIL;
 	if (Unix_socket_directories &&
 		SplitDirectoriesString(pstrdup(Unix_socket_directories), ',', &elemlist))
@@ -1893,6 +1899,7 @@ ServerLoop(void)
 		{
 			ereport(LOG,
 					(errmsg("terminating threaded server runtime after backend fiber crash")));
+			KillProcessChildren();
 			ExitPostmaster(1);
 		}
 
@@ -1944,6 +1951,7 @@ ServerLoop(void)
 		{
 			ereport(LOG,
 					(errmsg("terminating threaded server runtime after backend fiber crash")));
+			KillProcessChildren();
 			ExitPostmaster(1);
 		}
 
@@ -2049,6 +2057,7 @@ ServerLoop(void)
 				 * actually a successful stop.  Status 1 marks it as an
 				 * unclean shutdown, which it is.
 				 */
+				KillProcessChildren();
 				ExitPostmaster(1);
 			}
 		}
@@ -2719,6 +2728,7 @@ process_pm_child_exit(void)
 				ereport(LOG,
 						(errmsg("terminating threaded server runtime after system logger exit"),
 						 errdetail("The system logger cannot be restarted once the threaded runtime is running.")));
+				KillProcessChildren();
 				ExitPostmaster(1);
 			}
 
@@ -3178,6 +3188,7 @@ HandleChildCrash(int pid, int exitstatus, const char *procname)
 	{
 		ereport(LOG,
 				(errmsg("terminating threaded server runtime after child crash")));
+		KillProcessChildren();
 		ExitPostmaster(1);
 	}
 
@@ -4094,6 +4105,31 @@ SignalChildren(int signal, BackendTypeMask targetMask)
 		signaled = true;
 	}
 	return signaled;
+}
+
+/*
+ * Kill the backends that are processes, and wait until they are gone.
+ *
+ * Call this before exiting because of a crash.  Exiting removes the lock file
+ * and the shared memory segment, so nothing would stop a new server from
+ * starting while an old backend still writes to the data directory.
+ */
+static void
+KillProcessChildren(void)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &ActiveChildList)
+	{
+		PMChild    *bp = dlist_container(PMChild, elem, iter.cur);
+
+		if (!PostmasterChildIsProcess(bp) || bp->pid <= 0 ||
+			bp->bkend_type == B_LOGGER)
+			continue;
+		signal_child(bp, SIGKILL);
+		while (waitpid(bp->pid, NULL, 0) < 0 && errno == EINTR)
+			;
+	}
 }
 
 /*
