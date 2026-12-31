@@ -25,9 +25,31 @@
 #include "storage/waiteventset.h"
 #include "utils/backend_runtime.h"
 #include "utils/resowner.h"
+#include "postmaster/pg_xtc_carrier.h"	/* xtc_in_backend_fiber */
+#include "xtc_proc.h"					/* xtc_self / xtc_proc_wake / xtc_pid_t */
 
-/* A common WaitEventSet used to implement WaitLatch() */
-static WaitEventSet *LatchWaitSet;
+/*
+ * If the caller is a fiber, record it as the latch's owner, so that
+ * SetLatch() can wake it.  Otherwise, record that the owner is not a fiber.
+ */
+static inline void
+latch_set_fiber_owner(Latch *latch)
+{
+	xtc_pid_t	self = xtc_self();
+
+	if (!xtc_pid_is_none(self))
+	{
+		latch->owner_fiber_valid = true;
+		latch->owner_fiber_loop = self.loop_id;
+		latch->owner_fiber_local = self.local_id;
+		latch->owner_fiber_gen = self.gen;
+	}
+	else
+		latch->owner_fiber_valid = false;
+}
+
+/* A backend-local WaitEventSet used to implement WaitLatch() */
+#define LatchWaitSet (*PgCurrentLatchWaitSetRef())
 
 /* The positions of the latch and PM death events in LatchWaitSet */
 #define LatchWaitSetLatchPos 0
@@ -67,6 +89,12 @@ InitLatch(Latch *latch)
 	latch->is_set = false;
 	latch->maybe_sleeping = false;
 	latch->owner_pid = MyProcPid;
+#ifndef WIN32
+	latch->owner_wakeup_fd = GetWaitEventSetLatchWakeupFd();
+	latch->owner_thread = pthread_self();
+	latch->owner_thread_valid = true;
+#endif
+	latch_set_fiber_owner(latch);
 	latch->is_shared = false;
 
 #ifdef WIN32
@@ -112,6 +140,11 @@ InitSharedLatch(Latch *latch)
 	latch->is_set = false;
 	latch->maybe_sleeping = false;
 	latch->owner_pid = 0;
+#ifndef WIN32
+	latch->owner_wakeup_fd = -1;
+	latch->owner_thread_valid = false;
+#endif
+	latch->owner_fiber_valid = false;
 	latch->is_shared = true;
 }
 
@@ -137,6 +170,12 @@ OwnLatch(Latch *latch)
 		elog(PANIC, "latch already owned by PID %d", owner_pid);
 
 	latch->owner_pid = MyProcPid;
+#ifndef WIN32
+	latch->owner_wakeup_fd = GetWaitEventSetLatchWakeupFd();
+	latch->owner_thread = pthread_self();
+	latch->owner_thread_valid = true;
+#endif
+	latch_set_fiber_owner(latch);
 }
 
 /*
@@ -149,6 +188,11 @@ DisownLatch(Latch *latch)
 	Assert(latch->owner_pid == MyProcPid);
 
 	latch->owner_pid = 0;
+#ifndef WIN32
+	latch->owner_wakeup_fd = -1;
+	latch->owner_thread_valid = false;
+#endif
+	latch->owner_fiber_valid = false;
 }
 
 /*
@@ -293,6 +337,11 @@ SetLatch(Latch *latch)
 {
 #ifndef WIN32
 	pid_t		owner_pid;
+	int			owner_wakeup_fd;
+	pthread_t	owner_thread;
+	bool		owner_thread_valid;
+	bool		same_owner_thread;
+	bool		sibling_thread_owner;
 #else
 	HANDLE		handle;
 #endif
@@ -304,16 +353,25 @@ SetLatch(Latch *latch)
 	 */
 	pg_memory_barrier();
 
-	/* Quick exit if already set */
+	/*
+	 * Quick exit if already set, unless the owner is a fiber that may be
+	 * asleep.
+	 *
+	 * A fiber can be parked although its latch is set, if it has not reset
+	 * the latch since an earlier wakeup.  Returning here would leave it
+	 * parked, so wake it again.  That is harmless if it is running.
+	 */
 	if (latch->is_set)
-		return;
-
-	latch->is_set = true;
+	{
+		if (!(latch->maybe_sleeping && latch->owner_fiber_valid &&
+			  latch->owner_pid == MyProcPid))
+			return;
+		/* fiber owner may be parked: fall through to re-deliver its wake */
+	}
+	else
+		latch->is_set = true;
 
 	pg_memory_barrier();
-	if (!latch->maybe_sleeping)
-		return;
-
 #ifndef WIN32
 
 	/*
@@ -339,14 +397,76 @@ SetLatch(Latch *latch)
 	 * that happen before they enter the loop.
 	 */
 	owner_pid = latch->owner_pid;
+	owner_wakeup_fd = latch->owner_wakeup_fd;
+	owner_thread = latch->owner_thread;
+	owner_thread_valid = latch->owner_thread_valid;
+	same_owner_thread = (owner_thread_valid &&
+						 pthread_equal(owner_thread, pthread_self()));
+	sibling_thread_owner = (owner_pid == MyProcPid &&
+							!same_owner_thread &&
+							(owner_wakeup_fd >= 0 || owner_thread_valid));
+
+	if (!latch->maybe_sleeping && !sibling_thread_owner)
+		return;
 	if (owner_pid == 0)
 		return;
 	else if (owner_pid == MyProcPid)
-		WakeupMyProc();
+	{
+		/*
+		 * Fibers that share a thread have separate wakeup descriptors, so the
+		 * thread does not identify the owner.  Always use the owner's
+		 * descriptor.
+		 */
+		if (latch->owner_fiber_valid && owner_wakeup_fd >= 0)
+			WakeupOtherProcFd(owner_wakeup_fd);
+		else
+		if (!same_owner_thread && owner_wakeup_fd >= 0)
+			WakeupOtherProcFd(owner_wakeup_fd);
+		else if (!same_owner_thread && owner_thread_valid)
+			pthread_kill(owner_thread, SIGURG);
+		else
+			WakeupMyProc();
+
+		/*
+		 * Explicitly wake the owner fiber even when it shares our thread: thread
+		 * identity does not identify the waiting fiber.  Pair the fd wake above
+		 * with xtc_proc_wake() so the parked fiber re-checks.  It delivers no
+		 * message; spurious wakes, including self-wakes, are harmless when the
+		 * fiber is not parked, already runnable, or gone.  Only reachable when
+		 * the setter is IN THIS PROCESS (owner_pid == MyProcPid);
+		 * a forked server-owned worker in another address space takes the
+		 * cross-process WakeupOtherProc() path below and cannot poke this
+		 * process's loops -- that case (e.g. a forked io worker completing a
+		 * fiber backend's AIO) is why such completers must run in-process as
+		 * thread carriers, not forks.
+		 */
+		if (latch->owner_fiber_valid)
+		{
+			xtc_pid_t	owner_fiber;
+
+			owner_fiber.loop_id = latch->owner_fiber_loop;
+			owner_fiber.local_id = latch->owner_fiber_local;
+			owner_fiber.gen = latch->owner_fiber_gen;
+			if (!xtc_pid_is_none(owner_fiber))
+				(void) xtc_proc_wake(owner_fiber);
+		}
+	}
+	else if (latch->owner_fiber_valid && owner_pid == PostmasterPid)
+	{
+		/*
+		 * A threaded backend owns the latch, and only code in the postmaster's
+		 * address space can wake its fiber, so ask the postmaster to; see
+		 * WakeThreadedProcs().
+		 */
+		SendPostmasterSignal(PMSIGNAL_WAKE_THREADED_PROCS);
+	}
 	else
 		WakeupOtherProc(owner_pid);
 
 #else
+
+	if (!latch->maybe_sleeping)
+		return;
 
 	/*
 	 * See if anyone's waiting for the latch. It can be the current process if
