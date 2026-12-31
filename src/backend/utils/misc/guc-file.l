@@ -362,7 +362,7 @@ ParseConfigFp(FILE *fp, const char *config_file, int depth, int elevel,
 	int			errorcount;
 	int			token;
 
-	if (sigsetjmp(flex_fatal_jmp, 1) == 0)
+	if (sigsetjmp(flex_fatal_jmp, 0) == 0)
 		GUC_flex_fatal_jmp = &flex_fatal_jmp;
 	else
 	{

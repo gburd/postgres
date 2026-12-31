@@ -25,5 +25,9 @@ tests += {
       'partition-addition',
       'partition-removal-1',
     ],
+    'regress_args': ['--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf')],
+    # Process-only modules need the fallback config, which a
+    # running server does not have.
+    'runningcheck': false,
   },
 }

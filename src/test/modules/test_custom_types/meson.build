@@ -29,5 +29,9 @@ tests += {
     'sql': [
       'test_custom_types',
     ],
+    'regress_args': ['--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf')],
+    # Process-only modules need the fallback config, which a
+    # running server does not have.
+    'runningcheck': false,
   },
 }

@@ -100,6 +100,9 @@ REGRESS = \
 	plpython_subtransaction \
 	plpython_transaction \
 	plpython_drop
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 include $(top_srcdir)/src/Makefile.shlib
 

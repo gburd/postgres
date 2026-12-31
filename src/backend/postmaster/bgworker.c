@@ -322,7 +322,7 @@ BackgroundWorkerStateChange(bool allow_new_workers)
 			{
 				rw->rw_terminate = true;
 				if (rw->rw_pid != 0)
-					kill(rw->rw_pid, SIGTERM);
+					PostmasterSignalPIDForWorker(rw->rw_pid, SIGTERM);
 				else
 				{
 					/* Report never-started, now-terminated worker as dead. */
@@ -366,7 +366,7 @@ BackgroundWorkerStateChange(bool allow_new_workers)
 			slot->in_use = false;
 
 			if (notify_pid != 0)
-				kill(notify_pid, SIGUSR1);
+				PostmasterNotifyPIDForWorker(notify_pid);
 
 			continue;
 		}
@@ -497,7 +497,7 @@ ReportBackgroundWorkerPID(RegisteredBgWorker *rw)
 	slot->pid = rw->rw_pid;
 
 	if (rw->rw_worker.bgw_notify_pid != 0)
-		kill(rw->rw_worker.bgw_notify_pid, SIGUSR1);
+		PostmasterNotifyPIDForWorker(rw->rw_worker.bgw_notify_pid);
 }
 
 /*
@@ -532,7 +532,7 @@ ReportBackgroundWorkerExit(RegisteredBgWorker *rw)
 		ForgetBackgroundWorker(rw);
 
 	if (notify_pid != 0)
-		kill(notify_pid, SIGUSR1);
+		PostmasterNotifyPIDForWorker(notify_pid);
 }
 
 /*
@@ -594,7 +594,7 @@ ForgetUnstartedBackgroundWorkers(void)
 
 			ForgetBackgroundWorker(rw);
 			if (notify_pid != 0)
-				kill(notify_pid, SIGUSR1);
+				PostmasterNotifyPIDForWorker(notify_pid);
 		}
 	}
 }
@@ -849,7 +849,7 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	 *
 	 * We just need to clean up, report the error, and go away.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_worker) != 0)
 	{
 		/* Since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;
@@ -898,6 +898,9 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	 */
 	entrypt = LookupBackgroundWorkerFunction(worker->bgw_library_name,
 											 worker->bgw_function_name);
+
+	if (threaded_worker)
+		ThreadedBackendStartupComplete();
 
 	/*
 	 * Note that in normal processes, we would call InitPostgres here.  For a

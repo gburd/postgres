@@ -7,6 +7,9 @@ OBJS = \
 PGFILEDESC = "test_oat_hooks - example use of object access hooks"
 
 REGRESS = test_oat_hooks alter_table
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 # disable installcheck for now
 NO_INSTALLCHECK = 1

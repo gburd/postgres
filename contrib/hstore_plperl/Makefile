@@ -11,6 +11,9 @@ EXTENSION = hstore_plperl hstore_plperlu
 DATA = hstore_plperl--1.0.sql hstore_plperlu--1.0.sql
 
 REGRESS = hstore_plperl hstore_plperlu create_transform
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 EXTRA_INSTALL = contrib/hstore
 
 ifdef USE_PGXS

@@ -62,8 +62,11 @@ fork_process(void)
 	 * install their own handlers before unblocking, to avoid races where they
 	 * might run the postmaster's handler and miss an important control
 	 * signal. With more analysis this could potentially be relaxed.
+	 *
+	 * The postmaster may have other threads, which must keep their signals
+	 * blocked; sigprocmask() would change their masks too on macOS.
 	 */
-	sigprocmask(SIG_SETMASK, &BlockSig, &save_mask);
+	pthread_sigmask(SIG_SETMASK, &BlockSig, &save_mask);
 	result = fork();
 	if (result == 0)
 	{
@@ -121,7 +124,7 @@ fork_process(void)
 	else
 	{
 		/* in parent, restore signal mask */
-		sigprocmask(SIG_SETMASK, &save_mask, NULL);
+		pthread_sigmask(SIG_SETMASK, &save_mask, NULL);
 	}
 
 	return result;

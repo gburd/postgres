@@ -291,8 +291,11 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 	 * recovery.  It might seem that this policy makes the HOLD_INTERRUPTS()
 	 * call redundant, but it is not since InterruptPending might be set
 	 * already.
+	 *
+	 * A thread always has its signals blocked and must not do this: on macOS,
+	 * restoring the mask would change that of every thread.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_worker) != 0)
 	{
 		/* Since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;

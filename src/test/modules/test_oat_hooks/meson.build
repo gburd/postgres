@@ -25,7 +25,9 @@ tests += {
       'test_oat_hooks',
       'alter_table',
     ],
-    'regress_args': ['--no-locale', '--encoding=UTF8'],
+    'regress_args': ['--no-locale', '--encoding=UTF8',
+      '--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf'),
+    ],
     'runningcheck': false,
   },
 }

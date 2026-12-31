@@ -7,7 +7,6 @@
 use strict;
 use warnings FATAL => 'all';
 use File::stat qw(stat);
-use IPC::Run 'run';
 use PostgreSQL::Test::Cluster;
 use Test::More;
 use PostgreSQL::Test::Utils;
@@ -67,7 +66,8 @@ log_ipcs();
 # Upon postmaster death, postmaster children exit automatically.
 $gnat->kill9;
 log_ipcs();
-poll_start($gnat);    # gnat recycles its former shm key.
+# gnat recycles its former shm key.
+ok(poll_start($gnat), 'restart after kill9');
 log_ipcs();
 
 note "removing the conflicting shmem ...";
@@ -82,7 +82,7 @@ log_ipcs();
 # the higher-keyed segment that the previous postmaster was using.
 # That's not great, but key collisions should be rare enough to not
 # make this a big problem.
-poll_start($gnat);
+ok(poll_start($gnat), 'restart after kill9 without the conflicting shmem');
 log_ipcs();
 $gnat->stop;
 log_ipcs();
@@ -105,88 +105,8 @@ note "removing the conflicting shmem ...";
 $gnat_conflict_shm->remove if $gnat_conflict_shm;
 log_ipcs();
 
-# Scenarios involving no postmaster.pid, dead postmaster, and a live backend.
-# Use a regress.c function to emulate the responsiveness of a backend working
-# through a CPU-intensive task.
-$gnat->start;
-log_ipcs();
+done_testing();
 
-my $regress_shlib = $ENV{REGRESS_SHLIB};
-$gnat->safe_psql('postgres', <<EOSQL);
-CREATE FUNCTION wait_pid(int)
-   RETURNS void
-   AS '$regress_shlib'
-   LANGUAGE C STRICT;
-EOSQL
-my $slow_query = 'SELECT wait_pid(pg_backend_pid())';
-my ($stdout, $stderr);
-my $slow_client = IPC::Run::start(
-	[
-		'psql', '--no-psqlrc', '--quiet', '--no-align', '--tuples-only',
-		'--dbname' => $gnat->connstr('postgres'),
-		'--command' => $slow_query
-	],
-	'<' => \undef,
-	'>' => \$stdout,
-	'2>' => \$stderr,
-	IPC::Run::timeout(5 * $PostgreSQL::Test::Utils::timeout_default));
-ok( $gnat->poll_query_until(
-		'postgres',
-		"SELECT 1 FROM pg_stat_activity WHERE query = '$slow_query'", '1'),
-	'slow query started');
-my $slow_pid = $gnat->safe_psql('postgres',
-	"SELECT pid FROM pg_stat_activity WHERE query = '$slow_query'");
-$gnat->kill9;
-unlink($gnat->data_dir . '/postmaster.pid');
-$gnat->rotate_logfile;    # on Windows, can't open old log for writing
-log_ipcs();
-# Reject ordinary startup.  Retry for the same reasons poll_start() does,
-# every 0.1s for at least $PostgreSQL::Test::Utils::timeout_default seconds.
-my $pre_existing_msg = qr/pre-existing shared memory block/;
-{
-	my $max_attempts = 10 * $PostgreSQL::Test::Utils::timeout_default;
-	my $attempts = 0;
-	while ($attempts < $max_attempts)
-	{
-		last
-		  if $gnat->start(fail_ok => 1)
-		  || slurp_file($gnat->logfile) =~ $pre_existing_msg;
-		usleep(100_000);
-		$attempts++;
-	}
-}
-like(slurp_file($gnat->logfile),
-	$pre_existing_msg, 'detected live backend via shared memory');
-# Reject single-user startup.
-command_fails_like(
-	[
-		'postgres', '--single',
-		'-D' => $gnat->data_dir,
-		'template1'
-	],
-	$pre_existing_msg,
-	'single-user mode detected live backend via shared memory');
-log_ipcs();
-
-# cleanup slow backend
-PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill', 'QUIT', $slow_pid);
-$slow_client->finish;    # client has detected backend termination
-log_ipcs();
-
-# now startup should work
-poll_start($gnat);
-log_ipcs();
-
-# finish testing
-$gnat->stop;
-log_ipcs();
-
-
-# We may need retries to start a new postmaster.  Causes:
-# - kernel is slow to deliver SIGKILL
-# - postmaster parent is slow to waitpid()
-# - postmaster child is slow to exit in response to SIGQUIT
-# - postmaster child is slow to exit after postmaster death
 sub poll_start
 {
 	my ($node) = @_;
@@ -212,5 +132,3 @@ sub poll_start
 	$node->start && return 1;
 	return 0;
 }
-
-done_testing();

@@ -223,6 +223,7 @@ pq_init(ClientSocket *client_sock)
 	port = palloc0_object(Port);
 	MemoryContextSwitchTo(oldcontext);
 	port->sock = client_sock->sock;
+	port->ssl_prenegotiated = client_sock->ssl_negotiated;
 	memcpy(&port->raddr.addr, &client_sock->raddr.addr, client_sock->raddr.salen);
 	port->raddr.salen = client_sock->raddr.salen;
 
@@ -890,40 +891,155 @@ Setup_AF_UNIX(const char *sock_path)
 
 
 /*
- * AcceptConnection -- accept a new connection with client using
- *		server port.  Fills *client_sock with the FD and endpoint info
- *		of the new connection.
+ * pg_prenegotiate_ssl_request -- answer a client's SSLRequest at accept time,
+ * in the postmaster, WITHOUT ever blocking on the client.
  *
- * ASSUME: that this doesn't need to be non-blocking because
- *		the Postmaster waits for the socket to be ready to accept().
+ * Threaded mode emits the SSLRequest 'N' (no-SSL) negotiation byte from the
+ * backend FIBER after handoff; under a large simultaneous connect burst on a
+ * many-core box, scheduling that fiber across the executor loops is slow enough
+ * that some clients' connect-time read of the 1-byte reply times out and they
+ * abort ("server sent an error response during SSL exchange").  Answering the
+ * 'N' here, at accept time, is scheduling-independent and eliminates that race.
  *
- * RETURNS: STATUS_OK or STATUS_ERROR
+ * SAFETY (why the postmaster can do this without risk):
+ *  - MSG_PEEK|MSG_DONTWAIT: a SINGLE non-blocking peek of up to 8 bytes.  If
+ *    fewer than 8 are available (slow client) it does NOTHING and returns
+ *    false -- the postmaster never blocks, never loops, never waits on data.
+ *  - It consumes + answers ONLY an exact 8-byte SSLRequest (len==8 &&
+ *    code==NEGOTIATE_SSL_CODE); a GSSRequest, a plain startup packet, a cancel
+ *    request, or anything else is left untouched for the fiber to handle.
+ *  - The reply is a single non-blocking send of 1 byte on a socket whose send
+ *    buffer is empty, so it cannot block either.
+ *  - No new MITM surface: this is exactly the plaintext SSLRequest->'N' exchange
+ *    PostgreSQL already performs; it only moves WHERE the 'N' is written.  The
+ *    caller gates it on !LoadedSSL (SSL off) && TCP, so when SSL is enabled
+ *    the fiber still runs the real negotiation/secure_open_server.
+ *
+ * On success (SSLRequest consumed + 'N' sent) sets sock->ssl_negotiated = true
+ * and returns true; the client then sends its real startup packet, which the
+ * fiber's ProcessStartupPacket reads (ssl_done initialized from the flag).
+ */
+bool
+pg_prenegotiate_ssl_request(ClientSocket *sock)
+{
+#ifndef WIN32
+	unsigned char	buf[8];
+	ssize_t			n;
+	uint32			len;
+	uint32			code;
+	char			reply = 'N';
+
+	sock->ssl_negotiated = false;
+
+	/* Non-blocking PEEK: inspect without consuming; never wait. */
+	n = recv(sock->sock, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+	if (n != (ssize_t) sizeof(buf))
+		return false;			/* <8 bytes ready, or error -> leave to fiber */
+
+	memcpy(&len, buf, 4);
+	memcpy(&code, buf + 4, 4);
+	len = pg_ntoh32(len);
+	code = pg_ntoh32(code);
+	if (len != 8 || code != (uint32) NEGOTIATE_SSL_CODE)
+		return false;			/* not an SSLRequest -> leave to fiber */
+
+	/* It IS an 8-byte SSLRequest.  Consume exactly those 8 bytes. */
+	n = recv(sock->sock, buf, sizeof(buf), MSG_DONTWAIT);
+	if (n != (ssize_t) sizeof(buf))
+		return false;			/* raced away; fiber will re-read */
+
+	/* Answer 'N' (no SSL).  Send buffer is empty; a 1-byte send cannot block. */
+	do
+		n = send(sock->sock, &reply, 1, MSG_DONTWAIT);
+	while (n < 0 && errno == EINTR);
+	if (n != 1)
+		return false;			/* could not send -> fiber path (rare) */
+
+	sock->ssl_negotiated = true;
+	return true;
+#else
+	sock->ssl_negotiated = false;
+	return false;
+#endif
+}
+
+/*
+ * AcceptConnectionDrain -- accept up to `max` pending connections in one call,
+ * without blocking after the backlog is drained.
+ *
+ * The threaded postmaster processes the SSLRequest/startup handshake in the
+ * backend fiber AFTER handoff, and its ServerLoop otherwise accepts only one
+ * connection per iteration.  Under a large SIMULTANEOUS connection burst that
+ * serialization makes many clients wait for the 'N' negotiation byte longer
+ * than their connect timeout, and they abort ("error response during SSL
+ * exchange").  Draining the accept backlog in a bounded batch admits a burst
+ * quickly so the handshakes are not serialized behind the whole ServerLoop.
+ *
+ * The caller passes an already-accept-ready listen fd (WL_SOCKET_ACCEPT fired).
+ * We accept it, then temporarily set the listen fd non-blocking and keep
+ * accepting until EAGAIN/EWOULDBLOCK or the batch cap, then restore blocking
+ * mode.  Each accepted socket is handed to `cb` immediately (mirrors the
+ * one-per-iteration path so slot/fiber launch happens per connection).  Returns
+ * the number of connections accepted.
+ *
+ * Non-blocking is applied to the LISTEN fd only for the duration of the drain.
  */
 int
-AcceptConnection(pgsocket server_fd, ClientSocket *client_sock)
+AcceptConnectionDrain(pgsocket server_fd, int max,
+					  void (*cb) (ClientSocket *sock))
 {
-	/* accept connection and fill in the client (remote) address */
-	client_sock->raddr.salen = sizeof(client_sock->raddr.addr);
-	if ((client_sock->sock = accept(server_fd,
-									(struct sockaddr *) &client_sock->raddr.addr,
-									&client_sock->raddr.salen)) == PGINVALID_SOCKET)
+	int			accepted = 0;
+	bool		set_nonblock = false;
+
+	while (accepted < max)
 	{
-		ereport(LOG,
-				(errcode_for_socket_access(),
-				 errmsg("could not accept new connection: %m")));
+		ClientSocket s;
+
+		s.ssl_negotiated = false;
+		s.raddr.salen = sizeof(s.raddr.addr);
+		s.sock = accept(server_fd,
+						(struct sockaddr *) &s.raddr.addr,
+						&s.raddr.salen);
+		if (s.sock == PGINVALID_SOCKET)
+		{
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;			/* backlog drained */
+			if (errno == EINTR)
+				continue;
+			ereport(LOG,
+					(errcode_for_socket_access(),
+					 errmsg("could not accept new connection: %m")));
+			pg_usleep(100000L);	/* back off briefly on a real error */
+			break;
+		}
 
 		/*
-		 * If accept() fails then postmaster.c will still see the server
-		 * socket as read-ready, and will immediately try again.  To avoid
-		 * uselessly sucking lots of CPU, delay a bit before trying again.
-		 * (The most likely reason for failure is being out of kernel file
-		 * table slots; we can do little except hope some will get freed up.)
+		 * After the first successful accept, switch the listen fd non-blocking
+		 * so the next accept() returns EAGAIN instead of blocking once the
+		 * backlog is empty.
 		 */
-		pg_usleep(100000L);		/* wait 0.1 sec */
-		return STATUS_ERROR;
+		if (!set_nonblock && accepted == 0 && max > 1)
+		{
+			if (pg_set_noblock(server_fd))
+				set_nonblock = true;
+		}
+
+		accepted++;
+		cb(&s);
+		if (s.sock != PGINVALID_SOCKET)
+		{
+			if (closesocket(s.sock) != 0)
+				elog(LOG, "could not close client socket: %m");
+		}
+
+		if (!set_nonblock)
+			break;				/* single-accept mode (max==1 or set failed) */
 	}
 
-	return STATUS_OK;
+	if (set_nonblock)
+		(void) pg_set_block(server_fd);	/* restore blocking accept */
+
+	return accepted;
 }
 
 /*

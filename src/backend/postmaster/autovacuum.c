@@ -501,8 +501,11 @@ AutoVacLauncherMain(const void *startup_data, size_t startup_data_len)
 	 * recovery.  It might seem that this policy makes the HOLD_INTERRUPTS()
 	 * call redundant, but it is not since InterruptPending might be set
 	 * already.
+	 *
+	 * A thread always has its signals blocked and must not do this: on macOS,
+	 * restoring the mask would change that of every thread.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_launcher) != 0)
 	{
 		/* since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;
@@ -610,6 +613,8 @@ AutoVacLauncherMain(const void *startup_data, size_t startup_data_len)
 		 */
 		SetConfigOption("stats_fetch_consistency", "none", PGC_SUSET, PGC_S_OVERRIDE);
 	}
+
+	ThreadedBackendStartupComplete();
 
 	/*
 	 * In emergency mode, just start a worker (unless shutdown was requested)
@@ -1528,7 +1533,7 @@ AutoVacWorkerMain(const void *startup_data, size_t startup_data_len)
 	 * seem that this policy makes the HOLD_INTERRUPTS() call redundant, but
 	 * it is not since InterruptPending might be set already.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_worker) != 0)
 	{
 		/* since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;
@@ -1589,6 +1594,9 @@ AutoVacWorkerMain(const void *startup_data, size_t startup_data_len)
 		if (pg_atomic_read_u32(&ProcGlobal->avLauncherProc) !=
 			INVALID_PROC_NUMBER)
 		{
+			if (PgRuntimeIsThreadBacked(CurrentPgRuntime))
+				(void) PostmasterSignalAutoVacLauncher();
+			else
 			{
 				PGPROC	   *launcher;
 				ProcNumber	launcher_proc;
@@ -1643,6 +1651,7 @@ AutoVacWorkerMain(const void *startup_data, size_t startup_data_len)
 		if (threaded_worker)
 			autovacuum_force_worker_gucs();
 		SetProcessingMode(NormalProcessing);
+		ThreadedBackendStartupComplete();
 		set_ps_display(dbname);
 		ereport(DEBUG1,
 				(errmsg_internal("autovacuum: processing database \"%s\"", dbname)));

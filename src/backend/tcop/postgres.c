@@ -5232,7 +5232,7 @@ PgSessionRun(PgSession *session)
 	exception_stack_ref = PgCurrentExceptionStackRefFast();
 	state->step_error_boundary_active = true;
 
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !PgRuntimeIsThreadBacked(CurrentPgRuntime)) != 0)
 	{
 		PgSessionRecoverError(session);
 
@@ -5444,6 +5444,8 @@ PostgresBootstrapSession(const char *dbname, const char *username)
 
 	Assert(CurrentPgSession != NULL);
 	PgSessionLoopStateInit(&CurrentPgSession->loop_state);
+	ThreadedBackendStartupComplete();
+
 	return CurrentPgSession;
 }
 

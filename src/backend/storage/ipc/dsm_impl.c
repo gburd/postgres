@@ -360,9 +360,12 @@ dsm_impl_posix_resize(int fd, off_t size)
 	 * for quite a long time, and is an all-or-nothing operation.  If we
 	 * allowed SIGUSR1 to interrupt us repeatedly (for example, due to
 	 * recovery conflicts), the retry loop might never succeed.
+	 *
+	 * A fiber must not change the mask of the postmaster's thread, which
+	 * sigprocmask() would do on macOS.
 	 */
 	if (IsUnderPostmaster)
-		sigprocmask(SIG_SETMASK, &BlockSig, &save_sigmask);
+		pthread_sigmask(SIG_SETMASK, &BlockSig, &save_sigmask);
 
 	pgstat_report_wait_start(WAIT_EVENT_DSM_ALLOCATE);
 #if defined(HAVE_POSIX_FALLOCATE) && defined(__linux__)
@@ -402,7 +405,7 @@ dsm_impl_posix_resize(int fd, off_t size)
 	if (IsUnderPostmaster)
 	{
 		save_errno = errno;
-		sigprocmask(SIG_SETMASK, &save_sigmask, NULL);
+		pthread_sigmask(SIG_SETMASK, &save_sigmask, NULL);
 		errno = save_errno;
 	}
 

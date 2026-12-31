@@ -33,6 +33,7 @@
 #include "storage/procnumber.h"
 #include "storage/read_stream.h"
 #include "utils/array.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
@@ -40,7 +41,11 @@
 #include "utils/wait_event.h"
 
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "test_aio",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 
 /* In shared memory */
@@ -71,6 +76,7 @@ typedef struct BlocksReadStreamData
 } BlocksReadStreamData;
 
 
+/* Points into shared memory; set once and the same in every backend. */
 static InjIoErrorState *inj_io_error_state;
 
 /* Shared memory init callbacks */
@@ -85,7 +91,25 @@ static const ShmemCallbacks inj_io_shmem_callbacks = {
 };
 
 
-static PgAioHandle *last_handle;
+/*
+ * The handle handle_get() acquired and handle_release_last() releases.  It is
+ * per session, since sessions run these test functions concurrently.
+ */
+typedef struct TestAioSessionState
+{
+	PgAioHandle *last_handle;
+} TestAioSessionState;
+
+static TestAioSessionState *
+test_aio_session_state(void)
+{
+	return (TestAioSessionState *)
+		PgSessionEnsureExtensionPrivateState("test_aio.session",
+											 sizeof(TestAioSessionState),
+											 NULL);
+}
+
+#define last_handle (test_aio_session_state()->last_handle)
 
 
 
@@ -1012,7 +1036,7 @@ inj_io_short_read_matches(PgAioHandle *ioh)
 		return false;
 
 	io_proc = GetPGProcByNumber(pgaio_io_get_owner(ioh));
-	io_pid = io_proc->pid;
+	io_pid = GetPGProcSignalPid(io_proc);
 	inj_pid = inj_io_error_state->short_read_pid;
 
 	if (inj_pid != InvalidPid && inj_pid != io_pid)
@@ -1049,7 +1073,7 @@ inj_io_completion_wait_matches(PgAioHandle *ioh)
 		return false;
 
 	io_proc = GetPGProcByNumber(pgaio_io_get_owner(ioh));
-	io_pid = io_proc->pid;
+	io_pid = GetPGProcSignalPid(io_proc);
 	inj_pid = inj_io_error_state->completion_wait_pid;
 
 	if (inj_pid != InvalidPid && inj_pid != io_pid)

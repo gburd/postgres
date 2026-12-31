@@ -64,6 +64,9 @@ REGRESS_OPTS = --dbname=$(PL_TESTDB) --dlpath=$(top_builddir)/src/test/regress
 REGRESS = plperl_setup plperl plperl_lc plperl_trigger plperl_shared \
 	plperl_elog plperl_unicode plperl_util plperl_init plperlu plperl_array \
 	plperl_call plperl_transaction plperl_env plperl_tied
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 # if Perl can support two interpreters in one backend,
 # test plperl-and-plperlu cases
 ifneq ($(PERL),)

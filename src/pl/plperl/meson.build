@@ -102,7 +102,12 @@ tests += {
       'plperl_env',
       'plperl_tied',
     ],
-    'regress_args': ['--dlpath', meson.project_build_root() / 'src/test/regress'],
+    'regress_args': ['--dlpath', meson.project_build_root() / 'src/test/regress',
+      '--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf'),
+    ],
+    # Process-only modules need the fallback config, which a
+    # running server does not have.
+    'runningcheck': false,
   },
 }
 

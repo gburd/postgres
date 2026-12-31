@@ -130,6 +130,7 @@ AuxiliaryProcessMainCommon(void)
 
 	SetProcessingMode(NormalProcessing);
 
+	ThreadedBackendStartupComplete();
 }
 
 /*

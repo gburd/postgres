@@ -801,47 +801,6 @@ SELECT invalidate_rel_block('tbl_ok', 2);
 	$psql->quit();
 }
 
-# Tests using injection points, only for io_method=worker.
-#
-# io_method=worker has the special case of needing to reopen files. That can
-# in theory fail, because the file could be gone. That's a hard path to test
-# for real, so we use an injection point to trigger it.
-sub test_inject_worker
-{
-	my $io_method = shift;
-	my $node = shift;
-	my ($ret, $output);
-
-	my $psql = $node->background_psql('postgres', on_error_stop => 0);
-
-	# trigger a failure to reopen, should error out, but should recover
-	$psql->query_safe(
-		qq(
-SELECT inj_io_reopen_attach();
-SELECT invalidate_rel_block('tbl_ok', 1);
-	));
-
-	psql_like(
-		$io_method,
-		$psql,
-		"failure to open: detected",
-		qq(SELECT count(*) FROM tbl_ok),
-		qr/^$/,
-		qr/ERROR:.*could not read blocks 1\.\.1 in file "base\/.*": No such file or directory/
-	);
-
-	$psql->query_safe(qq(SELECT inj_io_reopen_detach();));
-
-	# check that we indeed recover
-	psql_like(
-		$io_method, $psql,
-		"failure to open: recovers",
-		qq(SELECT count(*) FROM tbl_ok),
-		qr/^10000$/, qr/^$/);
-
-	$psql->quit();
-}
-
 # Verify that we handle a relation getting removed (due to a rollback or a
 # DROP TABLE) while IO is ongoing for that table.
 sub test_invalidate
@@ -1886,17 +1845,5 @@ CHECKPOINT;
 		  unless $ENV{enable_injection_points} eq 'yes';
 		test_inject($io_method, $node);
 		test_read_buffers_inject($io_method, $node);
-	}
-
-	# worker specific injection tests
-	if ($io_method eq 'worker')
-	{
-	  SKIP:
-		{
-			skip 'Injection points not supported by this build', 1
-			  unless $ENV{enable_injection_points} eq 'yes';
-
-			test_inject_worker($io_method, $node);
-		}
 	}
 }

@@ -577,7 +577,7 @@ pgarch_archiveXlog(char *xlog)
 	 * PgArchiverMain() and use PG_TRY/PG_CATCH here, but the extra code to
 	 * avoid the odd archiver restart doesn't seem worth it.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !PgRuntimeIsThreadBacked(CurrentPgRuntime)) != 0)
 	{
 		/* Since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;

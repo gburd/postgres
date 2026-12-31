@@ -21,7 +21,7 @@ TestAio::configure($node);
 $node->append_conf(
 	'postgresql.conf', qq(
 max_connections=8
-io_method=worker
+io_method=xtc
 ));
 
 $node->start();

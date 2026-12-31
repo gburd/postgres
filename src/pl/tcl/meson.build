@@ -59,7 +59,12 @@ tests += {
   'bd': meson.current_build_dir(),
   'regress': {
     'sql': pltcl_regress,
-    'regress_args': ['--load-extension=pltcl'],
+    'regress_args': ['--load-extension=pltcl',
+      '--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf'),
+    ],
+    # Process-only modules need the fallback config, which a
+    # running server does not have.
+    'runningcheck': false,
   },
 }
 

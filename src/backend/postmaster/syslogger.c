@@ -48,6 +48,7 @@
 #include "storage/latch.h"
 #include "storage/pg_shmem.h"
 #include "tcop/tcopprot.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
@@ -603,11 +604,11 @@ SysLoggerMain(const void *startup_data, size_t startup_data_len)
 /*
  * Postmaster subroutine to start a syslogger subprocess.
  */
-int
-SysLogger_Start(int child_slot)
+bool
+SysLogger_Start(PMChild *pmchild)
 {
-	pid_t		sysloggerPid;
 	char	   *filename;
+	bool		started;
 #ifdef EXEC_BACKEND
 	SysloggerStartupData startup_data;
 #endif							/* EXEC_BACKEND */
@@ -712,18 +713,20 @@ SysLogger_Start(int child_slot)
 	startup_data.syslogFile = syslogger_fdget(syslogFile);
 	startup_data.csvlogFile = syslogger_fdget(csvlogFile);
 	startup_data.jsonlogFile = syslogger_fdget(jsonlogFile);
-	sysloggerPid = postmaster_child_launch(B_LOGGER, child_slot,
-										   &startup_data, sizeof(startup_data), NULL);
+	started = postmaster_child_launch_carrier(pmchild, B_LOGGER,
+											  pmchild->child_slot,
+											  &startup_data, sizeof(startup_data), NULL);
 #else
-	sysloggerPid = postmaster_child_launch(B_LOGGER, child_slot,
-										   NULL, 0, NULL);
+	started = postmaster_child_launch_carrier(pmchild, B_LOGGER,
+											  pmchild->child_slot,
+											  NULL, 0, NULL);
 #endif							/* EXEC_BACKEND */
 
-	if (sysloggerPid == -1)
+	if (!started)
 	{
 		ereport(LOG,
-				(errmsg("could not fork system logger: %m")));
-		return 0;
+				(errmsg("could not launch system logger: %m")));
+		return false;
 	}
 
 	/* success, in postmaster */
@@ -799,7 +802,7 @@ SysLogger_Start(int child_slot)
 		fclose(jsonlogFile);
 		jsonlogFile = NULL;
 	}
-	return (int) sysloggerPid;
+	return true;
 }
 
 

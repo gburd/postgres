@@ -35,8 +35,14 @@
 #include "postmaster/autovacuum.h"
 #include "postmaster/postmaster.h"
 #include "replication/walsender.h"
+#include "storage/latch.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "utils/backend_runtime.h"
+
+#ifndef WIN32
+#include "port/pg_pthread.h"
+#endif
 
 /*
  * Freelists for different kinds of child processes.  We maintain separate
@@ -54,6 +60,39 @@ typedef struct PMChildPool
 static PMChildPool pmchild_pools[BACKEND_NUM_TYPES];
 NON_EXEC_STATIC int num_pmchild_slots = 0;
 
+#ifndef WIN32
+static pthread_mutex_t PMChildLogicalBackendMutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void PMChildLogicalBackendLock(void);
+static void PMChildLogicalBackendUnlock(void);
+static void PMChildResetLogicalPublicationState(PMChild *pmchild,
+												pid_t logical_signal_pid);
+static void PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
+									   pid_t exit_signal_pid,
+									   Size top_memory_allocated,
+									   Size top_memory_reclaimed,
+									   Latch *postmaster_latch);
+static bool PostmasterChildHasExited(PMChild *pmchild, int *exitstatus,
+									 Size *top_memory_allocated,
+									 Size *top_memory_reclaimed,
+									 pid_t *signal_pid);
+static void PostmasterChildWakePostmaster(Latch *postmaster_latch);
+
+/*
+ * Fiber-backed PMChild ownership contract:
+ *
+ * - ActiveChildList membership, slot assignment/release, carrier_kind, bkend
+ *   type, and bgworker metadata are owned by the postmaster main thread.
+ * - logical_backend, logical_signal_pid, and thread-exit payload fields are
+ *   the cross-thread publication surface between a logical backend and the
+ *   postmaster.  They must be read or written only by the helper APIs in this
+ *   file while holding PMChildLogicalBackendMutex.
+ * - thread_startup_complete and thread_exited are publication flags.  The
+ *   publishing side writes payload first, issues a memory barrier, then sets
+ *   the flag and wakes the postmaster.
+ */
+
 /*
  * List of active child processes.  This includes dead-end children.
  */
@@ -68,6 +107,70 @@ dlist_head	ActiveChildList;
 extern PMChild *pmchild_array;
 PMChild    *pmchild_array;
 #endif
+
+static void
+PMChildLogicalBackendLock(void)
+{
+#ifndef WIN32
+	int			rc;
+
+	rc = pthread_mutex_lock(&PMChildLogicalBackendMutex);
+	if (rc != 0)
+	{
+		errno = rc;
+		elog(FATAL, "could not lock PMChild logical-backend state: %m");
+	}
+#endif
+}
+
+static void
+PMChildLogicalBackendUnlock(void)
+{
+#ifndef WIN32
+	int			rc;
+
+	rc = pthread_mutex_unlock(&PMChildLogicalBackendMutex);
+	if (rc != 0)
+	{
+		errno = rc;
+		elog(FATAL, "could not unlock PMChild logical-backend state: %m");
+	}
+#endif
+}
+
+/*
+ * Lock and unlock the PMChild publication state for a caller outside this
+ * file that must read memory a fiber may free once it publishes its exit, as
+ * the orphan reap in launch_backend.c does.  The caller must not call any
+ * other function in this file while it holds the lock.
+ */
+void
+PostmasterChildLockPublication(void)
+{
+	PMChildLogicalBackendLock();
+}
+
+void
+PostmasterChildUnlockPublication(void)
+{
+	PMChildLogicalBackendUnlock();
+}
+
+static void
+PMChildResetLogicalPublicationState(PMChild *pmchild, pid_t logical_signal_pid)
+{
+	PMChildLogicalBackendLock();
+	pmchild->logical_signal_pid = logical_signal_pid;
+	pmchild->logical_backend = NULL;
+	pmchild->thread_exitstatus = 0;
+	pmchild->thread_exit_logical_signal_pid = 0;
+	pmchild->thread_exit_top_memory_allocated = 0;
+	pmchild->thread_exit_top_memory_reclaimed = 0;
+	PMChildLogicalBackendUnlock();
+
+	pg_atomic_write_u32(&pmchild->thread_startup_complete, 0);
+	pg_atomic_write_u32(&pmchild->thread_exited, 0);
+}
 
 
 /*
@@ -151,7 +254,16 @@ InitPostmasterChildSlots(void)
 
 		for (int j = 0; j < pmchild_pools[btype].size; j++)
 		{
+			slots[slotno].carrier_kind = PM_CHILD_CARRIER_PROCESS;
 			slots[slotno].pid = 0;
+			slots[slotno].logical_signal_pid = 0;
+			slots[slotno].logical_backend = NULL;
+			slots[slotno].thread_exitstatus = 0;
+			slots[slotno].thread_exit_logical_signal_pid = 0;
+			slots[slotno].thread_exit_top_memory_allocated = 0;
+			slots[slotno].thread_exit_top_memory_reclaimed = 0;
+			pg_atomic_init_u32(&slots[slotno].thread_startup_complete, 0);
+			pg_atomic_init_u32(&slots[slotno].thread_exited, 0);
 			slots[slotno].child_slot = slotno + 1;
 			slots[slotno].bkend_type = B_INVALID;
 			slots[slotno].rw = NULL;
@@ -188,10 +300,13 @@ AssignPostmasterChildSlot(BackendType btype)
 		return NULL;
 
 	pmchild = dlist_container(PMChild, elem, dlist_pop_head_node(freelist));
+	pmchild->carrier_kind = PM_CHILD_CARRIER_PROCESS;
 	pmchild->pid = 0;
+	PMChildResetLogicalPublicationState(pmchild, 0);
 	pmchild->bkend_type = btype;
 	pmchild->rw = NULL;
 	pmchild->bgworker_notify = true;
+	pmchild->carrier_orphan_start = NULL;
 
 	/*
 	 * pmchild->child_slot for each entry was initialized when the array of
@@ -230,7 +345,16 @@ AllocDeadEndChild(void)
 	pmchild = (PMChild *) palloc_extended(sizeof(PMChild), MCXT_ALLOC_NO_OOM);
 	if (pmchild)
 	{
+		pmchild->carrier_kind = PM_CHILD_CARRIER_PROCESS;
 		pmchild->pid = 0;
+		pmchild->logical_signal_pid = 0;
+		pmchild->logical_backend = NULL;
+		pmchild->thread_exitstatus = 0;
+		pmchild->thread_exit_logical_signal_pid = 0;
+		pmchild->thread_exit_top_memory_allocated = 0;
+		pmchild->thread_exit_top_memory_reclaimed = 0;
+		pg_atomic_init_u32(&pmchild->thread_startup_complete, 0);
+		pg_atomic_init_u32(&pmchild->thread_exited, 0);
 		pmchild->child_slot = 0;
 		pmchild->bkend_type = B_DEAD_END_BACKEND;
 		pmchild->rw = NULL;
@@ -240,6 +364,258 @@ AllocDeadEndChild(void)
 	}
 
 	return pmchild;
+}
+
+bool
+PostmasterChildIsProcess(const PMChild *pmchild)
+{
+	return pmchild->carrier_kind == PM_CHILD_CARRIER_PROCESS;
+}
+
+bool
+PostmasterChildIsFiber(const PMChild *pmchild)
+{
+	return pmchild->carrier_kind == PM_CHILD_CARRIER_FIBER;
+}
+
+bool
+PostmasterChildHasLogicalBackendPublication(const PMChild *pmchild)
+{
+	return PostmasterChildIsFiber(pmchild);
+}
+
+pid_t
+PostmasterChildSignalPid(const PMChild *pmchild)
+{
+	pid_t		signal_pid;
+
+	Assert(pmchild != NULL);
+
+	if (!PostmasterChildHasLogicalBackendPublication(pmchild))
+		return pmchild->pid;
+
+	PMChildLogicalBackendLock();
+	signal_pid = pmchild->logical_signal_pid;
+	PMChildLogicalBackendUnlock();
+	return signal_pid;
+}
+
+void
+PostmasterChildSetProcess(PMChild *pmchild, pid_t pid)
+{
+	Assert(pid > 0);
+
+	pmchild->carrier_kind = PM_CHILD_CARRIER_PROCESS;
+	pmchild->pid = pid;
+	PMChildResetLogicalPublicationState(pmchild, pid);
+}
+
+void
+PostmasterChildSetFiber(PMChild *pmchild)
+{
+	pmchild->carrier_kind = PM_CHILD_CARRIER_FIBER;
+	pmchild->pid = 0;
+	PMChildResetLogicalPublicationState(pmchild, 0);
+}
+
+void
+PostmasterChildPublishLogicalBackend(PMChild *pmchild, struct PgBackend *backend)
+{
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	PMChildLogicalBackendLock();
+	pmchild->logical_backend = backend;
+	if (backend != NULL)
+		pmchild->logical_signal_pid = PgBackendGetSignalPid(backend);
+	else
+		pmchild->logical_signal_pid = 0;
+	PMChildLogicalBackendUnlock();
+}
+
+void
+PostmasterChildUnpublishLogicalBackend(PMChild *pmchild)
+{
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	PMChildLogicalBackendLock();
+	pmchild->logical_backend = NULL;
+	pmchild->logical_signal_pid = 0;
+	PMChildLogicalBackendUnlock();
+}
+
+bool
+PostmasterChildRaiseThreadInterrupt(PMChild *pmchild,
+									int interrupt)
+{
+	bool		raised = false;
+
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	PMChildLogicalBackendLock();
+	if (pmchild->logical_backend != NULL)
+	{
+		SendInterrupt(pmchild->logical_backend, interrupt);
+		raised = true;
+	}
+	PMChildLogicalBackendUnlock();
+
+	return raised;
+}
+
+/* Has this threaded child asked for SIGTERM to mean a shutdown request? */
+bool
+PostmasterChildSigtermRequestsShutdown(PMChild *pmchild)
+{
+	bool		result = false;
+
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	PMChildLogicalBackendLock();
+	if (pmchild->logical_backend != NULL)
+		result = pmchild->logical_backend->core.sigterm_requests_shutdown;
+	PMChildLogicalBackendUnlock();
+
+	return result;
+}
+
+bool
+PostmasterChildWakeThreadBackend(PMChild *pmchild)
+{
+	bool		woke = false;
+
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	PMChildLogicalBackendLock();
+	if (pmchild->logical_backend != NULL)
+	{
+		PgBackendWakeup(pmchild->logical_backend);
+		woke = true;
+	}
+	PMChildLogicalBackendUnlock();
+
+	return woke;
+}
+
+static void
+PostmasterChildWakePostmaster(Latch *postmaster_latch)
+{
+	if (postmaster_latch != NULL)
+		SetLatch(postmaster_latch);
+	else
+		PostmasterSignalPMSignal();
+}
+
+void
+PostmasterChildPublishLogicalStartupComplete(PMChild *pmchild,
+											 Latch *postmaster_latch)
+{
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	pg_memory_barrier();
+	pg_atomic_write_u32(&pmchild->thread_startup_complete, 1);
+	PostmasterChildWakePostmaster(postmaster_latch);
+}
+
+bool
+PostmasterChildHasStartupComplete(PMChild *pmchild)
+{
+	if (!PostmasterChildHasLogicalBackendPublication(pmchild))
+		return false;
+
+	return pg_atomic_exchange_u32(&pmchild->thread_startup_complete, 0) != 0;
+}
+
+static void
+PostmasterChildPublishExit(PMChild *pmchild, int exitstatus,
+						   pid_t exit_signal_pid,
+						   Size top_memory_allocated,
+						   Size top_memory_reclaimed,
+						   Latch *postmaster_latch)
+{
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+
+	/*
+	 * Logical exit publication owns the handoff from the exiting backend to
+	 * the postmaster.  Clear the volatile logical-backend pointer under the
+	 * same lock used by signal/wakeup delivery before making the exited flag
+	 * visible, so later postmaster signal routing cannot race with teardown.
+	 *
+	 * A backend that is still published reports the id it is published
+	 * under.  One that has already stopped publishing itself, as an exiting
+	 * fiber does, passes the id it had in exit_signal_pid, or 0 if it never
+	 * had one.
+	 */
+	PMChildLogicalBackendLock();
+	if (pmchild->logical_backend != NULL || pmchild->logical_signal_pid != 0)
+	{
+		pmchild->thread_exit_logical_signal_pid =
+			pmchild->logical_signal_pid;
+		pmchild->logical_backend = NULL;
+		pmchild->logical_signal_pid = 0;
+	}
+	else
+		pmchild->thread_exit_logical_signal_pid = exit_signal_pid;
+	pmchild->thread_exitstatus = exitstatus;
+	pmchild->thread_exit_top_memory_allocated = top_memory_allocated;
+	pmchild->thread_exit_top_memory_reclaimed = top_memory_reclaimed;
+	PMChildLogicalBackendUnlock();
+
+	/*
+	 * Publish the exit status before waking the postmaster.  The postmaster
+	 * owns PMChild list mutation and slot release.
+	 */
+	pg_memory_barrier();
+	pg_atomic_write_u32(&pmchild->thread_exited, 1);
+	PostmasterChildWakePostmaster(postmaster_latch);
+}
+
+void
+PostmasterChildPublishFiberExit(PMChild *pmchild, int exitstatus,
+								pid_t exit_signal_pid,
+								Size top_memory_allocated,
+								Size top_memory_reclaimed,
+								Latch *postmaster_latch)
+{
+	Assert(PostmasterChildIsFiber(pmchild));
+
+	PostmasterChildPublishExit(pmchild, exitstatus, exit_signal_pid,
+							   top_memory_allocated, top_memory_reclaimed,
+							   postmaster_latch);
+}
+
+static bool
+PostmasterChildHasExited(PMChild *pmchild, int *exitstatus,
+						 Size *top_memory_allocated,
+						 Size *top_memory_reclaimed,
+						 pid_t *signal_pid)
+{
+	if (pg_atomic_exchange_u32(&pmchild->thread_exited, 0) == 0)
+		return false;
+
+	PMChildLogicalBackendLock();
+	*exitstatus = pmchild->thread_exitstatus;
+	if (top_memory_allocated != NULL)
+		*top_memory_allocated = pmchild->thread_exit_top_memory_allocated;
+	if (top_memory_reclaimed != NULL)
+		*top_memory_reclaimed = pmchild->thread_exit_top_memory_reclaimed;
+	if (signal_pid != NULL)
+		*signal_pid = pmchild->thread_exit_logical_signal_pid;
+	PMChildLogicalBackendUnlock();
+
+	return true;
+}
+
+bool
+PostmasterChildHasExitedFiber(PMChild *pmchild, int *exitstatus,
+							  Size *top_memory_allocated,
+							  Size *top_memory_reclaimed,
+							  pid_t *signal_pid)
+{
+	if (!PostmasterChildIsFiber(pmchild))
+		return false;
+
+	return PostmasterChildHasExited(pmchild, exitstatus, top_memory_allocated,
+									top_memory_reclaimed, signal_pid);
 }
 
 /*
@@ -252,6 +628,9 @@ bool
 ReleasePostmasterChildSlot(PMChild *pmchild)
 {
 	dlist_delete(&pmchild->elem);
+	pmchild->pid = 0;
+
+	PMChildResetLogicalPublicationState(pmchild, 0);
 	if (pmchild->bkend_type == B_DEAD_END_BACKEND)
 	{
 		elog(DEBUG2, "releasing dead-end backend");
@@ -295,7 +674,7 @@ FindPostmasterChildByPid(int pid)
 	{
 		PMChild    *bp = dlist_container(PMChild, elem, iter.cur);
 
-		if (bp->pid == pid)
+		if (PostmasterChildIsProcess(bp) && bp->pid == pid)
 			return bp;
 	}
 	return NULL;

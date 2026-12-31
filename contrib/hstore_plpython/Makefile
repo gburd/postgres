@@ -10,6 +10,9 @@ EXTENSION = hstore_plpython3u
 DATA = hstore_plpython3u--1.0.sql
 
 REGRESS = hstore_plpython
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 PG_CPPFLAGS = $(python_includespec) -DPLPYTHON_LIBNAME='"plpython$(python_majorversion)"'
 

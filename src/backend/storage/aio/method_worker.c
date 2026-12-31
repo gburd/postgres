@@ -734,7 +734,7 @@ IoWorkerMain(const void *startup_data, size_t startup_data_len)
 	error_context_stack = &errcallback;
 
 	/* see PostgresMain() */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_worker) != 0)
 	{
 		error_context_stack = NULL;
 		HOLD_INTERRUPTS();

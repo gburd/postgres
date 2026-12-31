@@ -10,6 +10,9 @@ EXTENSION = test_cplusplusext
 DATA = test_cplusplusext--1.0.sql
 
 REGRESS = test_cplusplusext
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 # Use C++ compiler for linking because this module includes C++ files
 override COMPILER = $(CXX) $(CXXFLAGS)

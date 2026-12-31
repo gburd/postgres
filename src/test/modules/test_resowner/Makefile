@@ -11,6 +11,9 @@ EXTENSION = test_resowner
 DATA = test_resowner--1.0.sql
 
 REGRESS = test_resowner
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

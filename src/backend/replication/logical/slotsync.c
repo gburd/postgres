@@ -1799,7 +1799,7 @@ ReplSlotSyncWorkerMain(const void *startup_data, size_t startup_data_len)
 	 * operates at the bottom of the exception stack, ERRORs turn into FATALs.
 	 * Therefore, we create our own exception handler to catch ERRORs.
 	 */
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	if (sigsetjmp(local_sigjmp_buf, !threaded_worker) != 0)
 	{
 		/* since not using PG_TRY, must reset error stack by hand */
 		error_context_stack = NULL;
@@ -1888,6 +1888,9 @@ ReplSlotSyncWorkerMain(const void *startup_data, size_t startup_data_len)
 	 * arbitrary code within triggers.
 	 */
 	InitPostgres(dbname, InvalidOid, NULL, InvalidOid, 0, NULL);
+	if (threaded_worker)
+		ThreadedBackendStartupComplete();
+
 	SetProcessingMode(NormalProcessing);
 
 	initStringInfo(&app_name);

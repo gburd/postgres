@@ -1222,7 +1222,7 @@ spawn_process(const char *cmdline)
 	 */
 	fflush(NULL);
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 	pg_disable_aslr();
 #endif
 

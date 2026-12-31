@@ -780,6 +780,11 @@ jobs:
           mkdir -p $HOME/cores
           sudo sysctl kern.corefile="$HOME/cores/core.%P"
 
+      # Tests of process-fallback backends use shared_memory_type = sysv, and
+      # the default limit is 4 MB.
+      - name: Raise shared memory limits
+        run: sudo sysctl kern.sysv.shmmax=1073741824 kern.sysv.shmall=1048576
+
       - name: "Macports: Compute cache key"
         id: mp-key
         run: |

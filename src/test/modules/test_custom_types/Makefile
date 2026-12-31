@@ -7,6 +7,9 @@ DATA = test_custom_types--1.0.sql
 PGFILEDESC = "test_custom_types - tests for dummy custom types"
 
 REGRESS = test_custom_types
+# The tested module is not marked thread-safe, so run its sessions in
+# process-fallback backends.
+REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

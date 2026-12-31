@@ -32,9 +32,9 @@ Return an array of all the supported values for the io_method GUC
 
 sub supported_io_methods()
 {
-	my @io_methods = ('worker');
-
-	push(@io_methods, "io_uring") if have_io_uring();
+	# The threaded server runs io_method=worker and io_method=io_uring as the
+	# in-fiber "xtc" method, so testing them would test "xtc" twice.
+	my @io_methods = ('xtc');
 
 	# Return sync last, as it will least commonly fail
 	push(@io_methods, "sync");
@@ -63,31 +63,6 @@ restart_after_crash=false
 temp_buffers=100
 ));
 
-}
-
-
-=pod
-
-=item TestAio::have_io_uring()
-
-Return if io_uring is supported
-
-=cut
-
-sub have_io_uring
-{
-	# To detect if io_uring is supported, we look at the error message for
-	# assigning an invalid value to an enum GUC, which lists all the valid
-	# options. We need to use -C to deal with running as administrator on
-	# windows, the superuser check is omitted if -C is used.
-	my ($stdout, $stderr) =
-	  run_command [qw(postgres -C invalid -c io_method=invalid)];
-	die "can't determine supported io_method values"
-	  unless $stderr =~ m/Available values: ([^\.]+)\./;
-	my $methods = $1;
-	note "supported io_method values are: $methods";
-
-	return ($methods =~ m/io_uring/) ? 1 : 0;
 }
 
 1;

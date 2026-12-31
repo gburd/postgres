@@ -70,6 +70,7 @@
 #include <time.h>
 #include <sys/wait.h>
 #include <ctype.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <fcntl.h>
@@ -103,6 +104,7 @@
 #include "postmaster/autovacuum.h"
 #include "postmaster/bgworker_internals.h"
 #include "postmaster/pgarch.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "postmaster/postmaster.h"
 #include "postmaster/syslogger.h"
 #include "postmaster/walsummarizer.h"
@@ -110,16 +112,18 @@
 #include "replication/slotsync.h"
 #include "replication/walsender.h"
 #include "storage/aio_subsys.h"
+#include "storage/aio.h"				/* io_method / IOMETHOD_WORKER (xtc interim) */
 #include "storage/fd.h"
 #include "storage/io_worker.h"
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "storage/procsignal.h"
 #include "storage/shmem_internal.h"
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
-#include "utils/backend_runtime.h"
 #include "utils/datetime.h"
+#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 #include "utils/pidfile.h"
 #include "utils/timestamp.h"
@@ -368,6 +372,13 @@ static time_t AbortStartTime = 0;
 /* Length of said timeout */
 #define SIGKILL_CHILDREN_AFTER_SECS		5
 
+static bool ReachedNormalRunning = false;	/* T if we've reached PM_RUN */
+
+/*
+ * ClientAuthInProgress is a macro, defined in postmaster.h, because each
+ * connection has its own.  Several can authenticate at once in one process.
+ */
+
 bool		redirection_done = false;	/* stderr redirected for syslogger? */
 
 /* received START_AUTOVAC_LAUNCHER signal */
@@ -390,6 +401,7 @@ static volatile sig_atomic_t pending_pm_reload_request;
 static volatile sig_atomic_t pending_pm_shutdown_request;
 static volatile sig_atomic_t pending_pm_fast_shutdown_request;
 static volatile sig_atomic_t pending_pm_immediate_shutdown_request;
+static Latch *postmaster_pmsignal_latch;
 
 /* event multiplexing object */
 static WaitEventSet *pm_wait_set;
@@ -419,12 +431,30 @@ static void handle_pm_pmsignal_signal(SIGNAL_ARGS);
 static void handle_pm_child_exit_signal(SIGNAL_ARGS);
 static void handle_pm_reload_request_signal(SIGNAL_ARGS);
 static void handle_pm_shutdown_request_signal(SIGNAL_ARGS);
+static void set_postmaster_signal_latch(void);
 static void process_pm_pmsignal(void);
 static void process_pm_child_exit(void);
 static void process_pm_reload_request(void);
 static void process_pm_shutdown_request(void);
 static void dummy_handler(SIGNAL_ARGS);
-static void CleanupBackend(PMChild *bp, int exitstatus);
+static void process_pm_thread_startup_complete(void);
+static void process_pm_fiber_exit(void);
+static void CleanupBackend(PMChild *bp, int exitstatus, pid_t exit_pid);
+static bool cleanup_archiver_child(PMChild *child, int exitstatus);
+static bool cleanup_autovac_launcher_child(PMChild *child, int exitstatus);
+static bool cleanup_bgwriter_child(PMChild *child, int exitstatus,
+								   int crash_pid);
+static bool cleanup_checkpointer_child(PMChild *child, int exitstatus,
+									   int crash_pid);
+static bool cleanup_io_worker_child(PMChild *child);
+static bool cleanup_slot_sync_worker_child(PMChild *child, int exitstatus,
+										   int crash_pid);
+static bool cleanup_startup_child(PMChild *child, int exitstatus,
+								  int crash_pid);
+static bool cleanup_wal_receiver_child(PMChild *child, int exitstatus,
+									   int crash_pid);
+static bool cleanup_wal_writer_child(PMChild *child, int exitstatus);
+static bool cleanup_wal_summarizer_child(PMChild *child, int exitstatus);
 static void HandleChildCrash(int pid, int exitstatus, const char *procname);
 static void HandleFatalError(QuitSignalReason reason, bool consider_sigabrt);
 static void LogChildExit(int lev, const char *procname,
@@ -435,9 +465,20 @@ static void UpdatePMState(PMState newState);
 pg_noreturn static void ExitPostmaster(int status);
 static int	ServerLoop(void);
 static int	BackendStartup(ClientSocket *client_sock);
+static void backend_startup_accepted(ClientSocket *client_sock);
+
+/*
+ * Max connections drained from the listen backlog in one ServerLoop iteration.
+ * Bounds the time spent in the accept batch so other ServerLoop control-plane
+ * work is not starved by a sustained flood, while still admitting a normal
+ * simultaneous burst (hundreds of VUs) in one pass.
+ */
+#define PM_ACCEPT_DRAIN_MAX 1024
 static void report_fork_failure_to_client(ClientSocket *client_sock, int errnum);
 static CAC_state canAcceptConnections(BackendType backend_type);
 static void signal_child(PMChild *pmchild, int signal);
+static bool thread_child_signal_interrupt(PMChild *pmchild, int signal,
+										  PgBackendInterruptType *interrupt);
 static bool SignalChildren(int signal, BackendTypeMask targetMask);
 static void TerminateChildren(int signal);
 static int	CountChildren(BackendTypeMask targetMask);
@@ -497,6 +538,7 @@ PostmasterMain(int argc, char *argv[])
 	char	   *userDoption = NULL;
 	bool		listen_addr_saved = false;
 	char	   *output_config_variable = NULL;
+	struct rlimit rlim;
 
 	InitProcessGlobals();
 
@@ -835,6 +877,37 @@ PostmasterMain(int argc, char *argv[])
 	ChangeToDataDir();
 
 	/*
+	 * I/O workers are separate processes and cannot wake a fiber that waits
+	 * for an I/O, so use the xtc method instead.  Change the setting itself,
+	 * so that SHOW reports the method in use and no I/O workers are started.
+	 */
+	if (io_method == IOMETHOD_WORKER)
+	{
+		SetConfigOption("io_method", "xtc", PGC_POSTMASTER, PGC_S_OVERRIDE);
+		ereport(LOG,
+				(errmsg("routing io_method=worker to the in-fiber \"xtc\" method"),
+				 errdetail("Forked io workers cannot wake in-process fiber backends; set io_method explicitly to override.")));
+	}
+#ifdef IOMETHOD_IO_URING_ENABLED
+
+	/*
+	 * io_method=io_uring makes each backend drive its own liburing ring and
+	 * block in io_uring_wait_cqes() for completions.  On a carrier fiber that
+	 * blocks the whole carrier loop, so io_uring is left to libxtc, whose
+	 * xtc method already submits through io_uring where the host has it.  So
+	 * route it to xtc too.  Unlike worker this overrides an explicit setting,
+	 * because the backend cannot use it safely; say so.
+	 */
+	if (io_method == IOMETHOD_IO_URING)
+	{
+		SetConfigOption("io_method", "xtc", PGC_POSTMASTER, PGC_S_OVERRIDE);
+		ereport(WARNING,
+				(errmsg("io_method=io_uring is not supported on carrier fibers, using \"xtc\""),
+				 errdetail("The xtc method submits through io_uring via libxtc; a backend's own io_uring ring would block its carrier thread.")));
+	}
+#endif
+
+	/*
 	 * Check for invalid combinations of GUC settings.
 	 */
 	if (SuperuserReservedConnections + ReservedConnections >= MaxConnections)
@@ -931,6 +1004,13 @@ PostmasterMain(int argc, char *argv[])
 	process_shared_preload_libraries();
 
 	/*
+	 * Preloaded libraries are now part of the process that will run every
+	 * backend, so refuse to start if one of them is not marked safe to run in
+	 * a thread.
+	 */
+	check_loaded_modules_backend_model(PG_BACKEND_MODEL_THREAD_SAFE);
+
+	/*
 	 * Initialize SSL library, if specified.
 	 */
 #ifdef USE_SSL
@@ -1004,6 +1084,40 @@ PostmasterMain(int argc, char *argv[])
 	}
 
 	/*
+	 * Every backend is a fiber of this one process, so the server needs a
+	 * large descriptor budget: each backend holds its client socket and the
+	 * descriptors of its latch and wait-event sets, plus a
+	 * VFD cache of at least FD_MINFREE (48) files; set_max_safe_fds() divides
+	 * what the limit leaves over the backends.  With the common default soft
+	 * limit of 1024, a server for a few hundred connections fails partway
+	 * through PGPROC setup, and even a small one runs backends out of files
+	 * under load.  So raise the soft limit toward the hard limit if needed,
+	 * and warn if even the hard limit is short.  This must happen before
+	 * shared memory and semaphores are created.
+	 */
+	if (getrlimit(RLIMIT_NOFILE, &rlim) == 0 &&
+		rlim.rlim_cur != RLIM_INFINITY)
+	{
+		rlim_t		want = (rlim_t) MaxBackends * (4 + 48) + 1024;
+
+		if (rlim.rlim_cur < want && rlim.rlim_cur < rlim.rlim_max)
+		{
+			rlim.rlim_cur = Min(want, rlim.rlim_max);
+			if (setrlimit(RLIMIT_NOFILE, &rlim) != 0)
+				(void) getrlimit(RLIMIT_NOFILE, &rlim);
+		}
+
+		if (rlim.rlim_cur < want)
+			ereport(WARNING,
+					(errmsg("open file limit %ld is too low for %d backends",
+							(long) rlim.rlim_cur, MaxBackends),
+					 errdetail("Every backend shares one process's descriptor table, so the server needs roughly %ld descriptors.",
+							   (long) want),
+					 errhint("Raise the open file limit (ulimit -n, LimitNOFILE= for systemd, or /etc/security/limits.conf) to at least %ld, or reduce max_connections.",
+							 (long) want)));
+	}
+
+	/*
 	 * Set up shared memory and semaphores.
 	 *
 	 * Note: if using SysV shmem and/or semas, each postmaster startup will
@@ -1035,10 +1149,13 @@ PostmasterMain(int argc, char *argv[])
 				(errmsg("could not create I/O completion port for child queue")));
 #endif
 
-#ifdef EXEC_BACKEND
-	/* Write out nondefault GUC settings for child processes to use */
+	/*
+	 * Write out nondefault GUC settings for child processes and threaded
+	 * backend carriers to use.
+	 */
 	write_nondefault_variables(PGC_POSTMASTER);
 
+#ifdef EXEC_BACKEND
 	/*
 	 * Clean out the temp directory used to transmit parameters to child
 	 * processes (see internal_forkexec).  We must do this before launching
@@ -1388,6 +1505,18 @@ PostmasterMain(int argc, char *argv[])
 
 	UpdatePMState(PM_STARTUP);
 
+
+	/*
+	 * Every child started from here on is a fiber, except process-fallback
+	 * backends.  The syslogger was forked above, before any thread exists.
+	 * Start the carrier now so that the checkpointer, background writer, and
+	 * startup process, which launch next, land on it.
+	 */
+	if (xtc_pg_carrier_start() != 0)
+		ereport(FATAL,
+				(errmsg("could not start the threaded runtime carrier")));
+	PostmasterSetThreadCarriersStarted();
+
 	/* Make sure we can perform I/O while starting up. */
 	maybe_start_io_workers();
 
@@ -1477,7 +1606,7 @@ getInstallationPaths(const char *argv0)
 		ereport(FATAL,
 				(errmsg("%s: could not locate my own executable path", argv0)));
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 	/* Locate executable backend before we change working directory */
 	if (find_other_exec(argv0, "postgres", PG_BACKEND_VERSIONSTR,
 						postgres_exec_path) < 0)
@@ -1653,6 +1782,7 @@ ConfigurePostmasterWaitSet(bool accept_connections)
 		FreeWaitEventSet(pm_wait_set);
 	pm_wait_set = NULL;
 
+	postmaster_pmsignal_latch = MyLatch;
 	pm_wait_set = CreateWaitEventSet(NULL,
 									 accept_connections ? (1 + NumListenSockets) : 1);
 	AddWaitEventToSet(pm_wait_set, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch,
@@ -1684,6 +1814,21 @@ ServerLoop(void)
 	{
 		time_t		now;
 
+		/*
+		 * A startup-era fiber can publish completion before the postmaster
+		 * has finished creating the wait set and recorded a latch pointer for
+		 * direct wakeups.  Drain published fiber state before blocking so such
+		 * early publications cannot sleep until the next timeout.
+		 */
+		process_pm_thread_startup_complete();
+		process_pm_fiber_exit();
+		if (xtc_pg_consume_genuine_crash())
+		{
+			ereport(LOG,
+					(errmsg("terminating threaded server runtime after backend fiber crash")));
+			ExitPostmaster(1);
+		}
+
 		nevents = WaitEventSetWait(pm_wait_set,
 								   DetermineSleepTime(),
 								   events,
@@ -1692,43 +1837,62 @@ ServerLoop(void)
 
 		/*
 		 * Latch set by signal handler, or new connection pending on any of
-		 * our sockets? If the latter, fork a child process to deal with it.
+		 * our sockets?  Reset the latch before handling control-plane work,
+		 * then accept any pending connections after the postmaster-visible
+		 * child state has been drained.
 		 */
 		for (int i = 0; i < nevents; i++)
 		{
 			if (events[i].events & WL_LATCH_SET)
 				ResetLatch(MyLatch);
+		}
 
+		/*
+		 * The following requests are handled once per loop, even if we didn't
+		 * see WL_LATCH_SET.  This gives high priority to shutdown and reload
+		 * requests where the latch happens to appear later in events[] or will
+		 * be reported by a later call to WaitEventSetWait().
+		 *
+		 * Server activity is driven by fiber latch notifications and socket
+		 * readiness, while the syslogger and process-fallback backends are
+		 * still processes.  Drain process child exits opportunistically once
+		 * the carrier is up so a missed or coalesced SIGCHLD cannot leave a
+		 * zombie PMChild that blocks shutdown-state accounting.
+		 */
+		if (pending_pm_shutdown_request)
+			process_pm_shutdown_request();
+		if (pending_pm_reload_request)
+			process_pm_reload_request();
+		if (pending_pm_child_exit || PostmasterThreadCarriersStarted())
+			process_pm_child_exit();
+		if (pending_pm_pmsignal)
+			process_pm_pmsignal();
+		process_pm_thread_startup_complete();
+		process_pm_fiber_exit();
+		/*
+		 * If a fiber crashed, memory that this whole process depends on may
+		 * be damaged, so exit.
+		 */
+		if (xtc_pg_consume_genuine_crash())
+		{
+			ereport(LOG,
+					(errmsg("terminating threaded server runtime after backend fiber crash")));
+			ExitPostmaster(1);
+		}
+
+		for (int i = 0; i < nevents; i++)
+		{
 			/*
-			 * The following requests are handled unconditionally, even if we
-			 * didn't see WL_LATCH_SET.  This gives high priority to shutdown
-			 * and reload requests where the latch happens to appear later in
-			 * events[] or will be reported by a later call to
-			 * WaitEventSetWait().
+			 * Drain the accept backlog in a bounded batch so a simultaneous
+			 * connection burst is admitted quickly and the per-fiber
+			 * SSLRequest handshakes are not serialized behind the whole
+			 * ServerLoop (which would time out clients -> "error response
+			 * during SSL exchange").
 			 */
-			if (pending_pm_shutdown_request)
-				process_pm_shutdown_request();
-			if (pending_pm_reload_request)
-				process_pm_reload_request();
-			if (pending_pm_child_exit)
-				process_pm_child_exit();
-			if (pending_pm_pmsignal)
-				process_pm_pmsignal();
-
 			if (events[i].events & WL_SOCKET_ACCEPT)
-			{
-				ClientSocket s;
-
-				if (AcceptConnection(events[i].fd, &s) == STATUS_OK)
-					BackendStartup(&s);
-
-				/* We no longer need the open socket in this process */
-				if (s.sock != PGINVALID_SOCKET)
-				{
-					if (closesocket(s.sock) != 0)
-						elog(LOG, "could not close client socket: %m");
-				}
-			}
+				(void) AcceptConnectionDrain(events[i].fd,
+											 PM_ACCEPT_DRAIN_MAX,
+											 backend_startup_accepted);
 		}
 
 		/*
@@ -1744,15 +1908,6 @@ ServerLoop(void)
 			if (AutoVacLauncherPMChild != NULL)
 				signal_child(AutoVacLauncherPMChild, SIGUSR2);
 		}
-
-#ifdef HAVE_PTHREAD_IS_THREADED_NP
-
-		/*
-		 * With assertions enabled, check regularly for appearance of
-		 * additional threads.  All builds check at start and exit.
-		 */
-		Assert(pthread_is_threaded_np() == 0);
-#endif
 
 		/*
 		 * Lastly, check to see if it's time to do some things that we don't
@@ -1777,6 +1932,9 @@ ServerLoop(void)
 			AbortStartTime != 0 &&
 			(now - AbortStartTime) >= SIGKILL_CHILDREN_AFTER_SECS)
 		{
+			int			stuck_fibers = 0;
+			dlist_iter	iter;
+
 			/* We were gentle with them before. Not anymore */
 			ereport(LOG,
 			/* translator: %s is SIGKILL or SIGABRT */
@@ -1785,6 +1943,46 @@ ServerLoop(void)
 			TerminateChildren(send_abort_for_kill ? SIGABRT : SIGKILL);
 			/* reset flag so we don't SIGKILL again */
 			AbortStartTime = 0;
+
+			/*
+			 * TerminateChildren() cannot force a fiber to exit.  For a fiber,
+			 * every signal becomes an interrupt, which it notices only at its
+			 * next CHECK_FOR_INTERRUPTS(), and one that is stuck waiting for
+			 * a lock never gets there.  Ending just that fiber could leave a
+			 * lock held or shared memory half updated.
+			 *
+			 * So exit the whole process, and the fiber with it.  That is as
+			 * safe as any other immediate shutdown: the next start replays
+			 * WAL.
+			 */
+			dlist_foreach(iter, &ActiveChildList)
+			{
+				PMChild    *bp = dlist_container(PMChild, elem, iter.cur);
+
+				if (PostmasterChildHasLogicalBackendPublication(bp))
+					stuck_fibers++;
+			}
+
+			if (stuck_fibers > 0)
+			{
+				ereport(LOG,
+						(errmsg("terminating the multithreaded server process: %d fiber-backed child(ren) did not exit after %s",
+								stuck_fibers,
+								send_abort_for_kill ? "SIGABRT" : "SIGKILL"),
+						 errdetail("A signal cannot force a fiber-backed backend to exit, so the server process itself is exiting to complete the immediate shutdown."),
+						 errhint("This indicates a backend fiber was stuck and could not process the shutdown request.")));
+
+				/*
+				 * Exit through ExitPostmaster() rather than ereport(FATAL) so
+				 * the normal postmaster exit path runs (proc_exit callbacks,
+				 * which unlink postmaster.pid).  Leaving a stale pid file
+				 * behind is recoverable -- startup handles it -- but it makes
+				 * pg_ctl report "server does not shut down" for what was
+				 * actually a successful stop.  Status 1 marks it as an
+				 * unclean shutdown, which it is.
+				 */
+				ExitPostmaster(1);
+			}
 		}
 
 		/*
@@ -1998,7 +2196,31 @@ static void
 handle_pm_pmsignal_signal(SIGNAL_ARGS)
 {
 	pending_pm_pmsignal = true;
-	SetLatch(MyLatch);
+	set_postmaster_signal_latch();
+}
+
+/*
+ * Same-process thread carriers cannot notify the postmaster by sending
+ * SIGUSR1 to PostmasterPid: in a threaded runtime that is the current process,
+ * and the signal can be delivered to any carrier.  Set the same pending flag
+ * as the signal handler and wake the postmaster's recorded latch directly.
+ */
+void
+PostmasterSignalPMSignal(void)
+{
+	pending_pm_pmsignal = true;
+
+	set_postmaster_signal_latch();
+}
+
+bool
+PostmasterSignalAutoVacLauncher(void)
+{
+	if (AutoVacLauncherPMChild == NULL)
+		return false;
+
+	signal_child(AutoVacLauncherPMChild, SIGUSR2);
+	return true;
 }
 
 /*
@@ -2008,7 +2230,7 @@ static void
 handle_pm_reload_request_signal(SIGNAL_ARGS)
 {
 	pending_pm_reload_request = true;
-	SetLatch(MyLatch);
+	set_postmaster_signal_latch();
 }
 
 /*
@@ -2056,10 +2278,8 @@ process_pm_reload_request(void)
 		}
 #endif
 
-#ifdef EXEC_BACKEND
 		/* Update the starting-point file for future children */
 		write_nondefault_variables(PGC_SIGHUP);
-#endif
 	}
 }
 
@@ -2085,7 +2305,25 @@ handle_pm_shutdown_request_signal(SIGNAL_ARGS)
 			pending_pm_shutdown_request = true;
 			break;
 	}
-	SetLatch(MyLatch);
+	set_postmaster_signal_latch();
+}
+
+/*
+ * Process-directed signals can be delivered to any unmasked carrier thread in
+ * a threaded runtime.  The pending postmaster flags are process-global, but
+ * waking a carrier-local MyLatch would leave the postmaster asleep, so route
+ * wakeups through the latch recorded by ServerLoop() once available.
+ */
+static void
+set_postmaster_signal_latch(void)
+{
+	Latch	   *latch = postmaster_pmsignal_latch;
+
+	if (latch == NULL)
+		latch = MyLatch;
+
+	if (latch != NULL)
+		SetLatch(latch);
 }
 
 /*
@@ -2246,7 +2484,34 @@ static void
 handle_pm_child_exit_signal(SIGNAL_ARGS)
 {
 	pending_pm_child_exit = true;
-	SetLatch(MyLatch);
+	set_postmaster_signal_latch();
+}
+
+/*
+ * Reap one exited child process, returning its pid, or 0 if none has exited.
+ *
+ * Fibers also start processes (archive and restore commands, COPY ... PROGRAM)
+ * and wait for them by pid through xtc_osproc; waitpid(-1) here would steal
+ * their exit status.  So only the process children the postmaster tracks are
+ * reaped, each by its own pid.
+ */
+static pid_t
+reap_child_process(int *exitstatus)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &ActiveChildList)
+	{
+		PMChild    *pmchild = dlist_container(PMChild, elem, iter.cur);
+		pid_t		pid;
+
+		if (!PostmasterChildIsProcess(pmchild) || pmchild->pid <= 0)
+			continue;
+		pid = waitpid(pmchild->pid, exitstatus, WNOHANG);
+		if (pid > 0)
+			return pid;
+	}
+	return 0;
 }
 
 /*
@@ -2263,7 +2528,7 @@ process_pm_child_exit(void)
 	ereport(DEBUG4,
 			(errmsg_internal("reaping dead processes")));
 
-	while ((pid = waitpid(-1, &exitstatus, WNOHANG)) > 0)
+	while ((pid = reap_child_process(&exitstatus)) > 0)
 	{
 		PMChild    *pmchild;
 
@@ -2272,111 +2537,7 @@ process_pm_child_exit(void)
 		 */
 		if (StartupPMChild && pid == StartupPMChild->pid)
 		{
-			ReleasePostmasterChildSlot(StartupPMChild);
-			StartupPMChild = NULL;
-
-			/*
-			 * Startup process exited in response to a shutdown request (or it
-			 * completed normally regardless of the shutdown request).
-			 */
-			if (Shutdown > NoShutdown &&
-				(EXIT_STATUS_0(exitstatus) || EXIT_STATUS_1(exitstatus)))
-			{
-				StartupStatus = STARTUP_NOT_RUNNING;
-				UpdatePMState(PM_WAIT_BACKENDS);
-				/* PostmasterStateMachine logic does the rest */
-				continue;
-			}
-
-			if (EXIT_STATUS_3(exitstatus))
-			{
-				ereport(LOG,
-						(errmsg("shutdown at recovery target")));
-				StartupStatus = STARTUP_NOT_RUNNING;
-				Shutdown = Max(Shutdown, SmartShutdown);
-				TerminateChildren(SIGTERM);
-				UpdatePMState(PM_WAIT_BACKENDS);
-				/* PostmasterStateMachine logic does the rest */
-				continue;
-			}
-
-			/*
-			 * Any unexpected exit (including FATAL exit) of the startup
-			 * process is catastrophic, so kill other children, and set
-			 * StartupStatus so we don't try to reinitialize after they're
-			 * gone.  Exception: if StartupStatus is STARTUP_SIGNALED, then we
-			 * previously sent the startup process a SIGQUIT; so that's
-			 * probably the reason it died, and we do want to try to restart
-			 * in that case.
-			 *
-			 * This stanza also handles the case where we sent a SIGQUIT
-			 * during PM_STARTUP due to some dead-end child crashing: in that
-			 * situation, if the startup process dies on the SIGQUIT, we need
-			 * to transition to PM_WAIT_BACKENDS state which will allow
-			 * PostmasterStateMachine to restart the startup process.
-			 *
-			 * SIGQUIT may arrive too late to change the startup process's
-			 * exit status.  If we signaled it, continue the crash restart
-			 * even if it exits normally.
-			 */
-			if (!EXIT_STATUS_0(exitstatus) || StartupStatus == STARTUP_SIGNALED)
-			{
-				if (StartupStatus == STARTUP_SIGNALED)
-				{
-					StartupStatus = STARTUP_NOT_RUNNING;
-					if (pmState == PM_STARTUP)
-						UpdatePMState(PM_WAIT_BACKENDS);
-				}
-				else
-					StartupStatus = STARTUP_CRASHED;
-
-				/*
-				 * If FatalError is already set, we are reinitializing after a
-				 * previous crash, and HandleChildCrash() would do nothing,
-				 * leaving the state machine stuck at PM_STARTUP.  Give up,
-				 * signal the remaining children and head for PM_NO_CHILDREN,
-				 * where STARTUP_CRASHED makes us exit.
-				 */
-				if (StartupStatus == STARTUP_CRASHED &&
-					FatalError && Shutdown != ImmediateShutdown)
-				{
-					LogChildExit(LOG, _("startup process"), pid, exitstatus);
-					ereport(LOG,
-							(errmsg("aborting startup due to startup process failure")));
-					HandleFatalError(PMQUIT_FOR_CRASH, true);
-				}
-				else
-					HandleChildCrash(pid, exitstatus,
-									 _("startup process"));
-				continue;
-			}
-
-			/*
-			 * Startup succeeded, commence normal operations
-			 */
-			StartupStatus = STARTUP_NOT_RUNNING;
-			FatalError = false;
-			AbortStartTime = 0;
-			UpdatePMState(PM_RUN);
-			connsAllowed = true;
-
-			/*
-			 * At the next iteration of the postmaster's main loop, we will
-			 * crank up the background tasks like the autovacuum launcher and
-			 * background workers that were not started earlier already.
-			 */
-			StartWorkerNeeded = true;
-
-			/* at this point we are really open for business */
-			ereport(LOG,
-					(errmsg("database system is ready to accept connections")));
-
-			/* Report status */
-			AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY);
-#ifdef USE_SYSTEMD
-			sd_notify(0, "READY=1");
-#endif
-
+			(void) cleanup_startup_child(StartupPMChild, exitstatus, pid);
 			continue;
 		}
 
@@ -2387,11 +2548,7 @@ process_pm_child_exit(void)
 		 */
 		if (BgWriterPMChild && pid == BgWriterPMChild->pid)
 		{
-			ReleasePostmasterChildSlot(BgWriterPMChild);
-			BgWriterPMChild = NULL;
-			if (!EXIT_STATUS_0(exitstatus))
-				HandleChildCrash(pid, exitstatus,
-								 _("background writer process"));
+			(void) cleanup_bgwriter_child(BgWriterPMChild, exitstatus, pid);
 			continue;
 		}
 
@@ -2400,33 +2557,8 @@ process_pm_child_exit(void)
 		 */
 		if (CheckpointerPMChild && pid == CheckpointerPMChild->pid)
 		{
-			ReleasePostmasterChildSlot(CheckpointerPMChild);
-			CheckpointerPMChild = NULL;
-			if (EXIT_STATUS_0(exitstatus) && pmState == PM_WAIT_CHECKPOINTER)
-			{
-				/*
-				 * OK, we saw normal exit of the checkpointer after it's been
-				 * told to shut down.  We know checkpointer wrote a shutdown
-				 * checkpoint, otherwise we'd still be in
-				 * PM_WAIT_XLOG_SHUTDOWN state.
-				 *
-				 * At this point only dead-end children and logger should be
-				 * left.
-				 */
-				UpdatePMState(PM_WAIT_DEAD_END);
-				ConfigurePostmasterWaitSet(false);
-				SignalChildren(SIGTERM, btmask_all_except(B_LOGGER));
-			}
-			else
-			{
-				/*
-				 * Any unexpected exit of the checkpointer (including FATAL
-				 * exit) is treated as a crash.
-				 */
-				HandleChildCrash(pid, exitstatus,
-								 _("checkpointer process"));
-			}
-
+			(void) cleanup_checkpointer_child(CheckpointerPMChild, exitstatus,
+											  pid);
 			continue;
 		}
 
@@ -2453,11 +2585,8 @@ process_pm_child_exit(void)
 		 */
 		if (WalReceiverPMChild && pid == WalReceiverPMChild->pid)
 		{
-			ReleasePostmasterChildSlot(WalReceiverPMChild);
-			WalReceiverPMChild = NULL;
-			if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
-				HandleChildCrash(pid, exitstatus,
-								 _("WAL receiver process"));
+			(void) cleanup_wal_receiver_child(WalReceiverPMChild, exitstatus,
+											  pid);
 			continue;
 		}
 
@@ -2511,6 +2640,20 @@ process_pm_child_exit(void)
 		/* Was it the system logger?  If so, try to start a new one */
 		if (SysLoggerPMChild && pid == SysLoggerPMChild->pid)
 		{
+			/*
+			 * Once the carrier is up a replacement logger cannot be plainly
+			 * forked from this multithreaded process.  Fail-stop instead, as
+			 * for any other child crash.
+			 */
+			if (PostmasterThreadCarriersStarted())
+			{
+				LogChildExit(LOG, _("system logger process"), pid, exitstatus);
+				ereport(LOG,
+						(errmsg("terminating threaded server runtime after system logger exit"),
+						 errdetail("The system logger cannot be restarted once the threaded runtime is running.")));
+				ExitPostmaster(1);
+			}
+
 			ReleasePostmasterChildSlot(SysLoggerPMChild);
 			SysLoggerPMChild = NULL;
 
@@ -2533,11 +2676,8 @@ process_pm_child_exit(void)
 		 */
 		if (SlotSyncWorkerPMChild && pid == SlotSyncWorkerPMChild->pid)
 		{
-			ReleasePostmasterChildSlot(SlotSyncWorkerPMChild);
-			SlotSyncWorkerPMChild = NULL;
-			if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
-				HandleChildCrash(pid, exitstatus,
-								 _("slot sync worker process"));
+			(void) cleanup_slot_sync_worker_child(SlotSyncWorkerPMChild,
+												  exitstatus, pid);
 			continue;
 		}
 
@@ -2567,7 +2707,7 @@ process_pm_child_exit(void)
 		pmchild = FindPostmasterChildByPid(pid);
 		if (pmchild)
 		{
-			CleanupBackend(pmchild, exitstatus);
+			CleanupBackend(pmchild, exitstatus, pid);
 		}
 
 		/*
@@ -2591,14 +2731,133 @@ process_pm_child_exit(void)
 }
 
 /*
+ * Reap one child by backend type: dispatch aux/maintenance families to their
+ * per-type cleanup_*_child() helper (which clears the family's global PMChild
+ * pointer -- WalWriterPMChild, CheckpointerPMChild, etc.), else fall back to
+ * CleanupBackend() for regular backends and background workers.
+ *
+ * Called from process_pm_fiber_exit(): an aux worker that runs as a fiber is
+ * reaped through the fiber path, and it MUST still run its per-type cleanup
+ * or the postmaster's global aux pointer is left dangling and
+ * PostmasterStateMachine trips e.g. Assert(WalWriterPMChild == NULL) at
+ * PM_WAIT_DEAD_END.
+ */
+static void
+reap_aux_or_backend_child(PMChild *pmchild, int exitstatus, pid_t exit_pid)
+{
+	switch (pmchild->bkend_type)
+	{
+		case B_STARTUP:
+			(void) cleanup_startup_child(pmchild, exitstatus, 0);
+			return;
+		case B_ARCHIVER:
+			(void) cleanup_archiver_child(pmchild, exitstatus);
+			return;
+		case B_AUTOVAC_LAUNCHER:
+			(void) cleanup_autovac_launcher_child(pmchild, exitstatus);
+			return;
+		case B_BG_WRITER:
+			(void) cleanup_bgwriter_child(pmchild, exitstatus, 0);
+			return;
+		case B_CHECKPOINTER:
+			(void) cleanup_checkpointer_child(pmchild, exitstatus, 0);
+			return;
+		case B_IO_WORKER:
+			(void) cleanup_io_worker_child(pmchild);
+			return;
+		case B_SLOTSYNC_WORKER:
+			(void) cleanup_slot_sync_worker_child(pmchild, exitstatus, 0);
+			return;
+		case B_WAL_WRITER:
+			(void) cleanup_wal_writer_child(pmchild, exitstatus);
+			return;
+		case B_WAL_RECEIVER:
+			(void) cleanup_wal_receiver_child(pmchild, exitstatus, 0);
+			return;
+		case B_WAL_SUMMARIZER:
+			(void) cleanup_wal_summarizer_child(pmchild, exitstatus);
+			return;
+		default:
+			CleanupBackend(pmchild, exitstatus, exit_pid);
+			return;
+	}
+}
+
+/*
+ * Cleanup after a fiber backend reports exit.  The carrier thread that ran
+ * the session remains alive; the postmaster owns PMChild list mutation and
+ * slot release just like process-backed children.
+ */
+static void
+process_pm_fiber_exit(void)
+{
+	dlist_mutable_iter iter;
+	bool		reaped = false;
+
+	dlist_foreach_modify(iter, &ActiveChildList)
+	{
+		PMChild    *pmchild = dlist_container(PMChild, elem, iter.cur);
+		int			exitstatus;
+		pid_t		signal_pid;
+		Size		top_memory_allocated;
+		Size		top_memory_reclaimed;
+
+		if (!PostmasterChildHasExitedFiber(pmchild, &exitstatus,
+										   &top_memory_allocated,
+										   &top_memory_reclaimed,
+										   &signal_pid))
+			continue;
+
+		if (top_memory_allocated > 0)
+			ereport(WARNING,
+					(errmsg_internal("fiber backend %d retained %zu bytes in TopMemoryContext at exit",
+									 (int) signal_pid, top_memory_allocated)));
+		if (top_memory_reclaimed > 0)
+			ereport(DEBUG1,
+					(errmsg_internal("fiber backend %d reclaimed %zu bytes from TopMemoryContext at exit",
+									 (int) signal_pid, top_memory_reclaimed)));
+
+		reap_aux_or_backend_child(pmchild, exitstatus, signal_pid);
+		reaped = true;
+	}
+
+	if (reaped)
+		PostmasterStateMachine();
+}
+
+/*
+ * Complete postmaster-visible startup for thread-backed children that publish
+ * an explicit startup boundary after carrier creation.
+ */
+static void
+process_pm_thread_startup_complete(void)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &ActiveChildList)
+	{
+		PMChild    *pmchild = dlist_container(PMChild, elem, iter.cur);
+
+		if (!PostmasterChildHasStartupComplete(pmchild))
+			continue;
+
+		if (pmchild->bkend_type == B_BG_WORKER && pmchild->rw != NULL)
+			ReportBackgroundWorkerPID(pmchild->rw);
+	}
+}
+
+/*
  * CleanupBackend -- cleanup after terminated backend or background worker.
  *
  * Remove all local state associated with the child process and release its
- * PMChild slot.
+ * PMChild slot.  exit_pid is the child's process id, or for a fiber the
+ * signal id it published with its exit; by now the fiber no longer answers
+ * to that id through PostmasterChildSignalPid().
  */
 static void
 CleanupBackend(PMChild *bp,
-			   int exitstatus)	/* child's exit status. */
+			   int exitstatus,	/* child's exit status. */
+			   pid_t exit_pid)
 {
 	char		namebuf[MAXPGPATH];
 	const char *procname;
@@ -2651,7 +2910,7 @@ CleanupBackend(PMChild *bp,
 	 * If the process attached to shared memory, this also checks that it
 	 * detached cleanly.
 	 */
-	bp_pid = bp->pid;
+	bp_pid = exit_pid;
 	bp_bgworker_notify = bp->bgworker_notify;
 	bp_bkend_type = bp->bkend_type;
 	rw = bp->rw;
@@ -2838,6 +3097,22 @@ HandleChildCrash(int pid, int exitstatus, const char *procname)
 		return;
 
 	LogChildExit(LOG, procname, pid, exitstatus);
+
+	/*
+	 * Once threaded carriers exist, a child crash means the postmaster's own
+	 * address space may be compromised.  The crash-recovery path below waits
+	 * for sibling processes to exit and then reinitializes shared state, but
+	 * it cannot safely recover from a failed thread inside this process.
+	 * Terminate the runtime and let the outside supervisor/user restart a
+	 * clean postmaster.
+	 */
+	if (PostmasterThreadCarriersStarted())
+	{
+		ereport(LOG,
+				(errmsg("terminating threaded server runtime after child crash")));
+		ExitPostmaster(1);
+	}
+
 	ereport(LOG,
 			(errmsg("terminating any other active server processes")));
 
@@ -3053,6 +3328,16 @@ PostmasterStateMachine(void)
 			}
 		}
 
+		/*
+		 * Release autovacuum workers whose fiber never started to run; see
+		 * ReapOrphanedThreadedWorker().  They will never report an exit, so
+		 * PM_WAIT_BACKENDS would wait for them forever.  Usually the launcher
+		 * asks for this when a worker takes too long to start, but shutdown
+		 * can come first.
+		 */
+		while (ReapOrphanedThreadedWorker(B_AUTOVAC_WORKER, 0))
+				/* reap all currently-orphaned worker fibers */ ;
+
 		/* Are any of the target processes still running? */
 		if (CountChildren(targetMask) == 0)
 		{
@@ -3254,6 +3539,18 @@ PostmasterStateMachine(void)
 	 */
 	if (FatalError && pmState == PM_NO_CHILDREN)
 	{
+		/*
+		 * Shared memory cannot be reinitialized under live carrier threads,
+		 * so the server fail-stops here, as HandleChildCrash does, and leaves
+		 * the restart to external supervision.
+		 */
+		if (PostmasterThreadCarriersStarted())
+		{
+			ereport(LOG,
+					(errmsg("terminating threaded server runtime instead of reinitializing after a fatal error")));
+			ExitPostmaster(1);
+		}
+
 		ereport(LOG,
 				(errmsg("all server processes terminated; reinitializing")));
 
@@ -3508,7 +3805,24 @@ pm_signame(int signal)
 static void
 signal_child(PMChild *pmchild, int signal)
 {
-	pid_t		pid = pmchild->pid;
+	pid_t		pid;
+
+	if (PostmasterChildHasLogicalBackendPublication(pmchild))
+	{
+		PgBackendInterruptType interrupt;
+
+		ereport(DEBUG3,
+				(errmsg_internal("sending signal %d/%s to %s logical backend",
+								 signal, pm_signame(signal),
+								 GetBackendTypeDesc(pmchild->bkend_type))));
+
+		if (thread_child_signal_interrupt(pmchild, signal, &interrupt))
+			(void) PostmasterChildRaiseThreadInterrupt(pmchild, interrupt);
+		return;
+	}
+
+	Assert(PostmasterChildIsProcess(pmchild));
+	pid = pmchild->pid;
 
 	ereport(DEBUG3,
 			(errmsg_internal("sending signal %d/%s to %s process with pid %d",
@@ -3533,6 +3847,151 @@ signal_child(PMChild *pmchild, int signal)
 			break;
 	}
 #endif
+}
+
+static bool
+thread_child_signal_interrupt(PMChild *pmchild, int signal,
+							  PgBackendInterruptType *interrupt)
+{
+	Assert(PostmasterChildHasLogicalBackendPublication(pmchild));
+	Assert(interrupt != NULL);
+
+	switch (signal)
+	{
+		case SIGUSR1:
+			if (pmchild->bkend_type == B_LOGGER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_LOG_ROTATE;
+				return true;
+			}
+			return false;
+		case SIGINT:
+			if (pmchild->bkend_type == B_ARCHIVER)
+				return false;
+			if (pmchild->bkend_type == B_LOGGER)
+				return false;
+			if (pmchild->bkend_type == B_STARTUP)
+				return false;
+			if (pmchild->bkend_type == B_AUTOVAC_LAUNCHER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_QUERY_CANCEL;
+				return true;
+			}
+			if (pmchild->bkend_type == B_BG_WRITER)
+				return false;
+			if (pmchild->bkend_type == B_CHECKPOINTER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_CHECKPOINTER_SHUTDOWN_XLOG;
+				return true;
+			}
+			if (pmchild->bkend_type == B_IO_WORKER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_PROC_DIE;
+				return true;
+			}
+			if (pmchild->bkend_type == B_WAL_WRITER)
+				return false;
+			if (pmchild->bkend_type == B_WAL_RECEIVER)
+				return false;
+			if (pmchild->bkend_type == B_WAL_SUMMARIZER)
+				return false;
+			*interrupt = PG_BACKEND_INTERRUPT_QUERY_CANCEL;
+			return true;
+		case SIGTERM:
+			if (pmchild->bkend_type == B_ARCHIVER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_LOGGER)
+				return false;
+			if (pmchild->bkend_type == B_AUTOVAC_LAUNCHER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_BG_WRITER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_CHECKPOINTER)
+				return false;
+			if (pmchild->bkend_type == B_IO_WORKER)
+				return false;
+			if (pmchild->bkend_type == B_WAL_WRITER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_WAL_RECEIVER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_PROC_DIE;
+				return true;
+			}
+			if (pmchild->bkend_type == B_WAL_SUMMARIZER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_BG_WORKER)
+			{
+				/* bgworker.c installs die() unless the worker overrides it */
+				*interrupt = PostmasterChildSigtermRequestsShutdown(pmchild) ?
+					PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST :
+					PG_BACKEND_INTERRUPT_PROC_DIE;
+				return true;
+			}
+			if (pmchild->bkend_type == B_STARTUP)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			*interrupt = PG_BACKEND_INTERRUPT_PROC_DIE;
+			return true;
+		case SIGUSR2:
+			if (pmchild->bkend_type == B_STARTUP)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_STARTUP_PROMOTE;
+				return true;
+			}
+			if (pmchild->bkend_type == B_ARCHIVER ||
+				pmchild->bkend_type == B_WAL_SENDER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_WAKEUP_STOP;
+				return true;
+			}
+			if (pmchild->bkend_type == B_AUTOVAC_LAUNCHER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_AUTOVAC_LAUNCHER;
+				return true;
+			}
+			if (pmchild->bkend_type == B_BG_WRITER)
+				return false;
+			if (pmchild->bkend_type == B_CHECKPOINTER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_IO_WORKER)
+			{
+				*interrupt = PG_BACKEND_INTERRUPT_SHUTDOWN_REQUEST;
+				return true;
+			}
+			if (pmchild->bkend_type == B_LOGGER)
+				return false;
+			return false;
+		case SIGQUIT:
+		case SIGKILL:
+		case SIGABRT:
+			*interrupt = PG_BACKEND_INTERRUPT_PROC_DIE;
+			return true;
+		case SIGHUP:
+			*interrupt = PG_BACKEND_INTERRUPT_CONFIG_RELOAD;
+			return true;
+		default:
+			return false;
+	}
 }
 
 /*
@@ -3596,7 +4055,6 @@ static int
 BackendStartup(ClientSocket *client_sock)
 {
 	PMChild    *bn = NULL;
-	pid_t		pid;
 	BackendStartupData startup_data;
 	CAC_state	cac;
 
@@ -3644,10 +4102,9 @@ BackendStartup(ClientSocket *client_sock)
 	/* Hasn't asked to be notified about any bgworkers yet */
 	bn->bgworker_notify = false;
 
-	pid = postmaster_child_launch(bn->bkend_type, bn->child_slot,
-								  &startup_data, sizeof(startup_data),
-								  client_sock);
-	if (pid < 0)
+	if (!postmaster_child_launch_carrier(bn, bn->bkend_type, bn->child_slot,
+										 &startup_data, sizeof(startup_data),
+										 client_sock))
 	{
 		/* in parent, fork failed */
 		int			save_errno = errno;
@@ -3660,18 +4117,60 @@ BackendStartup(ClientSocket *client_sock)
 		return STATUS_ERROR;
 	}
 
-	/* in parent, successful fork */
+	/*
+	 * In parent, successful fork.  Report the id the backend is known by,
+	 * which for a fiber is its signal id rather than a process id.
+	 */
 	ereport(DEBUG2,
 			(errmsg_internal("forked new %s, pid=%d socket=%d",
 							 GetBackendTypeDesc(bn->bkend_type),
-							 (int) pid, (int) client_sock->sock)));
+							 (int) PostmasterChildSignalPid(bn),
+							 (int) client_sock->sock)));
 
 	/*
 	 * Everything's been successful, it's safe to add this backend to our list
 	 * of backends.
 	 */
-	bn->pid = pid;
 	return STATUS_OK;
+}
+
+/*
+ * Callback for AcceptConnectionDrain (accept-backlog drain): launch a backend
+ * for one accepted socket.  The drain loop owns closing the socket afterward.
+ */
+static void
+backend_startup_accepted(ClientSocket *client_sock)
+{
+	/*
+	 * Fast SSL negotiation: if SSL is disabled and this is a TCP client,
+	 * answer the client's SSLRequest 'N' HERE, at accept time, rather than
+	 * letting the backend fiber do it after handoff.  On a many-core box a
+	 * large simultaneous connect burst schedules the handshake fibers too
+	 * slowly, and clients time out reading the 1-byte reply ("error response
+	 * during SSL exchange").  pg_prenegotiate_ssl_request() never
+	 * blocks (bounded non-blocking peek + 1-byte send) and only acts on an
+	 * exact SSLRequest already present; otherwise the fiber negotiates as
+	 * usual.  When SSL is enabled we do NOT pre-answer -- the fiber runs the
+	 * real negotiation/secure_open_server.  Nor when
+	 * trace_connection_negotiation is on, so that the fiber logs the request
+	 * in its place in the handshake.
+	 */
+#ifdef USE_SSL
+	if (!LoadedSSL && !Trace_connection_negotiation &&
+		client_sock->raddr.addr.ss_family != AF_UNIX)
+#else
+
+	/*
+	 * Built without SSL: there is no LoadedSSL symbol (it is defined under
+	 * USE_SSL), and SSL can never be active, so the "SSL disabled" branch
+	 * above applies unconditionally for TCP clients.
+	 */
+	if (!Trace_connection_negotiation &&
+		client_sock->raddr.addr.ss_family != AF_UNIX)
+#endif
+		(void) pg_prenegotiate_ssl_request(client_sock);
+
+	(void) BackendStartup(client_sock);
 }
 
 /*
@@ -3712,22 +4211,6 @@ report_fork_failure_to_client(ClientSocket *client_sock, int errnum)
 static void
 ExitPostmaster(int status)
 {
-#ifdef HAVE_PTHREAD_IS_THREADED_NP
-
-	/*
-	 * There is no known cause for a postmaster to become multithreaded after
-	 * startup.  However, we might reach here via an error exit before
-	 * reaching the test in PostmasterMain, so provide the same hint as there.
-	 * This message uses LOG level, because an unclean shutdown at this point
-	 * would usually not look much different from a clean shutdown.
-	 */
-	if (pthread_is_threaded_np() != 0)
-		ereport(LOG,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("postmaster became multithreaded"),
-				 errhint("Set the LC_ALL environment variable to a valid locale.")));
-#endif
-
 	/* should cleanup shared memory and kill all backends */
 
 	/*
@@ -3766,7 +4249,6 @@ process_pm_pmsignal(void)
 		/* WAL redo has started. We're out of reinitialization. */
 		FatalError = false;
 		AbortStartTime = 0;
-		reachedConsistency = false;
 
 		/*
 		 * Start the archiver if we're responsible for (re-)archiving received
@@ -3792,11 +4274,14 @@ process_pm_pmsignal(void)
 		UpdatePMState(PM_RECOVERY);
 	}
 
-	if (CheckPostmasterSignal(PMSIGNAL_RECOVERY_CONSISTENT) &&
-		pmState == PM_RECOVERY && Shutdown == NoShutdown)
-	{
-		reachedConsistency = true;
-	}
+	/*
+	 * The startup process runs in our address space and maintains
+	 * reachedConsistency itself, so there is nothing to record; just consume
+	 * the signal.  Writing the flag from here would race with the startup
+	 * process, which reads it right after setting it to decide whether to
+	 * begin hot standby.
+	 */
+	(void) CheckPostmasterSignal(PMSIGNAL_RECOVERY_CONSISTENT);
 
 	if (CheckPostmasterSignal(PMSIGNAL_BEGIN_HOT_STANDBY) &&
 		(pmState == PM_RECOVERY && Shutdown == NoShutdown))
@@ -3870,6 +4355,29 @@ process_pm_pmsignal(void)
 		/* The autovacuum launcher wants us to start a worker process. */
 		StartAutovacuumWorker();
 	}
+
+	if (CheckPostmasterSignal(PMSIGNAL_AUTOVAC_WORKER_TIMEOUT))
+	{
+		/*
+		 * The autovacuum launcher gave up on a worker that took too long to
+		 * start.  If the worker is a fiber that never ran, release its slot,
+		 * because it will never report an exit and a fast shutdown would wait
+		 * for it forever.  Only consider workers older than the start
+		 * timeout, so as not to release one that was launched just now.  Run
+		 * the state machine if a slot was released, as
+		 * process_pm_fiber_exit() does.
+		 */
+		int			start_timeout_ms = Min(autovacuum_naptime, 60) * 1000;
+
+		if (ReapOrphanedThreadedWorker(B_AUTOVAC_WORKER, start_timeout_ms))
+			request_state_update = true;
+	}
+
+	if (CheckPostmasterSignal(PMSIGNAL_FORWARD_BACKEND_INTERRUPTS))
+		ForwardProcSignalBackendInterrupts();
+
+	if (CheckPostmasterSignal(PMSIGNAL_WAKE_THREADED_PROCS))
+		WakeThreadedProcs();
 
 	if (CheckPostmasterSignal(PMSIGNAL_START_WALRECEIVER))
 	{
@@ -4030,7 +4538,6 @@ static PMChild *
 StartChildProcess(BackendType type)
 {
 	PMChild    *pmchild;
-	pid_t		pid;
 
 	pmchild = AssignPostmasterChildSlot(type);
 	if (!pmchild)
@@ -4047,8 +4554,8 @@ StartChildProcess(BackendType type)
 		return NULL;
 	}
 
-	pid = postmaster_child_launch(type, pmchild->child_slot, NULL, 0, NULL);
-	if (pid < 0)
+	if (!postmaster_child_launch_carrier(pmchild, type, pmchild->child_slot,
+										 NULL, 0, NULL))
 	{
 		/* in parent, fork failed */
 		ReleasePostmasterChildSlot(pmchild);
@@ -4065,7 +4572,6 @@ StartChildProcess(BackendType type)
 	}
 
 	/* in parent, successful fork */
-	pmchild->pid = pid;
 	return pmchild;
 }
 
@@ -4080,8 +4586,8 @@ StartSysLogger(void)
 	SysLoggerPMChild = AssignPostmasterChildSlot(B_LOGGER);
 	if (!SysLoggerPMChild)
 		elog(PANIC, "no postmaster child slot available for syslogger");
-	SysLoggerPMChild->pid = SysLogger_Start(SysLoggerPMChild->child_slot);
-	if (SysLoggerPMChild->pid == 0)
+
+	if (!SysLogger_Start(SysLoggerPMChild))
 	{
 		ReleasePostmasterChildSlot(SysLoggerPMChild);
 		SysLoggerPMChild = NULL;
@@ -4193,9 +4699,31 @@ static bool
 StartBackgroundWorker(RegisteredBgWorker *rw)
 {
 	PMChild    *bn;
-	pid_t		worker_pid;
+	bool		thread_compatible;
 
 	Assert(rw->rw_pid == 0);
+	thread_compatible = BackgroundWorkerCanUseThreadCarrier(&rw->rw_worker);
+
+	/*
+	 * Generic background workers still use the process-only bgworker ABI.
+	 * Once this postmaster has created thread carriers, another fork is not
+	 * safe.  Reject the worker explicitly and notify dynamic waiters rather
+	 * than reporting a transient fork failure and retrying indefinitely.
+	 */
+	if (PostmasterThreadCarriersStarted() && !thread_compatible)
+	{
+		ereport(LOG,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("background worker \"%s\" is not supported in threaded mode",
+						rw->rw_worker.bgw_name),
+				 errdetail("Background workers must set a thread-compatible backend model before they can run on thread carriers.")));
+
+		rw->rw_crashed_at = 0;
+		rw->rw_terminate = true;
+		rw->rw_pid = 0;
+		ReportBackgroundWorkerExit(rw);
+		return true;
+	}
 
 	/*
 	 * Allocate and assign the child slot.  Note we must do this before
@@ -4220,13 +4748,18 @@ StartBackgroundWorker(RegisteredBgWorker *rw)
 	bn->bkend_type = B_BG_WORKER;
 	bn->bgworker_notify = false;
 
-	ereport(DEBUG1,
-			(errmsg_internal("starting background worker process \"%s\"",
-							 rw->rw_worker.bgw_name)));
+	if (thread_compatible)
+		ereport(DEBUG1,
+				(errmsg_internal("starting background worker thread carrier \"%s\"",
+								 rw->rw_worker.bgw_name)));
+	else
+		ereport(DEBUG1,
+				(errmsg_internal("starting background worker process \"%s\"",
+								 rw->rw_worker.bgw_name)));
 
-	worker_pid = postmaster_child_launch(B_BG_WORKER, bn->child_slot,
-										 &rw->rw_worker, sizeof(BackgroundWorker), NULL);
-	if (worker_pid == -1)
+	if (!postmaster_child_launch_carrier(bn, B_BG_WORKER, bn->child_slot,
+										 &rw->rw_worker,
+										 sizeof(BackgroundWorker), NULL))
 	{
 		/* in postmaster, fork failed ... */
 		ereport(LOG,
@@ -4239,10 +4772,17 @@ StartBackgroundWorker(RegisteredBgWorker *rw)
 		return false;
 	}
 
-	/* in postmaster, fork successful ... */
-	rw->rw_pid = worker_pid;
-	bn->pid = rw->rw_pid;
-	ReportBackgroundWorkerPID(rw);
+	/* in postmaster, carrier launch succeeded ... */
+	rw->rw_pid = PostmasterChildSignalPid(bn);
+
+	/*
+	 * Process-backed workers are visible to dynamic waiters as soon as fork
+	 * succeeds.  Logical workers, including fibers, publish that visibility
+	 * from the worker's explicit startup-complete boundary.  The private PID
+	 * and logical signal target remain available for termination before then.
+	 */
+	if (!PostmasterChildHasLogicalBackendPublication(bn))
+		ReportBackgroundWorkerPID(rw);
 	return true;
 }
 
@@ -4355,7 +4895,7 @@ maybe_start_bgworkers(void)
 
 				/* Report worker is gone now. */
 				if (notify_pid != 0)
-					kill(notify_pid, SIGUSR1);
+					PostmasterNotifyPIDForWorker(notify_pid);
 
 				continue;
 			}
@@ -4416,9 +4956,102 @@ maybe_reap_io_worker(int pid)
 	for (int i = 0; i < MAX_IO_WORKERS; ++i)
 	{
 		if (io_worker_children[i] &&
+			PostmasterChildIsProcess(io_worker_children[i]) &&
 			io_worker_children[i]->pid == pid)
+			return cleanup_io_worker_child(io_worker_children[i]);
+	}
+	return false;
+}
+
+static bool
+cleanup_archiver_child(PMChild *child, int exitstatus)
+{
+	Assert(child != NULL);
+	Assert(child == PgArchPMChild);
+	Assert(child->bkend_type == B_ARCHIVER);
+
+	ReleasePostmasterChildSlot(PgArchPMChild);
+	PgArchPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
+		HandleChildCrash(0, exitstatus, _("archiver process"));
+
+	return true;
+}
+
+static bool
+cleanup_autovac_launcher_child(PMChild *child, int exitstatus)
+{
+	Assert(child != NULL);
+	Assert(child == AutoVacLauncherPMChild);
+	Assert(child->bkend_type == B_AUTOVAC_LAUNCHER);
+
+	ReleasePostmasterChildSlot(AutoVacLauncherPMChild);
+	AutoVacLauncherPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus))
+		HandleChildCrash(0, exitstatus, _("autovacuum launcher process"));
+
+	return true;
+}
+
+static bool
+cleanup_bgwriter_child(PMChild *child, int exitstatus, int crash_pid)
+{
+	Assert(child != NULL);
+	Assert(child == BgWriterPMChild);
+	Assert(child->bkend_type == B_BG_WRITER);
+
+	ReleasePostmasterChildSlot(BgWriterPMChild);
+	BgWriterPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus))
+		HandleChildCrash(crash_pid, exitstatus,
+						 _("background writer process"));
+
+	return true;
+}
+
+static bool
+cleanup_checkpointer_child(PMChild *child, int exitstatus, int crash_pid)
+{
+	Assert(child != NULL);
+	Assert(child == CheckpointerPMChild);
+	Assert(child->bkend_type == B_CHECKPOINTER);
+
+	ReleasePostmasterChildSlot(CheckpointerPMChild);
+	CheckpointerPMChild = NULL;
+	if (EXIT_STATUS_0(exitstatus) && pmState == PM_WAIT_CHECKPOINTER)
+	{
+		/*
+		 * OK, we saw normal exit of the checkpointer after it's been told to
+		 * shut down.  We know checkpointer wrote a shutdown checkpoint,
+		 * otherwise we'd still be in PM_WAIT_XLOG_SHUTDOWN state.
+		 *
+		 * At this point only dead-end children and logger should be left.
+		 */
+		UpdatePMState(PM_WAIT_DEAD_END);
+		ConfigurePostmasterWaitSet(false);
+		SignalChildren(SIGTERM, btmask_all_except(B_LOGGER));
+	}
+	else
+	{
+		/*
+		 * Any unexpected exit of the checkpointer (including FATAL exit) is
+		 * treated as a crash.
+		 */
+		HandleChildCrash(crash_pid, exitstatus,
+						 _("checkpointer process"));
+	}
+
+	return true;
+}
+
+static bool
+cleanup_io_worker_child(PMChild *child)
+{
+	for (int i = 0; i < MAX_IO_WORKERS; ++i)
+	{
+		if (io_worker_children[i] == child)
 		{
-			ReleasePostmasterChildSlot(io_worker_children[i]);
+			ReleasePostmasterChildSlot(child);
 
 			--io_worker_count;
 			io_worker_children[i] = NULL;
@@ -4426,6 +5059,171 @@ maybe_reap_io_worker(int pid)
 		}
 	}
 	return false;
+}
+
+static bool
+cleanup_slot_sync_worker_child(PMChild *child, int exitstatus, int crash_pid)
+{
+	Assert(child != NULL);
+	Assert(child == SlotSyncWorkerPMChild);
+	Assert(child->bkend_type == B_SLOTSYNC_WORKER);
+
+	ReleasePostmasterChildSlot(SlotSyncWorkerPMChild);
+	SlotSyncWorkerPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
+		HandleChildCrash(crash_pid, exitstatus,
+						 _("slot sync worker process"));
+
+	return true;
+}
+
+static bool
+cleanup_startup_child(PMChild *child, int exitstatus, int crash_pid)
+{
+	Assert(child != NULL);
+	Assert(child == StartupPMChild);
+	Assert(child->bkend_type == B_STARTUP);
+
+	ReleasePostmasterChildSlot(StartupPMChild);
+	StartupPMChild = NULL;
+
+	/*
+	 * Startup exited in response to a shutdown request, or completed normally
+	 * regardless of the shutdown request.
+	 */
+	if (Shutdown > NoShutdown &&
+		(EXIT_STATUS_0(exitstatus) || EXIT_STATUS_1(exitstatus)))
+	{
+		StartupStatus = STARTUP_NOT_RUNNING;
+		UpdatePMState(PM_WAIT_BACKENDS);
+		return true;
+	}
+
+	if (EXIT_STATUS_3(exitstatus))
+	{
+		ereport(LOG,
+				(errmsg("shutdown at recovery target")));
+		StartupStatus = STARTUP_NOT_RUNNING;
+		Shutdown = Max(Shutdown, SmartShutdown);
+		TerminateChildren(SIGTERM);
+		UpdatePMState(PM_WAIT_BACKENDS);
+		return true;
+	}
+
+	/*
+	 * Any unexpected exit, including FATAL, of startup is catastrophic.  One
+	 * exception is a prior SIGQUIT: that means we may need to restart crash
+	 * recovery rather than treating startup itself as permanently failed.
+	 *
+	 * SIGQUIT may arrive too late to change the startup process's exit
+	 * status.  If we signaled it, continue the crash restart even if it exits
+	 * normally.
+	 */
+	if (!EXIT_STATUS_0(exitstatus) || StartupStatus == STARTUP_SIGNALED)
+	{
+		if (StartupStatus == STARTUP_SIGNALED)
+		{
+			StartupStatus = STARTUP_NOT_RUNNING;
+			if (pmState == PM_STARTUP)
+				UpdatePMState(PM_WAIT_BACKENDS);
+		}
+		else
+			StartupStatus = STARTUP_CRASHED;
+
+		/*
+		 * If FatalError is already set, we are reinitializing after a
+		 * previous crash, and HandleChildCrash() would do nothing, leaving
+		 * the state machine stuck at PM_STARTUP.  Give up, signal the
+		 * remaining children and head for PM_NO_CHILDREN, where
+		 * STARTUP_CRASHED makes us exit.
+		 */
+		if (StartupStatus == STARTUP_CRASHED &&
+			FatalError && Shutdown != ImmediateShutdown)
+		{
+			LogChildExit(LOG, _("startup process"), crash_pid, exitstatus);
+			ereport(LOG,
+					(errmsg("aborting startup due to startup process failure")));
+			HandleFatalError(PMQUIT_FOR_CRASH, true);
+		}
+		else
+			HandleChildCrash(crash_pid, exitstatus,
+							 _("startup process"));
+		return true;
+	}
+
+	/*
+	 * Startup succeeded, commence normal operations.
+	 */
+	StartupStatus = STARTUP_NOT_RUNNING;
+	FatalError = false;
+	AbortStartTime = 0;
+	ReachedNormalRunning = true;
+	UpdatePMState(PM_RUN);
+	connsAllowed = true;
+
+	/*
+	 * At the next iteration of the postmaster's main loop, we will crank up
+	 * the background tasks like the autovacuum launcher and background workers
+	 * that were not started earlier already.
+	 */
+	StartWorkerNeeded = true;
+
+	/* at this point we are really open for business */
+	ereport(LOG,
+			(errmsg("database system is ready to accept connections")));
+
+	/* Report status */
+	AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY);
+#ifdef USE_SYSTEMD
+	sd_notify(0, "READY=1");
+#endif
+
+	return true;
+}
+
+static bool
+cleanup_wal_writer_child(PMChild *child, int exitstatus)
+{
+	Assert(child != NULL);
+	Assert(child == WalWriterPMChild);
+	Assert(child->bkend_type == B_WAL_WRITER);
+
+	ReleasePostmasterChildSlot(WalWriterPMChild);
+	WalWriterPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus))
+		HandleChildCrash(0, exitstatus, _("WAL writer process"));
+
+	return true;
+}
+
+static bool
+cleanup_wal_receiver_child(PMChild *child, int exitstatus, int crash_pid)
+{
+	Assert(child != NULL);
+	Assert(child == WalReceiverPMChild);
+	Assert(child->bkend_type == B_WAL_RECEIVER);
+
+	ReleasePostmasterChildSlot(WalReceiverPMChild);
+	WalReceiverPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
+		HandleChildCrash(crash_pid, exitstatus, _("WAL receiver process"));
+
+	return true;
+}
+
+static bool
+cleanup_wal_summarizer_child(PMChild *child, int exitstatus)
+{
+	Assert(child != NULL);
+	Assert(child == WalSummarizerPMChild);
+	Assert(child->bkend_type == B_WAL_SUMMARIZER);
+
+	ReleasePostmasterChildSlot(WalSummarizerPMChild);
+	WalSummarizerPMChild = NULL;
+	if (!EXIT_STATUS_0(exitstatus))
+		HandleChildCrash(0, exitstatus, _("WAL summarizer process"));
+
+	return true;
 }
 
 /*
@@ -4585,11 +5383,51 @@ PostmasterMarkPIDForWorkerNotify(int pid)
 	dlist_foreach(iter, &ActiveChildList)
 	{
 		bp = dlist_container(PMChild, elem, iter.cur);
-		if (bp->pid == pid)
+		if (PostmasterChildSignalPid(bp) == pid)
 		{
 			bp->bgworker_notify = true;
 			return true;
 		}
+	}
+	return false;
+}
+
+bool
+PostmasterNotifyPIDForWorker(int pid)
+{
+	dlist_iter	iter;
+	PMChild    *bp;
+
+	dlist_foreach(iter, &ActiveChildList)
+	{
+		bp = dlist_container(PMChild, elem, iter.cur);
+		if (PostmasterChildSignalPid(bp) != pid)
+			continue;
+
+		if (PostmasterChildHasLogicalBackendPublication(bp))
+			return PostmasterChildWakeThreadBackend(bp);
+		else if (kill(pid, SIGUSR1) < 0)
+			return false;
+
+		return true;
+	}
+	return false;
+}
+
+bool
+PostmasterSignalPIDForWorker(int pid, int signal)
+{
+	dlist_iter	iter;
+	PMChild    *bp;
+
+	dlist_foreach(iter, &ActiveChildList)
+	{
+		bp = dlist_container(PMChild, elem, iter.cur);
+		if (PostmasterChildSignalPid(bp) != pid)
+			continue;
+
+		signal_child(bp, signal);
+		return true;
 	}
 	return false;
 }

@@ -33,9 +33,13 @@ my $sep = $windows_os ? ";" : ":";
 my $ext_path = $windows_os ? ($ext_dir =~ s/\\/\\\\/gr) : $ext_dir;
 my $ext_lib_path = $windows_os ? ($ext_lib =~ s/\\/\\\\/gr) : $ext_lib;
 
+# test_ext is not marked thread-safe, so its sessions run in
+# process-fallback backends.
 my $extension_control_path_conf = qq(
 extension_control_path = '\$system$sep$ext_path'
 dynamic_library_path = '\$libdir$sep$ext_lib_path'
+xtc_force_process_fallback = on
+shared_memory_type = sysv
 );
 
 my $old =
