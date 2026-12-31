@@ -32,6 +32,7 @@
 
 #include "libpq/libpq-be-fe.h"
 #include "miscadmin.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "storage/fd.h"
 #include "storage/latch.h"
 #include "utils/timestamp.h"
@@ -222,6 +223,9 @@ libpqsrv_disconnect(PGconn *conn)
 static inline void
 libpqsrv_connect_prepare(void)
 {
+	/* Every caller sets the same function, so doing it again is harmless. */
+	PQregisterSocketPoll(xtc_pg_socket_poll);
+
 	/*
 	 * We must obey fd.c's limit on non-virtual file descriptors.  Assume that
 	 * a PGconn represents one long-lived FD.  (Doing this here also ensures

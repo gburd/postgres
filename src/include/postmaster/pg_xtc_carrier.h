@@ -29,6 +29,8 @@ extern bool xtc_pg_consume_genuine_crash(void);
 extern void xtc_pg_backend_fiber_begin(struct PgCarrier *carrier);
 extern bool xtc_pg_in_backend_fiber(void);
 extern int	xtc_pg_wait_fd(int fd, int interest_pg, long timeout_ms);
+extern int	xtc_pg_socket_poll(int sock, int for_read, int for_write,
+							   int64 end_time);
 extern void xtc_pg_notify_wait(struct xtc_notify *n);
 extern bool xtc_pg_yield_if_due(void);
 pg_noreturn extern void xtc_pg_backend_fiber_exit(int code);

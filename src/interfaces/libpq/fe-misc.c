@@ -53,6 +53,11 @@
 
 static int	pqPutMsgBytes(const void *buf, size_t len, PGconn *conn);
 static int	pqSendSome(PGconn *conn, int len);
+static int	default_socket_poll(int sock, int forRead, int forWrite,
+								pg_usec_time_t end_time);
+
+static PQsocketPollFn socket_poll_handler = default_socket_poll;
+
 static int	pqSocketCheck(PGconn *conn, int forRead, int forWrite,
 						  pg_usec_time_t end_time);
 static int	pqReadData_internal(PGconn *conn);
@@ -1263,6 +1268,21 @@ pqSocketCheck(PGconn *conn, int forRead, int forWrite, pg_usec_time_t end_time)
 
 
 /*
+ * Set the function that does the waiting in PQsocketPoll(), or restore the
+ * default if newhandler is NULL.  Returns the previous one.  This affects all
+ * connections in the process, so call it only when no other thread is using
+ * libpq, or always with the same argument.
+ */
+PQsocketPollFn
+PQregisterSocketPoll(PQsocketPollFn newhandler)
+{
+	PQsocketPollFn prev = socket_poll_handler;
+
+	socket_poll_handler = newhandler ? newhandler : default_socket_poll;
+	return prev;
+}
+
+/*
  * Check a file descriptor for read and/or write data, possibly waiting.
  * If neither forRead nor forWrite are set, immediately return a timeout
  * condition (without waiting).  Return >0 if condition is met, 0
@@ -1275,6 +1295,13 @@ pqSocketCheck(PGconn *conn, int forRead, int forWrite, pg_usec_time_t end_time)
  */
 int
 PQsocketPoll(int sock, int forRead, int forWrite, pg_usec_time_t end_time)
+{
+	return socket_poll_handler(sock, forRead, forWrite, end_time);
+}
+
+static int
+default_socket_poll(int sock, int forRead, int forWrite,
+					pg_usec_time_t end_time)
 {
 	/* We use poll(2) if available, otherwise select(2) */
 #ifdef HAVE_POLL

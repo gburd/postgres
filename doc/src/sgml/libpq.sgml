@@ -10687,6 +10687,17 @@ int PQisthreadsafe();
   </para>
 
   <para>
+   When <application>libpq</application> has to wait for a socket, it blocks
+   the calling thread.  An application that runs several tasks on one thread
+   can provide another way to wait, with
+   <function>PQregisterSocketPoll</function>.  Its argument is a function with
+   the same arguments and result as
+   <xref linkend="libpq-PQsocketPoll"/>, or <symbol>NULL</symbol> to restore
+   the default, and it returns the previous one.  It applies to all
+   connections, so call it before opening any.
+  </para>
+
+  <para>
    Similarly, if you are using <productname>Curl</productname> inside your application,
    <emphasis>and</emphasis> you do not already
    <ulink url="https://curl.se/libcurl/c/curl_global_init.html">initialize

@@ -29,10 +29,13 @@
 #include "postgres.h"
 
 
+#include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "libpq/pqsignal.h"
@@ -779,6 +782,61 @@ xtc_pg_wait_fd(int fd, int interest_pg, long timeout_ms)
 	if (revents & (XTC_IO_HUP | XTC_IO_ERR))
 		out |= WL_SOCKET_READABLE;	/* let PG read and see EOF/err */
 	return out;
+}
+
+/*
+ * Wait for a libpq connection in the server, such as that of postgres_fdw or a
+ * subscription; see PQregisterSocketPoll().  libpq's own poll() would block
+ * every backend on this thread, and the server at the other end can be one of
+ * them.
+ *
+ * Like poll(), this does not respond to interrupts.
+ */
+int
+xtc_pg_socket_poll(int sock, int for_read, int for_write, int64 end_time)
+{
+	struct pollfd pfd = {.fd = sock};
+	bool		on_fiber = xtc_pg_in_backend_fiber();
+	int			interest = 0;
+
+	if (for_read)
+	{
+		pfd.events |= POLLIN;
+		interest |= WL_SOCKET_READABLE;
+	}
+	if (for_write)
+	{
+		pfd.events |= POLLOUT;
+		interest |= WL_SOCKET_WRITEABLE;
+	}
+	if (interest == 0)
+		return 0;
+
+	for (;;)
+	{
+		long		timeout_ms = -1;
+		int			rc;
+
+		if (end_time != -1)
+		{
+			struct timeval tv;
+			int64		now;
+
+			gettimeofday(&tv, NULL);
+			now = (int64) tv.tv_sec * USECS_PER_SEC + tv.tv_usec;
+			timeout_ms = end_time > now ? (end_time - now + 999) / 1000 : 0;
+		}
+
+		/*
+		 * On a fiber, poll() only looks at the socket, and the waiting is
+		 * done below.  Look again after every wakeup, which can be about
+		 * something other than the socket.
+		 */
+		rc = poll(&pfd, 1, on_fiber ? 0 : (int) Min(timeout_ms, INT_MAX));
+		if (rc != 0 || !on_fiber || timeout_ms == 0)
+			return rc;
+		(void) xtc_pg_wait_fd(sock, interest, timeout_ms);
+	}
 }
 
 /*

@@ -486,6 +486,15 @@ typedef void (*pgthreadlock_t) (int acquire);
 extern pgthreadlock_t PQregisterThreadLock(pgthreadlock_t newhandler);
 extern pgthreadlock_t PQgetThreadLock(void);
 
+/*
+ * Used to set a function that PQsocketPoll() calls instead of waiting in
+ * poll() or select().  It has the same arguments and result.
+ */
+typedef int (*PQsocketPollFn) (int sock, int forRead, int forWrite,
+							   pg_usec_time_t end_time);
+
+extern PQsocketPollFn PQregisterSocketPoll(PQsocketPollFn newhandler);
+
 /* === in fe-trace.c === */
 extern void PQtrace(PGconn *conn, FILE *debug_port);
 extern void PQuntrace(PGconn *conn);
