@@ -668,7 +668,7 @@ gen_random_uuid(PG_FUNCTION_ARGS)
 static inline int64
 get_real_time_ns_ascending(void)
 {
-	static int64 previous_ns = 0;
+	static PG_THREAD_LOCAL int64 previous_ns = 0;
 	int64		ns;
 
 	/* Get the current real timestamp */

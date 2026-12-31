@@ -5979,7 +5979,7 @@ const char *
 GetConfigOption(const char *name, bool missing_ok, bool restrict_privileged)
 {
 	struct config_generic *record;
-	static char buffer[256];
+	static PG_THREAD_LOCAL char buffer[256];
 
 	record = find_option(name, false, missing_ok, ERROR);
 	if (record == NULL)
@@ -6029,7 +6029,7 @@ const char *
 GetConfigOptionResetString(const char *name)
 {
 	struct config_generic *record;
-	static char buffer[256];
+	static PG_THREAD_LOCAL char buffer[256];
 
 	record = find_option(name, false, false, ERROR);
 	Assert(record != NULL);

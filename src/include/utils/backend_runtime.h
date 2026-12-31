@@ -1008,6 +1008,9 @@ typedef struct PgExecutionXLogInsertState
 	/* The WAL buffer page that GetXLogBuffer() last accessed. */
 	uint64		get_xlog_buffer_cached_page;
 	char	   *get_xlog_buffer_cached_pos;
+	/* The last LSNs that XLogGetFakeLSN() returned, or 0. */
+	uint64		last_fake_lsn_temp;
+	uint64		last_fake_lsn_permanent;
 } PgExecutionXLogInsertState;
 
 #define PG_EXECUTION_UNREPORTED_XIDS_CAPACITY 64

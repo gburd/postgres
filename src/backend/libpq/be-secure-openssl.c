@@ -2226,7 +2226,7 @@ static const char *
 SSLerrmessage(unsigned long ecode)
 {
 	const char *errreason;
-	static char errbuf[36];
+	static PG_THREAD_LOCAL char errbuf[36];
 
 	if (ecode == 0)
 		return _("no SSL error reported");

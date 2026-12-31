@@ -617,9 +617,13 @@ XLogGetFakeLSN(Relation rel)
 		 * Temporary relations are only accessible in our session, so a simple
 		 * backend-local counter will do.
 		 */
-		static XLogRecPtr counter = FirstNormalUnloggedLSN;
+		PgExecutionXLogInsertState *state = PgCurrentExecutionXLogInsertState();
 
-		return counter++;
+		if (state->last_fake_lsn_temp < FirstNormalUnloggedLSN)
+			state->last_fake_lsn_temp = FirstNormalUnloggedLSN;
+		else
+			state->last_fake_lsn_temp++;
+		return state->last_fake_lsn_temp;
 	}
 	else if (rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED)
 	{
@@ -637,17 +641,18 @@ XLogGetFakeLSN(Relation rel)
 		 * Emit a dummy WAL record if insert-LSN hasn't advanced after the
 		 * last call.
 		 */
-		static XLogRecPtr lastlsn = InvalidXLogRecPtr;
+		uint64	   *lastlsn =
+			&PgCurrentExecutionXLogInsertState()->last_fake_lsn_permanent;
 		XLogRecPtr	currlsn = GetXLogInsertEndRecPtr();
 
 		Assert(!RelationNeedsWAL(rel));
 		Assert(RelationIsPermanent(rel));
 
 		/* No need for an actual record if we already have a distinct LSN */
-		if (XLogRecPtrIsValid(lastlsn) && lastlsn == currlsn)
+		if (XLogRecPtrIsValid(*lastlsn) && *lastlsn == currlsn)
 			currlsn = XLogAssignLSN();
 
-		lastlsn = currlsn;
+		*lastlsn = currlsn;
 		return currlsn;
 	}
 }

@@ -65,6 +65,10 @@ typedef struct
 	 */
 	TheSubstitute *subst;
 	int			nsubst;
+
+	/* used and allocated length of the last subst->res, while loading */
+	int			nres;
+	int			ntres;
 } DictThesaurus;
 
 
@@ -105,13 +109,11 @@ newLexeme(DictThesaurus *d, char *b, char *e, uint32 idsubst, uint16 posinsubst)
 static void
 addWrd(DictThesaurus *d, char *b, char *e, uint32 idsubst, uint16 nwrd, uint16 posinsubst, bool useasis)
 {
-	static int	nres = 0;
-	static int	ntres = 0;
 	TheSubstitute *ptr;
 
 	if (nwrd == 0)
 	{
-		nres = ntres = 0;
+		d->nres = d->ntres = 0;
 
 		if (idsubst >= d->nsubst)
 		{
@@ -132,31 +134,31 @@ addWrd(DictThesaurus *d, char *b, char *e, uint32 idsubst, uint16 nwrd, uint16 p
 
 	ptr->lastlexeme = posinsubst - 1;
 
-	if (nres + 1 >= ntres)
+	if (d->nres + 1 >= d->ntres)
 	{
-		if (ntres == 0)
+		if (d->ntres == 0)
 		{
-			ntres = 2;
-			ptr->res = palloc_array(TSLexeme, ntres);
+			d->ntres = 2;
+			ptr->res = palloc_array(TSLexeme, d->ntres);
 		}
 		else
 		{
-			ntres *= 2;
-			ptr->res = repalloc_array(ptr->res, TSLexeme, ntres);
+			d->ntres *= 2;
+			ptr->res = repalloc_array(ptr->res, TSLexeme, d->ntres);
 		}
 	}
 
-	ptr->res[nres].lexeme = palloc(e - b + 1);
-	memcpy(ptr->res[nres].lexeme, b, e - b);
-	ptr->res[nres].lexeme[e - b] = '\0';
+	ptr->res[d->nres].lexeme = palloc(e - b + 1);
+	memcpy(ptr->res[d->nres].lexeme, b, e - b);
+	ptr->res[d->nres].lexeme[e - b] = '\0';
 
-	ptr->res[nres].nvariant = nwrd;
+	ptr->res[d->nres].nvariant = nwrd;
 	if (useasis)
-		ptr->res[nres].flags = DT_USEASIS;
+		ptr->res[d->nres].flags = DT_USEASIS;
 	else
-		ptr->res[nres].flags = 0;
+		ptr->res[d->nres].flags = 0;
 
-	ptr->res[++nres].lexeme = NULL;
+	ptr->res[++d->nres].lexeme = NULL;
 }
 
 #define TR_WAITLEX	1

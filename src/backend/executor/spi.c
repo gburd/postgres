@@ -1984,7 +1984,7 @@ SPI_plan_is_valid(SPIPlanPtr plan)
 const char *
 SPI_result_code_string(int code)
 {
-	static char buf[64];
+	static PG_THREAD_LOCAL char buf[64];
 
 	switch (code)
 	{

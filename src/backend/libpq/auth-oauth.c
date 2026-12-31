@@ -391,7 +391,7 @@ oauth_exchange(void *opaq, const char *input, int inputlen,
 static char *
 sanitize_char(char c)
 {
-	static char buf[5];
+	static PG_THREAD_LOCAL char buf[5];
 
 	if (c >= 0x21 && c <= 0x7E)
 		snprintf(buf, sizeof(buf), "'%c'", c);

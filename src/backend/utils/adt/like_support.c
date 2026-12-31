@@ -1410,8 +1410,8 @@ make_greater_string(const Const *str_const, FmgrInfo *ltproc, Oid collation)
 		else
 		{
 			/* If first time through, determine the suffix to use */
-			static char suffixchar = 0;
-			static Oid	suffixcollation = 0;
+			static PG_THREAD_LOCAL char suffixchar = 0;
+			static PG_THREAD_LOCAL Oid suffixcollation = 0;
 
 			if (!suffixchar || suffixcollation != collation)
 			{
