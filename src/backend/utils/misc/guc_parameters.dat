@@ -2760,7 +2760,7 @@
 },
 
 { name => 'remove_temp_files_after_crash', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
-  short_desc => 'Remove temporary files after backend crash.',
+  short_desc => 'Has no effect; a backend crash ends the server.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'remove_temp_files_after_crash',
   boot_val => 'true',
@@ -2775,7 +2775,7 @@
 },
 
 { name => 'restart_after_crash', type => 'bool', context => 'PGC_SIGHUP', group => 'ERROR_HANDLING_OPTIONS',
-  short_desc => 'Reinitialize server after backend crash.',
+  short_desc => 'Has no effect; a backend crash ends the server.',
   variable => 'restart_after_crash',
   boot_val => 'true',
 },

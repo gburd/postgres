@@ -1358,12 +1358,8 @@ Out of Memory: Killed process 12345 (postgres).
     If the postmaster is terminated, all connections will eventually be
     terminated.  To recover, <productname>PostgreSQL</productname> will
     need to be restarted.
-    If a child process is terminated, <productname>PostgreSQL</productname> will
-    typically terminate all remaining connections and either recover
-    automatically, if
-    <link linkend="guc-restart-after-crash"><varname>restart_after_crash</varname></link>
-    is enabled, or shut down. If <productname>PostgreSQL</productname> shuts
-    down, it will need to be restarted to recover.
+    The same is true if a child process is terminated, because the server then
+    shuts down.
    </para>
 
    <para>
