@@ -17,7 +17,11 @@
 #include "miscadmin.h"
 #include "utils/rel.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "dummy_seclabel",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 PG_FUNCTION_INFO_V1(dummy_seclabel_dummy);
 

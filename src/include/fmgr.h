@@ -496,6 +496,31 @@ typedef struct
 	char		abi_extra[32];	/* see pg_config_manual.h */
 } Pg_abi_values;
 
+/*
+ * Backend execution models that an extension library declares it supports.
+ *
+ * PG_BACKEND_MODEL_PROCESS, the default for an unmarked module, means the
+ * module may run only in a backend that is its own OS process.
+ *
+ * PG_BACKEND_MODEL_THREAD_SAFE means that all of the module's mutable state
+ * is per session or per runtime, and that the module holds no OS-thread-bound
+ * state across a call into the server that can wait.  The session's fiber may
+ * resume on another OS thread after any such wait.
+ *
+ * A backend that is a thread loads only modules marked THREAD_SAFE.  One that
+ * is a process loads both.
+ */
+typedef enum PgBackendModel
+{
+	PG_BACKEND_MODEL_PROCESS = 0,
+	PG_BACKEND_MODEL_THREAD_SAFE
+} PgBackendModel;
+
+#define PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS \
+	.backend_model = PG_BACKEND_MODEL_PROCESS
+#define PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE \
+	.backend_model = PG_BACKEND_MODEL_THREAD_SAFE
+
 /* Definition of the magic block structure */
 typedef struct
 {
@@ -504,6 +529,7 @@ typedef struct
 	/* Remaining fields are zero unless filled via PG_MODULE_MAGIC_EXT */
 	const char *name;			/* optional module name */
 	const char *version;		/* optional module version */
+	PgBackendModel backend_model;	/* supported backend execution model */
 } Pg_magic_struct;
 
 /* Macro to fill the ABI fields */
@@ -519,7 +545,9 @@ typedef struct
 
 /*
  * Macro to fill a magic block.  If any arguments are given, they should
- * be field initializers.
+ * be field initializers.  The default backend model is deliberately
+ * process-only so that existing third-party modules do not opt into threaded
+ * runtimes without an audit.
  */
 #define PG_MODULE_MAGIC_DATA(...) \
 { \
@@ -555,7 +583,8 @@ extern int no_such_variable
  * The additional values should be written as field initializers, for example
  *	PG_MODULE_MAGIC_EXT(
  *		.name = "some string",
- *		.version = "some string"
+ *		.version = "some string",
+ *		PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
  *	);
  */
 #define PG_MODULE_MAGIC_EXT(...) \

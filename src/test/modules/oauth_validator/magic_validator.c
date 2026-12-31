@@ -18,7 +18,11 @@
 #include "fmgr.h"
 #include "libpq/oauth.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "magic_validator",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 static bool validate_token(const ValidatorModuleState *state,
 						   const char *token,
