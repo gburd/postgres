@@ -218,6 +218,18 @@ extern bool PgCurrentBackendHasPendingInterrupts(void);
 extern bool ProcSignalBackendInterruptsPending(void);
 extern void *PgCurrentBackendInterruptMaskRef(void);
 
+/*
+ * In postmaster/pg_xtc_carrier.c.  A thread advances xtc_pg_tick every few
+ * milliseconds while fibers run, and xtc_pg_tick_seen is its value when this
+ * thread last considered yielding.  Comparing them is much cheaper than
+ * reading the clock in every CHECK_FOR_INTERRUPTS().
+ */
+#ifndef FRONTEND
+extern PGDLLIMPORT pg_atomic_uint32 xtc_pg_tick;
+extern PGDLLIMPORT PG_THREAD_LOCAL uint32 xtc_pg_tick_seen;
+#endif
+extern bool xtc_pg_yield_if_due(void);
+
 static inline bool
 PgThreadedInterruptsPendingFast(void)
 {
@@ -256,6 +268,8 @@ PgThreadedInterruptsPendingFast(void)
 /* Service interrupt, if one is pending and it's safe to service it now */
 #define CHECK_FOR_INTERRUPTS() \
 do { \
+	if (unlikely(pg_atomic_read_u32(&xtc_pg_tick) != xtc_pg_tick_seen)) \
+		(void) xtc_pg_yield_if_due(); \
 	if (INTERRUPTS_PENDING_CONDITION()) \
 		ProcessInterrupts(); \
 } while(0)
@@ -319,14 +333,7 @@ extern PGDLLIMPORT int MaxBackends;
 extern PGDLLIMPORT int MaxConnections;
 extern PGDLLIMPORT int max_worker_processes;
 extern PGDLLIMPORT int autovacuum_max_parallel_workers;
-
-/*
- * True once the xtc carrier is up in this process, so CHECK_FOR_INTERRUPTS()
- * can skip the fiber-yield seam cheaply in the postmaster before start, in
- * process-fallback backends, and in frontend code.  Defined in
- * pg_xtc_carrier.c.
- */
-extern PGDLLIMPORT bool xtc_pg_carrier_active;
+extern PGDLLIMPORT bool multithreaded;
 
 extern PGDLLIMPORT bool xtc_force_process_fallback;
 extern PGDLLIMPORT int carrier_loops;

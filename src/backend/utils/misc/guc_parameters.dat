@@ -408,6 +408,22 @@
   options => 'bytea_output_options',
 },
 
+{ name => 'carrier_cpu_pinning', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_WORKER_PROCESSES',
+  short_desc => 'Pins each carrier loop thread to its own CPU.',
+  long_desc => 'Each carrier loop thread is pinned to one CPU of the set the server was started with, in order, wrapping when there are more loops than CPUs.',
+  variable => 'carrier_cpu_pinning',
+  boot_val => 'true',
+},
+
+{ name => 'carrier_loops', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_WORKER_PROCESSES',
+  short_desc => 'Sets the number of carrier loop threads.',
+  long_desc => 'Every server process except the logger runs as a fiber on one of this many carrier loops, one thread each. 0 means one loop per CPU the server may run on.',
+  variable => 'carrier_loops',
+  boot_val => '0',
+  min => '0',
+  max => '1024',
+},
+
 { name => 'check_function_bodies', type => 'bool', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.',
   variable => 'check_function_bodies',
@@ -2441,6 +2457,14 @@
   max => 'MAX_KILOBYTES',
 },
 
+{ name => 'multithreaded', type => 'bool', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
+  short_desc => 'Shows whether backends run on the threaded backend runtime.',
+  long_desc => 'Always on: every backend runs as a fiber on the libxtc carrier.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
+  variable => 'multithreaded',
+  boot_val => 'true',
+},
+
 { name => 'multixact_member_buffers', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'Sets the size of the dedicated buffer pool used for the MultiXact member cache.',
   flags => 'GUC_UNIT_BLOCKS',
@@ -3921,6 +3945,14 @@
   threaded_accessor => 'PgCurrentXmlOptionRef',
   boot_val => 'XMLOPTION_CONTENT',
   options => 'xmloption_options',
+},
+
+{ name => 'xtc_force_process_fallback', type => 'bool', context => 'PGC_POSTMASTER', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Routes every client backend to a forked+exec\'d process-fallback backend instead of a carrier fiber.',
+  long_desc => 'Forces the process-fallback route (the route a session that needs a process-only extension takes) for all client backends, so the fork+exec path can run deterministically, and so sessions can use modules that are not marked thread-safe. Requires shared_memory_type=sysv (an exec\'d child cannot re-attach anonymous mmap shared memory).',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'xtc_force_process_fallback',
+  boot_val => 'false',
 },
 
 { name => 'zero_damaged_pages', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',

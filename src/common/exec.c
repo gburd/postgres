@@ -34,7 +34,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 #if defined(HAVE_SYS_PERSONALITY_H)
 #include <sys/personality.h>
 #elif defined(HAVE_SYS_PROCCTL_H)
@@ -467,7 +467,7 @@ set_pglocale_pgservice(const char *argv0, const char *app)
 	}
 }
 
-#ifdef EXEC_BACKEND
+#ifdef FORKEXEC_BACKEND
 /*
  * For the benefit of PostgreSQL developers testing EXEC_BACKEND on Unix
  * systems (code paths normally exercised only on Windows), and of

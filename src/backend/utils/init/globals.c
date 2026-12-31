@@ -78,8 +78,12 @@ int			MaxConnections = 100;
 int			max_worker_processes = 8;
 int			autovacuum_max_parallel_workers = 0;
 int			MaxBackends = 0;
+bool multithreaded = true;
+bool xtc_force_process_fallback = false;
 
 /* Carrier loop count (0 = one per allowed CPU) and per-loop CPU pinning. */
+int carrier_loops = 0;
+bool carrier_cpu_pinning = true;
 
 /*
  * True in a backend that was started via fork()+exec() (arriving through

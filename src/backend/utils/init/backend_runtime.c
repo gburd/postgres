@@ -55,6 +55,7 @@
 #include "parser/parse_expr.h"
 #include "postmaster/pgarch.h"
 #include "postmaster/interrupt.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "regex/regex.h"
 #include "replication/logical.h"
 #include "replication/reorderbuffer.h"
@@ -578,7 +579,7 @@ PgRuntimeConfigureThreadedAllocator(void)
 	{
 		int			arena_max = 4;
 
-		arena_max = Max(arena_max, 1);
+		arena_max = Max(arena_max, xtc_pg_carrier_loop_count());
 		(void) mallopt(M_ARENA_MAX, arena_max);
 	}
 

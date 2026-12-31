@@ -28,6 +28,7 @@ OBJS = \
 	startup.o \
 	syslogger.o \
 	walsummarizer.o \
-	walwriter.o
+	walwriter.o \
+	pg_xtc_carrier.o
 
 include $(top_srcdir)/src/backend/common.mk
