@@ -18,6 +18,8 @@
 
 #ifndef WIN32
 #include <dlfcn.h>
+#include "xtc_sync.h"			/* xtc_amutex_* -- fiber-aware dfmgr critical section */
+#include "postmaster/pg_xtc_carrier.h"	/* XtcPgVerifyCurrentWorkIsSelf */
 #endif							/* !WIN32 */
 
 #include "fmgr.h"
@@ -260,7 +262,16 @@ ThreadedDfmgrLock(void)
 	 */
 	HOLD_INTERRUPTS();
 
-	rc = 0;
+	/* As in ThreadedGUCLock(), other backends may run while we wait. */
+	{
+		PgCurrentWorkSnapshot snap;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		XtcPgVerifySnapshotIsSelf(&snap);
+		rc = xtc_amutex_lock(xtc_amutex_static(THREADED_DFMGR_AMUTEX_SLOT), -1);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+	}
 	if (rc != 0)
 	{
 		ThreadedDfmgrMutexDepth--;
@@ -300,7 +311,7 @@ ThreadedDfmgrUnlock(bool locked)
 
 	/* outermost release */
 	Assert(locked);
-	rc = 0;
+	rc = xtc_amutex_unlock(xtc_amutex_static(THREADED_DFMGR_AMUTEX_SLOT));
 
 	/*
 	 * Normally the matching call here would be RESUME_INTERRUPTS(), undoing

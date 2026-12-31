@@ -52,10 +52,51 @@
 #include "utils/resowner.h"
 #include "utils/timestamp.h"
 
+#include "xtc.h"					/* XTC_OK, XTC_E_EXIST, XTC_E_NOTFOUND, xtc_pid_t */
+#include "xtc_proc.h"				/* XTC_PID_NONE */
+#include "xtc_reg.h"
 
 static bool backend_id_counter_initialized = false;
 static pg_atomic_uint64 next_backend_id;
 
+#ifndef WIN32
+/*
+ * Registry of the backends in this process, by backend ID.
+ *
+ * Code that sends an interrupt to a backend looks it up here, and sends it
+ * with the registry's lock held, so that the backend cannot go away
+ * meanwhile.  The registry is created on first use and never destroyed.
+ */
+static xtc_reg_t *g_backends = NULL;
+static pthread_once_t g_backends_once = PTHREAD_ONCE_INIT;
+
+static void
+ThreadedBackendRegistryCreate(void)
+{
+	xtc_reg_t  *reg = NULL;
+
+	if (xtc_reg_create(&reg) != XTC_OK || reg == NULL)
+		elog(FATAL, "could not create threaded backend registry");
+	g_backends = reg;
+}
+
+static xtc_reg_t *
+ThreadedBackendRegistry(void)
+{
+	(void) pthread_once(&g_backends_once, ThreadedBackendRegistryCreate);
+	return g_backends;
+}
+
+/*
+ * Build the registry key for a backend id.  "backend:<id>" per the libxtc
+ * reply's section 3 example; PgBackendId is 64-bit so format it as such.
+ */
+static inline void
+ThreadedBackendRegistryName(char *buf, size_t buflen, PgBackendId backend_id)
+{
+	snprintf(buf, buflen, "backend:%llu", (unsigned long long) backend_id);
+}
+#endif
 static PG_THREAD_LOCAL PgBackend early_backend_fallback = {
 	.core = {
 		.mode = InitProcessing
@@ -244,24 +285,126 @@ PgBackendAssignId(void)
 static void
 PgBackendRegisterThreadedBackend(PgBackend *backend)
 {
+#ifndef WIN32
+	char		name[32];
+	int			rc;
+
+	Assert(backend != NULL);
+
+	if (!PgRuntimeIsThreadBacked(backend->runtime))
+		return;
+
+	ThreadedBackendRegistryName(name, sizeof(name), backend->id);
+
+	/*
+	 * xtc_reg can also record a fiber's ID.  There is none to give it,
+	 * because the fiber has not been started yet, and none is needed:
+	 * SendInterrupt() wakes the backend through its latch.
+	 */
+	rc = xtc_reg_put(ThreadedBackendRegistry(), name, XTC_PID_NONE,
+					 backend, 0);
+	if (rc == XTC_E_EXIST)
+		elog(FATAL, "threaded backend id %llu is already registered",
+			 (unsigned long long) backend->id);
+	else if (rc != XTC_OK)
+		elog(FATAL, "could not register threaded backend id %llu (xtc_reg_put rc=%d)",
+			 (unsigned long long) backend->id, rc);
+#endif
 }
 
 void
 PgBackendUnregisterThreadedBackend(PgBackend *backend)
 {
+#ifndef WIN32
+	char		name[32];
+
+	Assert(backend != NULL);
+
+	if (!PgRuntimeIsThreadBacked(backend->runtime))
+		return;
+
+	/*
+	 * Unregister BEFORE the PgBackend struct can be freed (libxtc's rule:
+	 * remove the entry, then free the value, so a concurrent xtc_reg_visit
+	 * cannot see a freed value).  PgBackendResetClosedState() calls us first,
+	 * before any bucket reset, and it runs inside the fiber's proc_exit
+	 * (ipc.c shmem_exit) -- strictly before backend_thread_start_release()
+	 * free()s the BackendThreadStart that embeds this PgBackend.  Missing-name
+	 * (xtc_reg_del returns XTC_E_NOTFOUND) is fine: a backend that never
+	 * registered (not thread-backed, or a double teardown) is a no-op
+	 * unregister.
+	 */
+	ThreadedBackendRegistryName(name, sizeof(name), backend->id);
+	(void) xtc_reg_del(ThreadedBackendRegistry(), name, XTC_PID_NONE);
+#endif
 }
 
+#ifndef WIN32
+/*
+ * xtc_reg_visit callback for PgBackendSendInterruptById.  Runs UNDER the
+ * registry lock (xtc_reg_visit's contract), so it must be brief and must not
+ * park or re-enter the registry.  It does exactly what the old locked body
+ * did: raise PROC_DIE (preserving the sender pid/uid distinction) or send the
+ * ordinary interrupt.  Both reach SendInterrupt(), which is non-parking (an
+ * atomic fetch_or on the pending mask plus a latch wake through the
+ * PgBackend struct).  `pid` is the registry's stored pid (XTC_PID_NONE here;
+ * unused -- we wake through the PgBackend, see the register comment).
+ */
+typedef struct PgBackendInterruptVisitArg
+{
+	PgBackendInterruptType interrupt_type;
+	int			sender_pid;
+	int			sender_uid;
+} PgBackendInterruptVisitArg;
+
+static int
+PgBackendInterruptVisit(xtc_pid_t pid, void *value, void *user)
+{
+	PgBackend  *backend = value;
+	const PgBackendInterruptVisitArg *a = user;
+
+	(void) pid;
+	if (a->interrupt_type == PG_BACKEND_INTERRUPT_PROC_DIE)
+		PgBackendRaiseProcDieInterrupt(backend, a->sender_pid, a->sender_uid);
+	else
+		SendInterrupt(backend, a->interrupt_type);
+	return 0;					/* 0 = continue; the name is unique, so there is just this one entry */
+}
+#endif
 
 bool
 PgBackendSendInterruptById(PgBackendId backend_id,
 						   PgBackendInterruptType interrupt_type,
 						   int sender_pid, int sender_uid)
 {
+#ifndef WIN32
+	char		name[32];
+	PgBackendInterruptVisitArg arg;
+
+	arg.interrupt_type = interrupt_type;
+	arg.sender_pid = sender_pid;
+	arg.sender_uid = sender_uid;
+
+	ThreadedBackendRegistryName(name, sizeof(name), backend_id);
+
+	/*
+	 * Look up and dispatch under one registry lock: xtc_reg_visit calls the
+	 * callback with the lock held, so the PgBackend* cannot be freed while
+	 * PgBackendInterruptVisit uses it (the teardown unregisters first).
+	 * XTC_E_NOTFOUND means no such backend -> false, matching the
+	 * "backend != NULL" result of the old lookup.
+	 */
+	if (xtc_reg_visit(ThreadedBackendRegistry(), name,
+					  PgBackendInterruptVisit, &arg, NULL) == XTC_E_NOTFOUND)
+		return false;
+	return true;
+#else
 	(void) backend_id;
 	(void) interrupt_type;
 	(void) sender_pid;
 	(void) sender_uid;
 	return false;
+#endif
 }
 
 static void

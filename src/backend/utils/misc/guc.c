@@ -27,6 +27,8 @@
 #include <limits.h>
 #include <math.h>
 #ifndef WIN32
+#include "xtc_sync.h"			/* xtc_amutex_* -- fiber-aware GUC critical section */
+#include "postmaster/pg_xtc_carrier.h"	/* XtcPgVerifyCurrentWorkIsSelf */
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -129,7 +131,19 @@ ThreadedGUCLock(void)
 	 */
 	HOLD_INTERRUPTS();
 
-	rc = 0;
+	/*
+	 * Other backends may run on this thread while we wait for the lock, so
+	 * restore our current-work pointers afterwards.
+	 */
+	{
+		PgCurrentWorkSnapshot snap;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		XtcPgVerifySnapshotIsSelf(&snap);
+		rc = xtc_amutex_lock(xtc_amutex_static(THREADED_GUC_AMUTEX_SLOT), -1);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+	}
 	if (rc != 0)
 	{
 		ThreadedGUCMutexDepth--;
@@ -174,7 +188,7 @@ ThreadedGUCUnlock(bool locked)
 
 	/* outermost release */
 	Assert(locked);
-	rc = 0;
+	rc = xtc_amutex_unlock(xtc_amutex_static(THREADED_GUC_AMUTEX_SLOT));
 
 	/*
 	 * Normally the matching call here would be a plain RESUME_INTERRUPTS(),
@@ -2374,6 +2388,24 @@ SnapshotPreloadCustomGUCs(void)
 			continue;
 		if (gconf->group != CUSTOM_OPTIONS)
 			continue;
+
+		/*
+		 * Fail-closed: a session-writable custom GUC must supply a per-session
+		 * accessor.  Session-writable = context >= PGC_SU_BACKEND (PGC_SU_BACKEND,
+		 * PGC_BACKEND, PGC_SUSET, PGC_USERSET) -- all can hold a per-session value,
+		 * so sharing one process-global cell across sessions is a data race.
+		 * PGC_INTERNAL/PGC_POSTMASTER/PGC_SIGHUP are process-wide by nature and
+		 * are exempt (their frozen pointer is carried forward in the seed).
+		 */
+		if (!gconf->has_session_accessor && gconf->context >= PGC_SU_BACKEND)
+			ereport(FATAL,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("custom configuration parameter \"%s\" is not safe in a threaded backend",
+							gconf->name),
+					 errdetail("A session-settable custom GUC from a shared_preload_libraries "
+							   "module must register a per-session value accessor "
+							   "(RegisterCustomGUCSessionAccessor) to run in a threaded backend."),
+					 errhint("Update the extension.")));
 
 		Assert(idx < n);
 		preload_custom_gucs[idx++] = gconf;
