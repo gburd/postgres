@@ -268,6 +268,17 @@ typedef struct PGPROC
 
 	PGSemaphore sem;			/* ONE semaphore to sleep on */
 
+	/*
+	 * A backend that runs as a fiber sleeps on sem_notify instead of sem, so
+	 * that waiting for an LWLock parks the fiber and not the carrier thread it
+	 * shares.  Only code in the postmaster's address space may dereference
+	 * sem_notify: a process-fallback backend sets sem_wake_requested and asks
+	 * the postmaster to signal it.
+	 */
+	bool		sem_fiber_backed;	/* sleeps on sem_notify, not on sem */
+	pg_atomic_uint32 sem_wake_requested;
+	struct xtc_notify *sem_notify;
+
 	int			delayChkptFlags;	/* for DELAY_CHKPT_* flags */
 
 	/*
@@ -617,6 +628,7 @@ extern void ProcWaitOnSemaphore(PGPROC *proc, uint32 wait_event_info);
 extern void ProcWakeSemaphore(PGPROC *proc);
 extern void ProcSemaphoreAbsorbExtraWaits(PGPROC *proc, int extraWaits);
 extern void ProcSendSignal(ProcNumber procNumber);
+extern void WakeThreadedProcs(void);
 
 extern PGPROC *AuxiliaryPidGetProc(int pid);
 extern PGPROC *AuxiliarySignalPidGetProc(int pid);

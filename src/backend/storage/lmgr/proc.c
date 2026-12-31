@@ -40,6 +40,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/autovacuum.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "replication/slotsync.h"
 #include "replication/syncrep.h"
 #include "storage/condition_variable.h"
@@ -57,6 +58,7 @@
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
+#include "xtc_sync.h"
 
 /* Pointers to shared-memory structures */
 PROC_HDR   *ProcGlobal = NULL;
@@ -311,7 +313,13 @@ ProcGlobalShmemInit(void *arg)
 			proc->sem = PGSemaphoreCreate();
 			InitSharedLatch(&(proc->procLatch));
 			LWLockInitialize(&(proc->fpInfoLock), LWTRANCHE_LOCK_FASTPATH);
+			if (xtc_notify_create(NULL, &proc->sem_notify) != XTC_OK)
+				ereport(FATAL,
+						(errcode(ERRCODE_OUT_OF_MEMORY),
+						 errmsg("out of memory"),
+						 errdetail("Could not create the wait object of a backend slot.")));
 		}
+		pg_atomic_init_u32(&proc->sem_wake_requested, 0);
 
 		/*
 		 * Newly created PGPROCs for normal backends, autovacuum workers,
@@ -466,6 +474,7 @@ InitProcess(void)
 	MyProc->xid = InvalidTransactionId;
 	MyProc->xmin = InvalidTransactionId;
 	MyProc->pid = MyProcPid;
+	MyProc->backendId = PgCurrentBackendId();
 	MyProc->vxid.procNumber = MyProcNumber;
 	MyProc->vxid.lxid = InvalidLocalTransactionId;
 	/* databaseId and roleId will be filled in later */
@@ -537,6 +546,12 @@ InitProcess(void)
 	 * necessary anymore, but seems like a good idea for cleanliness.)
 	 */
 	PGSemaphoreReset(MyProc->sem);
+
+	/*
+	 * A wake meant for the slot's previous owner may still be stored in
+	 * sem_notify.  That is harmless: every waiter rechecks its condition.
+	 */
+	MyProc->sem_fiber_backed = xtc_pg_in_backend_fiber();
 
 	/* autovacuum launcher is specially advertised in ProcGlobal */
 	if (MyBackendType == B_AUTOVAC_LAUNCHER)
@@ -654,7 +669,9 @@ InitAuxiliaryProcess(void)
 	}
 
 	/* Mark auxiliary proc as in use by me */
-	auxproc->pid = MyProcPid;
+	/* use volatile pointer to prevent code rearrangement */
+	((volatile PGPROC *) auxproc)->pid = MyProcPid;
+	((volatile PGPROC *) auxproc)->backendId = PgCurrentBackendId();
 
 	SpinLockRelease(&ProcGlobal->freeProcsLock);
 
@@ -717,6 +734,8 @@ InitAuxiliaryProcess(void)
 	 * necessary anymore, but seems like a good idea for cleanliness.)
 	 */
 	PGSemaphoreReset(MyProc->sem);
+
+	MyProc->sem_fiber_backed = xtc_pg_in_backend_fiber();
 
 	/* Some aux processes are also advertised in ProcGlobal */
 	if (MyBackendType == B_WAL_WRITER)
@@ -1416,6 +1435,7 @@ ProcSleep(LOCALLOCK *locallock)
 	bool		logged_lock_wait = false;
 	ProcWaitStatus myWaitStatus;
 	DeadLockState deadlock_state;
+	TimestampTz fiber_wait_start = 0;
 
 	/* The caller must've armed the on-error cleanup mechanism */
 	Assert(GetAwaitedLock() == locallock);
@@ -1550,12 +1570,49 @@ ProcSleep(LOCALLOCK *locallock)
 		}
 		else
 		{
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0,
+			long		wait_timeout = 0;	/* 0 means no timeout */
+
+			/*
+			 * A fiber's deadlock timeout is fired by this wait rather than by
+			 * a signal.  Bound the wait by deadlock_timeout as well, so that
+			 * a timeout that failed to fire delays the deadlock check instead
+			 * of skipping it.
+			 *
+			 * The check below must not run before deadlock_timeout has really
+			 * elapsed.  In a session with a long deadlock_timeout, an earlier
+			 * check would resolve a soft deadlock that another waiter's
+			 * timeout is meant to resolve.
+			 */
+			if (xtc_pg_in_backend_fiber() && DeadlockTimeout > 0)
+			{
+				wait_timeout = (long) DeadlockTimeout;
+				if (fiber_wait_start == 0)
+					fiber_wait_start = GetCurrentTimestamp();
+			}
+
+			/* WaitLatch() ignores the timeout unless WL_TIMEOUT is given. */
+			(void) WaitLatch(MyLatch,
+							 WL_LATCH_SET | WL_EXIT_ON_PM_DEATH |
+							 (wait_timeout > 0 ? WL_TIMEOUT : 0),
+							 wait_timeout,
 							 PG_WAIT_LOCK | locallock->tag.lock.locktag_type);
 			ResetLatch(MyLatch);
 			/* check for deadlocks first, as that's probably log-worthy */
-			if (got_deadlock_timeout)
+			if (got_deadlock_timeout
+				|| (wait_timeout > 0 &&
+					deadlock_state == DS_NOT_YET_CHECKED &&
+					TimestampDifferenceExceeds(fiber_wait_start,
+											   GetCurrentTimestamp(),
+											   DeadlockTimeout)))
 			{
+				/*
+				 * On a fiber we may reach here WITHOUT got_deadlock_timeout
+				 * set (the timeout failed to arm on this fiber's bucket).
+				 * CheckDeadLock is safe to run on any wake -- it returns
+				 * DS_NO_DEADLOCK when the lock has since been granted or no
+				 * cycle exists -- so running it here is the guard that turns a
+				 * would-be infinite wait into a bounded one.
+				 */
 				deadlock_state = CheckDeadLock();
 				got_deadlock_timeout = false;
 			}
@@ -1602,7 +1659,7 @@ ProcSleep(LOCALLOCK *locallock)
 			if ((statusFlags & PROC_IS_AUTOVACUUM) &&
 				!(statusFlags & PROC_VACUUM_FOR_WRAPAROUND))
 			{
-				int			pid = autovac->pid;
+				int			pid = GetPGProcSignalPid(autovac);
 
 				/* report the case, if configured to do so */
 				if (message_level_is_interesting(DEBUG1))
@@ -1629,7 +1686,7 @@ ProcSleep(LOCALLOCK *locallock)
 				}
 
 				/* send the autovacuum worker Back to Old Kent Road */
-				if (kill(pid, SIGINT) < 0)
+				if (CancelBackendByProc(autovac) < 0)
 				{
 					/*
 					 * There's a race condition here: once we release the
@@ -2126,26 +2183,85 @@ ProcWaitForSignal(uint32 wait_event_info)
 	CHECK_FOR_INTERRUPTS();
 }
 
+typedef struct ProcSemaphoreWaitArgs
+{
+	PGPROC	   *proc;
+} ProcSemaphoreWaitArgs;
+
+static int
+ProcSemaphoreWaitCallback(void *callback_arg)
+{
+	ProcSemaphoreWaitArgs *args = (ProcSemaphoreWaitArgs *) callback_arg;
+
+	PGSemaphoreLock(args->proc->sem);
+	return 0;
+}
+
 /*
- * Wait on, and wake, the semaphore that a backend sleeps on for LWLocks,
- * buffer content locks, and group updates.
+ * ProcWaitOnSemaphore - wait on a PGPROC-owned semaphore.
+ *
+ * This is the scheduler-visible wrapper for semaphore-backed waits such as
+ * LWLocks, buffer content locks, and group-update waits.
  */
 void
 ProcWaitOnSemaphore(PGPROC *proc, uint32 wait_event_info)
 {
-	PGSemaphoreLock(proc->sem);
+	ProcSemaphoreWaitArgs args;
+
+	Assert(proc != NULL);
+
+	args.proc = proc;
+
+	/*
+	 * A fiber parks on its notify object.  Unlike the semaphore, that stores at
+	 * most one wake, which is enough: every waker makes the waiter's condition
+	 * true before it signals, and every waiter rechecks after it returns.
+	 */
+	if (proc->sem_fiber_backed)
+	{
+		Assert(proc == MyProc);
+		xtc_pg_notify_wait(proc->sem_notify);
+		return;
+	}
+
+	(void) wait_event_info;
+	(void) ProcSemaphoreWaitCallback(&args);
 }
 
+/*
+ * ProcWakeSemaphore - wake a backend blocked on its PGPROC semaphore.
+ */
 void
 ProcWakeSemaphore(PGPROC *proc)
 {
-	PGSemaphoreUnlock(proc->sem);
+	Assert(proc != NULL);
+
+	if (!proc->sem_fiber_backed)
+		PGSemaphoreUnlock(proc->sem);
+	else if (PostmasterPid == MyProcPid)
+		(void) xtc_notify_signal(proc->sem_notify);
+	else
+	{
+		/* Only the postmaster's process can wake a fiber. */
+		pg_atomic_write_u32(&proc->sem_wake_requested, 1);
+		pg_memory_barrier();
+		SendPostmasterSignal(PMSIGNAL_WAKE_THREADED_PROCS);
+	}
 }
 
-/* Give back the wakeups a wait loop absorbed that were not meant for it. */
+/*
+ * ProcSemaphoreAbsorbExtraWaits - give back wakeups a wait loop absorbed.
+ *
+ * A wait loop on the counting semaphore counts the wakeups that weren't for it
+ * and must post them again.  A fiber has nothing to give back; see
+ * ProcWaitOnSemaphore().
+ */
 void
 ProcSemaphoreAbsorbExtraWaits(PGPROC *proc, int extraWaits)
 {
+	/* Very early in startup proc can be NULL, but then the count is zero. */
+	if (extraWaits <= 0 || proc->sem_fiber_backed)
+		return;
 	while (extraWaits-- > 0)
 		PGSemaphoreUnlock(proc->sem);
 }
@@ -2160,6 +2276,31 @@ ProcSendSignal(ProcNumber procNumber)
 		elog(ERROR, "procNumber out of range");
 
 	SetLatch(&GetPGProcByNumber(procNumber)->procLatch);
+}
+
+/*
+ * WakeThreadedProcs - wake fibers on behalf of a process-fallback backend
+ *
+ * Called in the postmaster on PMSIGNAL_WAKE_THREADED_PROCS, which such a
+ * backend sends after setting a fiber's latch or releasing a lock that a fiber
+ * waits for: only code in the postmaster's address space can wake a fiber.
+ * The signal does not say which one, so this redelivers every latch that is
+ * set and may be slept on, and every semaphore wake that was requested.  A
+ * spurious wake is harmless.
+ */
+void
+WakeThreadedProcs(void)
+{
+	for (uint32 i = 0; i < ProcGlobal->allProcCount; i++)
+	{
+		PGPROC	   *proc = GetPGProcByNumber(i);
+		Latch	   *latch = &proc->procLatch;
+
+		if (latch->is_set && latch->maybe_sleeping && latch->owner_fiber_valid)
+			SetLatch(latch);
+		if (pg_atomic_exchange_u32(&proc->sem_wake_requested, 0) != 0)
+			(void) xtc_notify_signal(proc->sem_notify);
+	}
 }
 
 /*
