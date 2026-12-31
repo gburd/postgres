@@ -625,9 +625,12 @@ CopySendEndOfRow(CopyToState cstate)
 	{
 		case COPY_FILE:
 			pgstat_report_wait_start(WAIT_EVENT_COPY_TO_WRITE);
-			if (fwrite(fe_msgbuf->data, fe_msgbuf->len, 1,
-					   cstate->copy_file) != 1 ||
-				ferror(cstate->copy_file))
+			if (cstate->is_program ?
+				!WritePipeStream(cstate->copy_file, fe_msgbuf->data,
+								 fe_msgbuf->len) :
+				(fwrite(fe_msgbuf->data, fe_msgbuf->len, 1,
+						cstate->copy_file) != 1 ||
+				 ferror(cstate->copy_file)))
 			{
 				if (cstate->is_program)
 				{

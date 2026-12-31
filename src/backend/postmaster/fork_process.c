@@ -21,6 +21,7 @@
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "postmaster/fork_process.h"
+#include "postmaster/postmaster.h"
 #include "utils/backend_runtime.h"
 
 #ifndef WIN32
@@ -43,8 +44,12 @@ fork_process(void)
 
 	/*
 	 * Flush stdio channels just before fork, to avoid double-output problems.
+	 * Once there are fibers, the child will call exec, which discards its
+	 * buffers.  A stream can then belong to a session that is waiting for
+	 * input, and flushing it would block us.
 	 */
-	fflush(NULL);
+	if (!PostmasterThreadCarriersStarted())
+		fflush(NULL);
 
 #ifdef LINUX_PROFILE
 

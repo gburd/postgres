@@ -319,8 +319,7 @@ shell_send_data(bbsink_shell *sink, size_t len)
 	Assert(sink->pipe != NULL);
 
 	/* Try to write the data. */
-	if (fwrite(sink->base.bbs_buffer, len, 1, sink->pipe) != 1 ||
-		ferror(sink->pipe))
+	if (!WritePipeStream(sink->pipe, sink->base.bbs_buffer, len))
 	{
 		if (errno == EPIPE)
 		{

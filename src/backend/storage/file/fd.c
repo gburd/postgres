@@ -73,10 +73,13 @@
 #include "postgres.h"
 
 #include <dirent.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/param.h>
 #include <sys/resource.h>		/* for getrlimit */
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #ifndef WIN32
 #include <sys/mman.h>
@@ -101,6 +104,7 @@
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/resowner.h"
+#include "utils/timeout.h"
 #include "postmaster/pg_xtc_carrier.h"	/* xtc_in_backend_fiber */
 #include "xtc_aio.h"					/* xtc_aio_fsync / xtc_aio_fdatasync */
 #include "xtc_osproc.h"
@@ -262,10 +266,24 @@ typedef enum
 	AllocateDescRawFD,
 } AllocateDescKind;
 
+/*
+ * A program that a fiber started with OpenPipeStream().  Output for it is
+ * collected here rather than in stdio, which cannot let other fibers run while
+ * the pipe is full.
+ */
+typedef struct
+{
+	xtc_osproc_t *process;
+	bool		nonblocking;	/* is our end of the pipe nonblocking? */
+	int			outlen;			/* number of bytes in outbuf */
+	char		outbuf[8192];
+} PipeProgram;
+
 typedef struct
 {
 	AllocateDescKind kind;
 	SubTransactionId create_subid;
+	PipeProgram *program;		/* for a pipe, NULL if popen() made it */
 	union
 	{
 		FILE	   *file;
@@ -437,7 +455,14 @@ PgBackendResetFileAccessClosedState(PgBackendStorageState *storage)
 					(void) fclose(allocated_descs[i].desc.file);
 					break;
 				case AllocateDescPipe:
-					(void) pclose(allocated_descs[i].desc.file);
+					if (allocated_descs[i].program != NULL)
+					{
+						(void) fclose(allocated_descs[i].desc.file);
+						xtc_osproc_destroy(allocated_descs[i].program->process);
+						free(allocated_descs[i].program);
+					}
+					else
+						(void) pclose(allocated_descs[i].desc.file);
 					break;
 				case AllocateDescDir:
 					(void) closedir(allocated_descs[i].desc.dir);
@@ -3247,7 +3272,6 @@ pg_system(const char *command)
 
 		opts.name = "pg_system";
 		opts.argv = argv;
-		fflush(NULL);
 		if (xtc_osproc_spawn(&opts, &child) != XTC_OK)
 		{
 			errno = EAGAIN;
@@ -3268,6 +3292,311 @@ pg_system(const char *command)
 	}
 	fflush(NULL);
 	return system(command);
+}
+
+/* What the child of open_pipe_program() needs to know. */
+typedef struct
+{
+	char	  **argv;
+	int			pipe_fd;		/* the program's end of the pipe */
+	int			std_fd;			/* the descriptor to make of it */
+	int			max_fds;
+} PipeProgramStart;
+
+/*
+ * Become the program.  This runs in a forked child of a process with threads,
+ * so it may call only async-signal-safe functions.
+ */
+static int
+pipe_program_child(int ctrl_fd, void *arg)
+{
+	PipeProgramStart *start = (PipeProgramStart *) arg;
+
+	/* A group of its own lets a cancel reach all processes of the command. */
+	(void) setpgid(0, 0);
+	(void) signal(SIGPIPE, SIG_DFL);
+	if (dup2(start->pipe_fd, start->std_fd) < 0)
+		return 126;
+
+	/* The program must not keep other sessions' files and sockets open. */
+#ifdef SYS_close_range
+	if (syscall(SYS_close_range, 3, ~0U, 0) != 0)
+#endif
+	{
+		for (int fd = 3; fd < start->max_fds; fd++)
+			(void) close(fd);
+	}
+
+	(void) execv(start->argv[0], start->argv);
+	return 127;
+}
+
+/*
+ * OpenPipeStream() for a fiber.
+ *
+ * popen() does not do here.  Its SIGPIPE setting would be that of the whole
+ * server for a moment, its pipe would leak into processes started meanwhile,
+ * and pclose() would block every backend on this thread.
+ */
+static FILE *
+open_pipe_program(const char *command, bool for_read)
+{
+	char	   *argv[] = {"/bin/sh", "-c", unconstify(char *, command), NULL};
+	xtc_osproc_opts_t opts = XTC_OSPROC_OPTS_INIT;
+	PipeProgramStart start;
+	PipeProgram *program;
+	AllocateDesc *desc;
+	FILE	   *file;
+	int			fds[2];
+	int			our_end = for_read ? 0 : 1;
+
+	program = (PipeProgram *) malloc(sizeof(PipeProgram));
+	if (program == NULL)
+	{
+		errno = ENOMEM;
+		return NULL;
+	}
+	program->process = NULL;
+	program->nonblocking = false;
+	program->outlen = 0;
+
+#ifdef __darwin__
+	while (pipe(fds) < 0)
+#else
+	while (pipe2(fds, O_CLOEXEC) < 0)
+#endif
+	{
+		if ((errno == EMFILE || errno == ENFILE) && ReleaseLruFile())
+			continue;
+		free(program);
+		return NULL;
+	}
+#ifdef __darwin__
+	(void) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void) fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+
+	file = fdopen(fds[our_end], for_read ? "r" : "w");
+	if (file == NULL)
+	{
+		close(fds[0]);
+		close(fds[1]);
+		free(program);
+		errno = ENOMEM;
+		return NULL;
+	}
+
+	start.argv = argv;
+	start.pipe_fd = fds[1 - our_end];
+	start.std_fd = for_read ? STDOUT_FILENO : STDIN_FILENO;
+	start.max_fds = getdtablesize();
+	opts.name = "OpenPipeStream";
+	opts.fn = pipe_program_child;
+	opts.arg = &start;
+	if (xtc_osproc_spawn(&opts, &program->process) != XTC_OK)
+	{
+		fclose(file);
+		close(start.pipe_fd);
+		free(program);
+		errno = EAGAIN;
+		return NULL;
+	}
+	close(start.pipe_fd);
+
+	desc = &allocatedDescs[numAllocatedDescs];
+	desc->kind = AllocateDescPipe;
+	desc->desc.file = file;
+	desc->program = program;
+	desc->create_subid = GetCurrentSubTransactionId();
+	numAllocatedDescs++;
+	return file;
+}
+
+static void
+signal_pipe_program(PipeProgram *program, int signo)
+{
+	pid_t		pid = (pid_t) xtc_osproc_pid(program->process);
+
+	/* It might not have made its process group yet. */
+	(void) kill(pid, signo);
+	(void) kill(-pid, signo);
+}
+
+/*
+ * Pass a request to cancel the query or end the session on to the program.  In
+ * a backend that is a process, the program is in the backend's process group,
+ * and so gets the signal that makes the request.
+ */
+static void
+forward_interrupt_to_pipe_program(PipeProgram *program)
+{
+	/* A fiber has no timer signal, so look for expired timeouts here. */
+	(void) process_due_logical_timeouts();
+	if (!INTERRUPTS_PENDING_CONDITION())
+		return;
+	PgCurrentBackendApplyInterrupts();
+	if (ProcDiePending)
+		signal_pipe_program(program, SIGTERM);
+	else if (QueryCancelPending)
+		signal_pipe_program(program, SIGINT);
+}
+
+/* Let other fibers run until the pipe is ready for "events". */
+static void
+wait_for_pipe_program(AllocateDesc *desc, short events)
+{
+	struct pollfd pfd = {.fd = fileno(desc->desc.file), .events = events};
+
+	while (poll(&pfd, 1, 0) == 0)
+	{
+		(void) xtc_pg_wait_fd(pfd.fd,
+							  events == POLLIN ? WL_SOCKET_READABLE : WL_SOCKET_WRITEABLE,
+							  100);
+		forward_interrupt_to_pipe_program(desc->program);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
+/* Send collected output.  Returns false, with errno set, on failure. */
+static bool
+flush_pipe_program(AllocateDesc *desc)
+{
+	PipeProgram *program = desc->program;
+	int			fd = fileno(desc->desc.file);
+	int			sent = 0;
+
+	if (!program->nonblocking)
+	{
+		if (!pg_set_noblock(fd))
+			return false;
+		program->nonblocking = true;
+	}
+
+	while (sent < program->outlen)
+	{
+		ssize_t		rc = write(fd, program->outbuf + sent, program->outlen - sent);
+
+		if (rc >= 0)
+			sent += rc;
+		else if (errno == EAGAIN || errno == EWOULDBLOCK)
+			wait_for_pipe_program(desc, POLLOUT);
+		else if (errno != EINTR)
+		{
+			program->outlen = 0;
+			return false;
+		}
+	}
+	program->outlen = 0;
+	return true;
+}
+
+/*
+ * Wait for the program to end.  Returns its wait status, or -1 with errno set.
+ */
+static int
+finish_pipe_program(PipeProgram *program)
+{
+	int			status = 0;
+	int			rc;
+
+	/* If the session is ending, the program should too. */
+	if (proc_exit_inprogress)
+		signal_pipe_program(program, SIGTERM);
+
+	for (;;)
+	{
+		PgCurrentWorkSnapshot snap;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		rc = xtc_osproc_wait(program->process, &status, INT64CONST(100000000));
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (rc != XTC_E_TIMEDOUT)
+			break;
+		forward_interrupt_to_pipe_program(program);
+	}
+
+	xtc_osproc_destroy(program->process);
+	free(program);
+	if (rc != XTC_OK)
+	{
+		errno = ECHILD;
+		return -1;
+	}
+	return status;
+}
+
+static AllocateDesc *
+find_pipe_desc(FILE *file)
+{
+	for (int i = numAllocatedDescs; --i >= 0;)
+	{
+		AllocateDesc *desc = &allocatedDescs[i];
+
+		if (desc->kind == AllocateDescPipe && desc->desc.file == file)
+			return desc;
+	}
+	return NULL;
+}
+
+/*
+ * Read from a stream returned by OpenPipeStream.  Returns the number of bytes
+ * read, which can be fewer than "len", 0 at the end, or -1 with errno set.
+ *
+ * Use this rather than fread(), which blocks all backends on the thread until
+ * the program sends something.
+ */
+ssize_t
+ReadPipeStream(FILE *file, void *buf, size_t len)
+{
+	AllocateDesc *desc = find_pipe_desc(file);
+
+	if (desc == NULL || desc->program == NULL)
+	{
+		size_t		nread = fread(buf, 1, len, file);
+
+		return ferror(file) ? -1 : (ssize_t) nread;
+	}
+
+	for (;;)
+	{
+		ssize_t		rc;
+
+		wait_for_pipe_program(desc, POLLIN);
+		rc = read(fileno(file), buf, len);
+		if (rc >= 0 || errno != EINTR)
+			return rc;
+	}
+}
+
+/*
+ * Write to a stream returned by OpenPipeStream.  Returns false, with errno set,
+ * on failure.  Like ReadPipeStream(), this replaces fwrite(), and must not be
+ * mixed with it.  Data can stay in a buffer until ClosePipeStream().
+ */
+bool
+WritePipeStream(FILE *file, const void *data, size_t len)
+{
+	AllocateDesc *desc = find_pipe_desc(file);
+	PipeProgram *program;
+
+	if (desc == NULL || desc->program == NULL)
+		return fwrite(data, len, 1, file) == 1 && !ferror(file);
+
+	program = desc->program;
+	while (len > 0)
+	{
+		size_t		n = Min(len, sizeof(program->outbuf) - program->outlen);
+
+		memcpy(program->outbuf + program->outlen, data, n);
+		program->outlen += n;
+		data = (const char *) data + n;
+		len -= n;
+		if (program->outlen == sizeof(program->outbuf) &&
+			!flush_pipe_program(desc))
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -3298,6 +3627,9 @@ OpenPipeStream(const char *command, const char *mode)
 	/* Close excess kernel FDs. */
 	ReleaseLruFiles();
 
+	if (xtc_pg_in_backend_fiber())
+		return open_pipe_program(command, mode[0] == 'r');
+
 TryAgain:
 	fflush(NULL);
 	pqsignal(SIGPIPE, PG_SIG_DFL);
@@ -3312,6 +3644,7 @@ TryAgain:
 
 		desc->kind = AllocateDescPipe;
 		desc->desc.file = file;
+		desc->program = NULL;
 		desc->create_subid = GetCurrentSubTransactionId();
 		numAllocatedDescs++;
 		return desc->desc.file;
@@ -3347,7 +3680,13 @@ FreeDesc(AllocateDesc *desc)
 			result = fclose(desc->desc.file);
 			break;
 		case AllocateDescPipe:
-			result = pclose(desc->desc.file);
+			if (desc->program != NULL)
+			{
+				(void) fclose(desc->desc.file);
+				result = finish_pipe_program(desc->program);
+			}
+			else
+				result = pclose(desc->desc.file);
 			break;
 		case AllocateDescDir:
 			result = closedir(desc->desc.dir);
@@ -3590,17 +3929,17 @@ FreeDir(DIR *dir)
 int
 ClosePipeStream(FILE *file)
 {
-	int			i;
+	AllocateDesc *desc = find_pipe_desc(file);
 
 	DO_DB(elog(LOG, "ClosePipeStream: Allocated %d", numAllocatedDescs));
 
 	/* Remove file from list of allocated files, if it's present */
-	for (i = numAllocatedDescs; --i >= 0;)
+	if (desc != NULL)
 	{
-		AllocateDesc *desc = &allocatedDescs[i];
-
-		if (desc->kind == AllocateDescPipe && desc->desc.file == file)
-			return FreeDesc(desc);
+		/* If the program did not read it all, its exit status tells why. */
+		if (desc->program != NULL)
+			(void) flush_pipe_program(desc);
+		return FreeDesc(desc);
 	}
 
 	/* Only get here if someone passes us a file not in allocatedDescs */

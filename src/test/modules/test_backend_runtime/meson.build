@@ -55,6 +55,7 @@ tests += {
       't/035_contention_yield.pl',
       't/036_same_loop_libpq.pl',
       't/037_process_port.pl',
+      't/038_copy_program.pl',
     ],
   },
 }

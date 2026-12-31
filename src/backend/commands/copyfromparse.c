@@ -74,6 +74,7 @@
 #include "port/pg_bitutils.h"
 #include "port/pg_bswap.h"
 #include "port/simd.h"
+#include "storage/fd.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
 #include "utils/wait_event.h"
@@ -254,9 +255,12 @@ CopyGetData(CopyFromState cstate, void *databuf, int minread, int maxread)
 	{
 		case COPY_FILE:
 			pgstat_report_wait_start(WAIT_EVENT_COPY_FROM_READ);
-			bytesread = fread(databuf, 1, maxread, cstate->copy_file);
+			if (cstate->is_program)
+				bytesread = ReadPipeStream(cstate->copy_file, databuf, maxread);
+			else
+				bytesread = fread(databuf, 1, maxread, cstate->copy_file);
 			pgstat_report_wait_end();
-			if (ferror(cstate->copy_file))
+			if (bytesread < 0 || ferror(cstate->copy_file))
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not read from COPY file: %m")));
