@@ -583,6 +583,8 @@ typedef struct PgBackendPgStatPendingState
 	dlist_head	pending;
 	bool		report_fixed;
 	bool		force_next_flush;
+	TimestampTz pending_since;
+	TimestampTz last_flush;
 	bool		force_snapshot_clear;
 	bool		is_initialized;
 	bool		is_shutdown;

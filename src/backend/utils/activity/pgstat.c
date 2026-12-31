@@ -221,6 +221,10 @@ static inline bool pgstat_is_kind_valid(PgStat_Kind kind);
  */
 #define pgStatPending (*PgCurrentPgStatPendingListRef())
 
+/* When this backend's oldest unflushed stats date from, and its last flush */
+#define pending_since (PgCurrentBackendPgStatPendingState()->pending_since)
+#define last_flush (PgCurrentBackendPgStatPendingState()->last_flush)
+
 
 /*
  * The different kinds of built-in statistics.
@@ -691,8 +695,6 @@ pgstat_initialize(void)
 long
 pgstat_report_stat(bool force)
 {
-	static TimestampTz pending_since = 0;
-	static TimestampTz last_flush = 0;
 	bool		partial_flush;
 	TimestampTz now;
 	bool		nowait;
