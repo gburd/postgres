@@ -56,6 +56,14 @@
 #include "xtc_proc.h"				/* XTC_PID_NONE */
 #include "xtc_reg.h"
 
+/*
+ * Backend IDs share the "pid" columns and function arguments of SQL with
+ * process IDs, so they start above the largest one any kernel assigns (Linux
+ * allows 2^22), and like those they fit in an int.
+ */
+#define FIRST_BACKEND_ID	((PgBackendId) 1 << 23)
+#define NUM_BACKEND_IDS		((PgBackendId) PG_INT32_MAX - FIRST_BACKEND_ID)
+
 static bool backend_id_counter_initialized = false;
 static pg_atomic_uint64 next_backend_id;
 
@@ -274,12 +282,17 @@ PgBackendInitializeIdCounter(void)
 	backend_id_counter_initialized = true;
 }
 
+/*
+ * Return the next backend ID.  After about two billion they start over, and an
+ * old backend can still have the ID; see PgBackendRegisterThreadedBackend().
+ */
 static PgBackendId
 PgBackendAssignId(void)
 {
 	PgBackendInitializeIdCounter();
 
-	return pg_atomic_add_fetch_u64(&next_backend_id, 1);
+	return FIRST_BACKEND_ID +
+		pg_atomic_fetch_add_u64(&next_backend_id, 1) % NUM_BACKEND_IDS;
 }
 
 static void
@@ -294,19 +307,21 @@ PgBackendRegisterThreadedBackend(PgBackend *backend)
 	if (!PgRuntimeIsThreadBacked(backend->runtime))
 		return;
 
-	ThreadedBackendRegistryName(name, sizeof(name), backend->id);
-
 	/*
 	 * xtc_reg can also record a fiber's ID.  There is none to give it,
 	 * because the fiber has not been started yet, and none is needed:
 	 * SendInterrupt() wakes the backend through its latch.
 	 */
-	rc = xtc_reg_put(ThreadedBackendRegistry(), name, XTC_PID_NONE,
-					 backend, 0);
-	if (rc == XTC_E_EXIST)
-		elog(FATAL, "threaded backend id %llu is already registered",
-			 (unsigned long long) backend->id);
-	else if (rc != XTC_OK)
+	for (;;)
+	{
+		ThreadedBackendRegistryName(name, sizeof(name), backend->id);
+		rc = xtc_reg_put(ThreadedBackendRegistry(), name, XTC_PID_NONE,
+						 backend, 0);
+		if (rc != XTC_E_EXIST)
+			break;
+		backend->id = PgBackendAssignId();
+	}
+	if (rc != XTC_OK)
 		elog(FATAL, "could not register threaded backend id %llu (xtc_reg_put rc=%d)",
 			 (unsigned long long) backend->id, rc);
 #endif
