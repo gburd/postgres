@@ -712,6 +712,32 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-process-port" xreflabel="process_port">
+      <term><varname>process_port</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>process_port</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        A second TCP port the server listens on, at the same addresses and in
+        the same Unix-domain socket directories as for <xref
+        linkend="guc-port"/>.  A connection to this port is served by an
+        operating-system process of its own instead of a thread the server
+        shares among sessions.  Only such a session can use a library that is
+        not marked as safe to run in a thread, for example that of
+        <application>PL/Perl</application>, <application>PL/Python</application>,
+        or <application>PL/Tcl</application>.  It cannot use parallel workers.
+       </para>
+       <para>
+        The default, <literal>0</literal>, disables this.  Any other value
+        requires <xref linkend="guc-shared-memory-type"/> to be
+        <literal>sysv</literal>.  This parameter can only be set at server
+        start.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-max-connections" xreflabel="max_connections">
       <term><varname>max_connections</varname> (<type>integer</type>)
       <indexterm>

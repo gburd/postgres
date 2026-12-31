@@ -809,8 +809,8 @@ incompatible_module_backend_model_error(const char *libname,
 					libname),
 			 errdetail("The active backend model is \"%s\", but the library is process-only.",
 					   module_backend_model_name(required_backend_model)),
-			 errhint("Adapt the module for the threaded runtime and mark it with "
-					 "threaded backend model metadata after auditing it.")));
+			 errhint("Connect to the port that \"%s\" specifies to use this library.",
+					 "process_port")));
 }
 
 static DynamicFileList *

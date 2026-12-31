@@ -347,12 +347,11 @@ postmaster_child_launch_carrier(PMChild *pmchild,
 	PgBackendLaunchModel launch_model;
 
 	/*
-	 * A client session that cannot run in the shared address space takes the
-	 * process-fallback route instead of a fiber.  Today that is forced by the
-	 * xtc_force_process_fallback developer knob, which routes every client
-	 * backend there so the fork+exec path can be exercised deterministically.
+	 * A client that connected to process_port gets a process.  For testing,
+	 * xtc_force_process_fallback does the same for every client.
 	 */
-	if (child_type == B_BACKEND && xtc_force_process_fallback)
+	if (child_type == B_BACKEND &&
+		(client_sock->wants_process || xtc_force_process_fallback))
 	{
 		return postmaster_process_fallback_launch(pmchild, child_slot,
 												  startup_data,
@@ -617,7 +616,7 @@ postmaster_backend_thread_launch(PMChild *pmchild,
  * Launch a client backend as a process of its own, a process-fallback
  * backend, rather than as a fiber.
  *
- * At present, only xtc_force_process_fallback asks for this.
+ * This is for sessions that use libraries not marked safe to run in a thread.
  *
  * The child must exec after the fork.  The postmaster has other threads by
  * now, and a child that did not exec could inherit a lock that one of them

@@ -116,6 +116,7 @@
 #include "storage/fd.h"
 #include "storage/io_worker.h"
 #include "storage/ipc.h"
+#include "storage/pg_shmem.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procsignal.h"
@@ -131,7 +132,6 @@
 
 #ifdef EXEC_BACKEND
 #include "common/file_utils.h"
-#include "storage/pg_shmem.h"
 #endif
 
 
@@ -206,6 +206,9 @@ btmask_contains(BackendTypeMask mask, BackendType t)
 /* The socket number we are listening for connections on */
 int			PostPortNumber = DEF_PGPORT;
 
+/* Like PostPortNumber, but for backends that are processes; 0 if none */
+int			ProcessPortNumber = 0;
+
 /* The directory names for Unix socket(s) */
 char	   *Unix_socket_directories;
 
@@ -237,6 +240,9 @@ int			ReservedConnections;
 #define MAXLISTEN	64
 static int	NumListenSockets = 0;
 static pgsocket *ListenSockets = NULL;
+
+/* The sockets from this one on are for process_port. */
+static int	FirstProcessListenSocket = MAXLISTEN;
 
 /* still more option variables */
 bool		EnableSSL = false;
@@ -423,6 +429,7 @@ static PMChild *io_worker_children[MAX_IO_WORKERS];
 /*
  * postmaster.c - function prototypes
  */
+static void OpenProcessPort(void);
 static void CloseServerPorts(int status, Datum arg);
 static void unlink_external_pid_file(int status, Datum arg);
 static void getInstallationPaths(const char *argv0);
@@ -910,6 +917,18 @@ PostmasterMain(int argc, char *argv[])
 	/*
 	 * Check for invalid combinations of GUC settings.
 	 */
+	if (ProcessPortNumber != 0 && ProcessPortNumber == PostPortNumber)
+	{
+		write_stderr("%s: \"process_port\" must differ from \"port\"\n",
+					 progname);
+		ExitPostmaster(1);
+	}
+	if (ProcessPortNumber != 0 && shared_memory_type != SHMEM_TYPE_SYSV)
+	{
+		write_stderr("%s: \"process_port\" requires \"shared_memory_type\" to be \"sysv\"\n",
+					 progname);
+		ExitPostmaster(1);
+	}
 	if (SuperuserReservedConnections + ReservedConnections >= MaxConnections)
 	{
 		write_stderr("%s: \"superuser_reserved_connections\" (%d) plus \"reserved_connections\" (%d) must be less than \"max_connections\" (%d)\n",
@@ -1262,20 +1281,13 @@ PostmasterMain(int argc, char *argv[])
 		{
 			char	   *curhost = (char *) lfirst(l);
 
-			if (strcmp(curhost, "*") == 0)
-				status = ListenServerPort(AF_UNSPEC, NULL,
-										  (unsigned short) PostPortNumber,
-										  NULL,
-										  ListenSockets,
-										  &NumListenSockets,
-										  MAXLISTEN);
-			else
-				status = ListenServerPort(AF_UNSPEC, curhost,
-										  (unsigned short) PostPortNumber,
-										  NULL,
-										  ListenSockets,
-										  &NumListenSockets,
-										  MAXLISTEN);
+			status = ListenServerPort(AF_UNSPEC,
+									  strcmp(curhost, "*") == 0 ? NULL : curhost,
+									  (unsigned short) PostPortNumber,
+									  NULL,
+									  ListenSockets,
+									  &NumListenSockets,
+									  MAXLISTEN);
 
 			if (status == STATUS_OK)
 			{
@@ -1391,6 +1403,10 @@ PostmasterMain(int argc, char *argv[])
 		list_free_deep(elemlist);
 		pfree(rawstring);
 	}
+
+	/* Listen on process_port at the same addresses and directories. */
+	if (ProcessPortNumber != 0)
+		OpenProcessPort();
 
 	/*
 	 * check that we have some socket to listen on
@@ -1546,6 +1562,55 @@ PostmasterMain(int argc, char *argv[])
 	abort();					/* not reached */
 }
 
+
+/*
+ * Open the sockets for process_port.  The caller has checked the syntax of the
+ * address and directory lists, by listening on the main port.
+ */
+static void
+OpenProcessPort(void)
+{
+	List	   *elemlist = NIL;
+	int			first = NumListenSockets;
+
+	if (ListenAddresses &&
+		SplitGUCList(pstrdup(ListenAddresses), ',', &elemlist))
+	{
+		foreach_ptr(char, host, elemlist)
+		{
+			if (ListenServerPort(AF_UNSPEC,
+								 strcmp(host, "*") == 0 ? NULL : host,
+								 (unsigned short) ProcessPortNumber, NULL,
+								 ListenSockets, &NumListenSockets,
+								 MAXLISTEN) != STATUS_OK)
+				ereport(WARNING,
+						(errmsg("could not create listen socket for \"%s\"",
+								host)));
+		}
+	}
+
+	elemlist = NIL;
+	if (Unix_socket_directories &&
+		SplitDirectoriesString(pstrdup(Unix_socket_directories), ',', &elemlist))
+	{
+		foreach_ptr(char, dir, elemlist)
+		{
+			if (ListenServerPort(AF_UNIX, NULL,
+								 (unsigned short) ProcessPortNumber, dir,
+								 ListenSockets, &NumListenSockets,
+								 MAXLISTEN) != STATUS_OK)
+				ereport(WARNING,
+						(errmsg("could not create Unix-domain socket in directory \"%s\"",
+								dir)));
+		}
+	}
+
+	if (NumListenSockets == first)
+		ereport(FATAL,
+				(errmsg("could not create any sockets for \"%s\"",
+						"process_port")));
+	FirstProcessListenSocket = first;
+}
 
 /*
  * on_proc_exit callback to close server's listen sockets
@@ -1792,7 +1857,9 @@ ConfigurePostmasterWaitSet(bool accept_connections)
 	{
 		for (int i = 0; i < NumListenSockets; i++)
 			AddWaitEventToSet(pm_wait_set, WL_SOCKET_ACCEPT, ListenSockets[i],
-							  NULL, NULL);
+							  NULL,
+							  i >= FirstProcessListenSocket ?
+							  &FirstProcessListenSocket : NULL);
 	}
 }
 
@@ -1892,6 +1959,7 @@ ServerLoop(void)
 			if (events[i].events & WL_SOCKET_ACCEPT)
 				(void) AcceptConnectionDrain(events[i].fd,
 											 PM_ACCEPT_DRAIN_MAX,
+											 events[i].user_data != NULL,
 											 backend_startup_accepted);
 		}
 

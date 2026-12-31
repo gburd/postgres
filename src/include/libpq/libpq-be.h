@@ -268,6 +268,7 @@ typedef struct ClientSocket
 	 * pg_prenegotiate_ssl_request().
 	 */
 	bool		ssl_negotiated;
+	bool		wants_process;	/* did this come in on process_port? */
 } ClientSocket;
 
 #ifdef USE_SSL

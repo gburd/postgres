@@ -64,6 +64,11 @@
                                         # defaults to 'localhost'; use '*' for all
                                         # (change requires restart)
 #port = 5432                            # (change requires restart)
+#process_port = 0                       # connections here get a process, for
+                                        # libraries that are not thread-safe;
+                                        # 0 disables; needs
+                                        # shared_memory_type = sysv
+                                        # (change requires restart)
 #max_connections = 100                  # (change requires restart)
 #reserved_connections = 0               # (change requires restart)
 #superuser_reserved_connections = 3     # (change requires restart)

@@ -1,0 +1,132 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Connections to process_port get a process, the others a fiber.  Check that
+# only the former can load a library that is not marked safe to run in a
+# thread, and that sessions of the two kinds can wait for each other, notify
+# each other, and cancel or terminate each other.
+use strict;
+use warnings FATAL => 'all';
+
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+my $node = PostgreSQL::Test::Cluster->new('process_port');
+my $process_port = PostgreSQL::Test::Cluster::get_free_port();
+$node->init;
+$node->append_conf(
+	'postgresql.conf', qq{
+process_port = $process_port
+shared_memory_type = sysv
+carrier_loops = 2
+max_connections = 60
+});
+$node->start;
+
+my %connstr = (
+	fiber => $node->connstr('postgres'),
+	process => $node->connstr('postgres') . " port=$process_port");
+
+# Which kind a session is shows in whether its pid is that of a process.
+my %pid;
+foreach my $kind (sort keys %connstr)
+{
+	$pid{$kind} = $node->safe_psql('postgres', 'SELECT pg_backend_pid()',
+		connstr => $connstr{$kind});
+}
+cmp_ok($pid{fiber}, '>', 2**22, 'a fiber has an id that no process can have');
+cmp_ok($pid{process}, '<=', 2**22, 'a connection to process_port is a process');
+
+# test_radixtree is not marked safe to run in a thread.
+my ($ret, $stdout, $stderr) =
+  $node->psql('postgres', 'CREATE EXTENSION test_radixtree',
+	connstr => $connstr{fiber});
+isnt($ret, 0, 'a fiber cannot load the library');
+like($stderr, qr/Connect to the port that "process_port" specifies/,
+	'the error says how to use it');
+$node->safe_psql('postgres', 'CREATE EXTENSION test_radixtree',
+	connstr => $connstr{process});
+$node->safe_psql('postgres', 'SELECT test_radixtree()',
+	connstr => $connstr{process});
+pass('a process can use it');
+
+$node->safe_psql('postgres',
+	'CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 0)');
+
+foreach my $first (sort keys %connstr)
+{
+	my $second = $first eq 'fiber' ? 'process' : 'fiber';
+	my $label = "$first and $second";
+	my $one =
+	  $node->background_psql('postgres', connstr => $connstr{$first});
+	my $two = $node->background_psql(
+		'postgres',
+		connstr => $connstr{$second},
+		on_error_stop => 0);
+	my $one_pid = $one->query_safe('SELECT pg_backend_pid()');
+	my $two_pid = $two->query_safe('SELECT pg_backend_pid()');
+
+	# The second waits for a row lock until the first commits.
+	$one->query_safe('BEGIN; UPDATE t SET v = v + 1');
+	$two->query_until(
+		qr/start/, q{
+\echo start
+UPDATE t SET v = v + 1;
+});
+	ok( $node->poll_query_until(
+			'postgres',
+			"SELECT pg_blocking_pids($two_pid) = ARRAY[$one_pid]"),
+		"$label: the second waits for the first");
+	$one->query_safe('COMMIT');
+	is($two->query_safe('SELECT count(*) FROM t'), '1', "$label: and goes on");
+
+	$two->query_safe('LISTEN c');
+	$one->query_safe("NOTIFY c, 'hello'");
+	ok( $node->poll_query_until(
+			'postgres',
+			"SELECT pg_notification_queue_usage() = 0"),
+		"$label: the notification is consumed");
+	like($two->query('SELECT 1'), qr/hello/, "$label: and is received");
+
+	$two->{stderr} = '';
+	$two->query_until(
+		qr/start/, q{
+\echo start
+SELECT pg_sleep(600);
+});
+	$node->poll_query_until('postgres',
+		"SELECT wait_event = 'PgSleep' FROM pg_stat_activity WHERE pid = $two_pid"
+	);
+	is($one->query_safe("SELECT pg_cancel_backend($two_pid)"),
+		't', "$label: the first cancels the second");
+	is($two->query('SELECT 5'), '5', "$label: which can go on");
+	like($two->{stderr}, qr/canceling statement due to user request/,
+		"$label: and saw the cancel");
+
+	is($one->query_safe("SELECT pg_terminate_backend($two_pid, 60000)"),
+		't', "$label: the first terminates the second");
+	$two->{run}->finish;
+	$one->quit;
+}
+
+# Many sessions of both kinds that keep waiting for each other's locks.
+$node->pgbench('-i -s 1 -q', 0, [qr/^$/], [qr/done in/], 'initialize pgbench');
+my @load = ('pgbench', '--no-vacuum', '--client' => 12, '--jobs' => 4,
+	'--transactions' => 300, '--host' => $node->host, 'postgres');
+my ($out, $err) = ('', '');
+my $h = IPC::Run::start([ @load, '--port' => $process_port ],
+	'>' => \$out, '2>' => \$err);
+$node->command_ok([ @load, '--port' => $node->port ],
+	'load on fibers beside processes');
+ok($h->finish, 'load on processes beside fibers') or diag($err);
+is( $node->safe_psql(
+		'postgres', q{
+SELECT count(*) = 7200 AND
+	sum(delta) = (SELECT sum(abalance) FROM pgbench_accounts) AND
+	sum(delta) = (SELECT sum(bbalance) FROM pgbench_branches)
+FROM pgbench_history}),
+	't',
+	'no update was lost');
+
+$node->stop;
+done_testing();

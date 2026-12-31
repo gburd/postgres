@@ -75,7 +75,7 @@ extern int	ListenServerPort(int family, const char *hostName,
 							 unsigned short portNumber, const char *unixSocketDir,
 							 pgsocket ListenSockets[], int *NumListenSockets, int MaxListen);
 extern bool pg_prenegotiate_ssl_request(ClientSocket *sock);
-extern int	AcceptConnectionDrain(pgsocket server_fd, int max,
+extern int	AcceptConnectionDrain(pgsocket server_fd, int max, bool wants_process,
 								  void (*cb) (ClientSocket *sock));
 extern void TouchSocketFiles(void);
 extern void RemoveSocketFiles(void);

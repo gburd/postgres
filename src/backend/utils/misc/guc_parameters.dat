@@ -2633,6 +2633,15 @@
   check_hook => 'check_primary_slot_name',
 },
 
+{ name => 'process_port', type => 'int', context => 'PGC_POSTMASTER', group => 'CONN_AUTH_SETTINGS',
+  short_desc => 'Sets the TCP port on which every connection gets a process of its own.',
+  long_desc => 'Such a session can use libraries that are not marked safe to run in a thread. 0 disables this.',
+  variable => 'ProcessPortNumber',
+  boot_val => '0',
+  min => '0',
+  max => '65535',
+},
+
 { name => 'quote_all_identifiers', type => 'bool', context => 'PGC_USERSET', group => 'COMPAT_OPTIONS_PREVIOUS',
   short_desc => 'When generating SQL fragments, quote all identifiers.',
   variable => 'quote_all_identifiers',

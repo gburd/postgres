@@ -3,7 +3,8 @@
 MODULES = test_backend_runtime_threaded test_backend_runtime_prefix
 EXTRA_INSTALL = contrib/dblink \
 	contrib/pg_stat_statements \
-	contrib/postgres_fdw
+	contrib/postgres_fdw \
+	src/test/modules/test_radixtree
 PGFILEDESC = "test_backend_runtime - tests for backends running as fibers"
 
 EXTENSION = test_backend_runtime_threaded

@@ -985,7 +985,7 @@ pg_prenegotiate_ssl_request(ClientSocket *sock)
  * Non-blocking is applied to the LISTEN fd only for the duration of the drain.
  */
 int
-AcceptConnectionDrain(pgsocket server_fd, int max,
+AcceptConnectionDrain(pgsocket server_fd, int max, bool wants_process,
 					  void (*cb) (ClientSocket *sock))
 {
 	int			accepted = 0;
@@ -996,6 +996,7 @@ AcceptConnectionDrain(pgsocket server_fd, int max,
 		ClientSocket s;
 
 		s.ssl_negotiated = false;
+		s.wants_process = wants_process;
 		s.raddr.salen = sizeof(s.raddr.addr);
 		s.sock = accept(server_fd,
 						(struct sockaddr *) &s.raddr.addr,
