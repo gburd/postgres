@@ -5423,7 +5423,7 @@ PostgresBootstrapSession(const char *dbname, const char *username)
 	 */
 	PgRuntimeGetOwnedMemoryContextWithSizes(PgMessageContextRef(),
 											"MessageContext",
-											ALLOCSET_START_SMALL_SIZES);
+											ALLOCSET_DEFAULT_SIZES);
 
 	/*
 	 * Create memory context and buffer used for RowDescription messages. As
