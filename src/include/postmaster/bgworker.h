@@ -7,7 +7,7 @@
  *
  * Any external module loaded via shared_preload_libraries can register a
  * worker.  Workers can also be registered dynamically at runtime.  In either
- * case, the worker process is forked from the postmaster and runs the
+ * case, the postmaster starts the worker, which runs the
  * user-supplied "main" function.  This code may connect to a database and
  * run transactions.  Workers can remain active indefinitely, but will be
  * terminated if a shutdown or crash occurs.

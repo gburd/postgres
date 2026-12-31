@@ -661,8 +661,9 @@ BaseInit(void)
 	InitTemporaryFileAccess();
 
 	/*
-	 * Initialize local buffers for WAL record construction, in case we ever
-	 * try to insert XLOG.
+	 * Initialize local buffers for WAL record construction.  This cannot wait
+	 * until they are first used, because that can be in a critical section,
+	 * where a memory context cannot be created.
 	 */
 	InitXLogInsert();
 

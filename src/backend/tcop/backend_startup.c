@@ -51,9 +51,12 @@ char	   *log_connections_string = NULL;
 
 /*
  * ConnectionTiming stores timestamps of various points in connection
- * establishment and setup.
- * ready_for_use is initialized to a special value here so we can check if
- * we've already set it before doing so in PostgresMain().
+ * establishment and setup.  ready_for_use starts out as
+ * TIMESTAMP_MINUS_INFINITY so that PostgresMain() can tell whether it has
+ * already been set.
+ *
+ * conn_timing is a macro, because each connection has its own; see
+ * backend_runtime_connection.c for its initial value.
  */
 ConnectionTiming conn_timing = {.ready_for_use = TIMESTAMP_MINUS_INFINITY};
 
