@@ -1,0 +1,134 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Start many backends at once.  Startup can wait for a lock, and until a
+# backend's own state is current it uses a fallback that belongs to the thread,
+# so backends that start on the same thread must not see each other's.
+
+use strict;
+use warnings FATAL => 'all';
+
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+use POSIX ();
+
+# Two carrier loops keeps the runtime multi-loop while concentrating enough
+# concurrently-starting fibers per loop to interleave their startup windows.
+
+my $node = PostgreSQL::Test::Cluster->new('phase_c_concurrent_startup_storm');
+$node->init;
+$node->append_conf(
+	'postgresql.conf', q{
+carrier_loops = 2
+autovacuum = off
+io_method = sync
+summarize_wal = off
+max_connections = 100
+});
+$node->start;
+
+is($node->safe_psql('postgres', 'SHOW multithreaded'),
+	'on', 'threaded runtime up (migration ON; concurrent-startup storm gate)');
+
+my $connstr = $node->connstr('postgres');
+my $psql = $ENV{PG_REGRESS_PSQL} || $ENV{PSQL} || 'psql';
+
+# Fire N client backends that connect AT THE SAME TIME (a connection storm) --
+# the exact concurrency the startup-window bug needs.  fork() all N children
+# first WITHOUT exec, then release them together so their connect()/accept()
+# and backend-fiber startup windows overlap as tightly as possible on the small
+# carrier-loop pool.  Each child runs only a trivial query: the corruption is
+# in backend STARTUP, so the query body is irrelevant; a 0 exit proves the
+# backend completed its startup window + first query without the shared-
+# fallback clobber killing it.  (IPC::Run::start in a loop staggers the
+# connects too much to reproduce the on-loop interleaving; a true simultaneous
+# fork/exec storm is what trips the pristine bug.)
+sub storm
+{
+	my ($n) = @_;
+	pipe(my $rgate, my $wgate) or die "pipe: $!";
+	my @pids;
+	for my $i (1 .. $n)
+	{
+		my $pid = fork();
+		die "fork: $!" unless defined $pid;
+		if ($pid == 0)
+		{
+			# Child: block until the parent closes the gate, so all children
+			# race into connect() at once.
+			close $wgate;
+			my $buf;
+			sysread($rgate, $buf, 1);
+			close $rgate;
+			open(STDOUT, '>', '/dev/null');
+			open(STDERR, '>', '/dev/null');
+			exec($psql, '--no-psqlrc', '--quiet', '--no-align',
+				'--tuples-only', '--dbname' => $connstr,
+				'--command' => 'SELECT 1;')
+			  or POSIX::_exit(127);
+		}
+		push @pids, $pid;
+	}
+	close $rgate;
+	close $wgate;    # release all children simultaneously
+	my $ok = 0;
+	for my $pid (@pids)
+	{
+		waitpid($pid, 0);
+		$ok++ if $? == 0;
+	}
+	return ($ok, scalar @pids);
+}
+
+# Run the storm at escalating widths, several passes each, on a SINGLE loop so
+# the concurrently-starting fibers interleave their startup windows across the
+# early GUC-amutex park (the pristine bug crashes deterministically single-loop
+# after ~2 interleaved fibers; the fixed binary completes every backend).  Any
+# crashing storm escalates to a supervisor GENUINE-CRASH that terminates the
+# whole runtime, so every later connect fails too -- either way $ok != $total trips.
+my $log_start = -s $node->logfile;
+my $all_ok = 1;
+for my $n (4, 8, 16, 24, 32)
+{
+	for my $pass (1 .. 4)
+	{
+		my ($ok, $total) = storm($n);
+		if ($ok != $total)
+		{
+			diag("storm N=$n pass=$pass: only $ok/$total backends completed startup");
+			$all_ok = 0;
+		}
+	}
+}
+ok($all_ok,
+	'every backend in the concurrent-connect storm completed startup + first query (no pre-install-window corruption)'
+);
+
+# The server must still be usable after the storm -- a startup-window clobber
+# escalates to a supervisor GENUINE-CRASH that terminates the whole runtime.
+# Use a non-fatal probe so a regressed (crashed) server still reports a clean
+# FAIL here instead of aborting the remaining assertions.
+my ($rc, $stdout, $stderr) = $node->psql('postgres', 'SELECT 42;');
+is($stdout, '42', 'server usable after concurrent-startup storm')
+  or diag("psql rc=$rc stderr=$stderr");
+
+# No crash / assertion / corruption signatures.  Under cassert this catches the
+# Assert("TopMemoryContext == NULL") directly; in release it catches the fiber
+# SIGSEGV / supervisor GENUINE-CRASH / runtime-termination signatures.
+my $log = slurp_file($node->logfile, $log_start);
+unlike(
+	$log,
+	qr/TopMemoryContext == NULL|TRAP:|FailedAssertion|PANIC|terminating threaded server runtime|GENUINE-CRASH|was terminated by signal|segmentation/,
+	'no crash / assertion / corruption signatures during concurrent-startup storm'
+);
+
+# Confirm the storm actually spawned backend fibers.
+my $spawns = () = $log =~ /spawned backend fiber pid=/g;
+cmp_ok($spawns, '>', 0, "storm spawned backend fibers ($spawns)");
+
+# Best-effort shutdown: if the storm crashed the runtime the postmaster is
+# already gone, so do not let teardown mask the real assertion failures above.
+eval { $node->stop('fast'); };
+
+done_testing();

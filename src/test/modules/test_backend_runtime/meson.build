@@ -1,0 +1,59 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+test_backend_runtime_threaded = shared_module('test_backend_runtime_threaded',
+  files('test_backend_runtime_threaded.c'),
+  kwargs: pg_test_mod_args,
+)
+test_install_libs += test_backend_runtime_threaded
+
+test_backend_runtime_prefix = shared_module('test_backend_runtime_prefix',
+  files('test_backend_runtime_prefix.c'),
+  kwargs: pg_test_mod_args,
+)
+test_install_libs += test_backend_runtime_prefix
+
+test_install_data += files(
+  'test_backend_runtime_threaded.control',
+  'test_backend_runtime_threaded--1.0.sql',
+)
+
+tests += {
+  'name': 'test_backend_runtime',
+  'sd': meson.current_source_dir(),
+  'bd': meson.current_build_dir(),
+  'tap': {
+    'env': {
+       'enable_injection_points': get_option('injection_points') ? 'yes' : 'no',
+    },
+    'tests': [
+      't/001_threaded_runtime.pl',
+      't/002_threaded_bgworker_crash.pl',
+      't/010_fiber_crash.pl',
+      't/011_plan_cache_teardown.pl',
+      't/012_threaded_plperl_refused.pl',
+      't/013_process_fallback_crash.pl',
+      't/015_concurrent_startup.pl',
+      't/016_carrier_loop_count.pl',
+      't/017_walwriter_restart.pl',
+      't/018_dead_end_backend.pl',
+      't/019_same_loop_latch.pl',
+      't/020_parallel_attach.pl',
+      't/021_session_guc_owners.pl',
+      't/022_guc_prefix.pl',
+      't/023_bgworker_startup_publication.pl',
+      't/024_wait_fd_error.pl',
+      't/025_wire_cancel.pl',
+      't/026_fallback_guc_bootstrap.pl',
+      't/027_timezone_cache_publication.pl',
+      't/028_subscription_startup_stop.pl',
+      't/029_origin_session_exit.pl',
+      't/030_ri_check_ownership.pl',
+      't/031_orc_supervision.pl',
+      't/032_promote_while_paused.pl',
+      't/033_shell_commands.pl',
+      't/034_database_locale.pl',
+      't/035_contention_yield.pl',
+      't/036_same_loop_libpq.pl',
+    ],
+  },
+}
