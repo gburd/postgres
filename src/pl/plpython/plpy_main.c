@@ -18,6 +18,7 @@
 #include "plpy_plpymodule.h"
 #include "plpy_subxactobject.h"
 #include "plpy_util.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -28,9 +29,19 @@
  * exported functions
  */
 
+/*
+ * Backend model: process.  plpython is not safe on a fiber that can move
+ * between OS threads.  It holds the GIL through PyGILState_Ensure() for the
+ * whole call, and PyGILState is keyed by OS thread and reentrant.  If a fiber
+ * waits inside SPI while holding the GIL, another session on the same thread
+ * acquires it again recursively and runs Python on the same thread state, and
+ * a fiber that resumes on another thread releases the GIL from the wrong
+ * thread.
+ */
 PG_MODULE_MAGIC_EXT(
 					.name = "plpython",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS
 );
 
 PG_FUNCTION_INFO_V1(plpython3_validator);
@@ -48,8 +59,56 @@ static void PLy_pop_execution_context(void);
 /* initialize global variables */
 PyObject   *PLy_interp_globals = NULL;
 
+/*
+ * Has _PG_init() initialized Python?  It is called for each session, but the
+ * interpreter belongs to the process.
+ */
+static bool plpython_process_inited = false;
+
+#define plpython_reset_registered (*PgCurrentPLpythonResetRegisteredRef())
+
 /* this doesn't need to be global; use PLy_current_execution_context() */
-static PLyExecutionContext *PLy_execution_contexts = NULL;
+/* The stack of execution contexts belongs to the session. */
+#define PLy_execution_contexts \
+	(*(PLyExecutionContext **) PgCurrentPLpythonExecutionContextsRef())
+
+/*
+ * Session reset: drop this session's Python state.  Registered lazily on first
+ * PL/Python touch (PLy_ensure_session_reset_callback).  Runs at session
+ * teardown, BEFORE the transaction/portal memory contexts that hold the
+ * exec-context and subxact-cell frames are destroyed, so we only null the heads
+ * (the frames free with their contexts).  Takes the GIL to DECREF the session GD.
+ * (Placed after the PLy_execution_contexts / explicit_subtransactions aliases so
+ * those macros are in scope here.)
+ */
+static void
+plpython_session_reset_callback(void *arg)
+{
+	PyObject  **gdref = (PyObject **) PgCurrentPLpythonGDRef();
+
+	(void) arg;
+	if (*gdref != NULL)
+	{
+		PyGILState_STATE gilstate = PyGILState_Ensure();
+
+		Py_CLEAR(*gdref);		/* Py_XDECREF + set NULL */
+		PyGILState_Release(gilstate);
+	}
+	/* Heads only; the frames free with their transaction/portal contexts. */
+	PLy_execution_contexts = NULL;
+	explicit_subtransactions = NIL;
+}
+
+/* Register the session reset callback once per session (first PL touch). */
+void
+PLy_ensure_session_reset_callback(void)
+{
+	if (!plpython_reset_registered)
+	{
+		PgSessionRegisterResetCallback(plpython_session_reset_callback, NULL);
+		plpython_reset_registered = true;
+	}
+}
 
 
 void
@@ -59,6 +118,13 @@ _PG_init(void)
 	PyObject   *main_dict;
 	PyObject   *GD;
 	PyObject   *plpy_mod;
+
+	/*
+	 * Initialize Python only once.  Later calls, one for each session, do not
+	 * hold the GIL and must not touch it.
+	 */
+	if (plpython_process_inited)
+		return;
 
 	pg_bindtextdomain(TEXTDOMAIN);
 
@@ -102,9 +168,13 @@ _PG_init(void)
 
 	Py_DECREF(main_mod);
 
-	explicit_subtransactions = NIL;
-
-	PLy_execution_contexts = NULL;
+	/*
+	 * Release the GIL.  From here on, everything that uses Python takes it
+	 * with PyGILState_Ensure(), so the thread state returned here is not
+	 * needed.
+	 */
+	plpython_process_inited = true;
+	(void) PyEval_SaveThread();
 }
 
 Datum
@@ -211,19 +281,31 @@ plpython3_validator(PG_FUNCTION_ARGS)
 		fake_fcinfo->context = (Node *) &etrigdata;
 	}
 
-	pcache = PLy_procedure_get(fake_fcinfo, true);
+	{
+		PyGILState_STATE gilstate = PyGILState_Ensure();
 
-	/*
-	 * Release the reference count that PLy_procedure_get acquired; the
-	 * PLyProcedure object remains valid for possible future use.  (We could
-	 * leave this to be done when the calling memory context is cleaned up,
-	 * but it seems neater to do it right away.  Note we mustn't release the
-	 * pcache object, since the memory-context reset callback has a reference
-	 * to it.)
-	 */
-	Assert(pcache->proc->cfunc.use_count > 0);
-	pcache->proc->cfunc.use_count--;
-	pcache->proc = NULL;
+		PG_TRY();
+		{
+			pcache = PLy_procedure_get(fake_fcinfo, true);
+
+			/*
+			 * Release the reference count that PLy_procedure_get acquired; the
+			 * PLyProcedure object remains valid for possible future use.  (We
+			 * could leave this to be done when the calling memory context is
+			 * cleaned up, but it seems neater to do it right away.  Note we
+			 * mustn't release the pcache object, since the memory-context reset
+			 * callback has a reference to it.)
+			 */
+			Assert(pcache->proc->cfunc.use_count > 0);
+			pcache->proc->cfunc.use_count--;
+			pcache->proc = NULL;
+		}
+		PG_FINALLY();
+		{
+			PyGILState_Release(gilstate);
+		}
+		PG_END_TRY();
+	}
 
 	PG_RETURN_VOID();
 }
@@ -235,11 +317,25 @@ plpython3_call_handler(PG_FUNCTION_ARGS)
 	Datum		retval;
 	PLyExecutionContext *exec_ctx;
 	ErrorContextCallback plerrcontext;
+	PyGILState_STATE gilstate;
 
 	nonatomic = fcinfo->context &&
 		IsA(fcinfo->context, CallContext) &&
 		!castNode(CallContext, fcinfo->context)->atomic;
 
+	/*
+	 * Acquire the GIL outermost, enclosing SPI connect/finish and the
+	 * exec-context push/pop.  Reference-counted per OS thread, so nested
+	 * PL/Python via SPI just bumps the count; released on every exit path by the
+	 * outer PG_FINALLY.  (Whole-call GIL hold: a plpython function blocking in
+	 * SPI stalls Python on other carriers for that duration --
+	 * ponytail: drop-GIL-around-SPI-wait is a throughput optimization for later,
+	 * gated on wait-boundary scheduler integration, not a correctness need.)
+	 */
+	gilstate = PyGILState_Ensure();
+
+	PG_TRY(2);
+	{
 	/* Note: SPI_finish() happens in plpy_exec.c, which is dubious design */
 	SPI_connect_ext(nonatomic ? SPI_OPT_NONATOMIC : 0);
 
@@ -300,6 +396,13 @@ plpython3_call_handler(PG_FUNCTION_ARGS)
 
 	/* Destroy the execution context */
 	PLy_pop_execution_context();
+	}
+	PG_FINALLY(2);
+	{
+		/* Release the GIL on every exit path (normal + rethrow). */
+		PyGILState_Release(gilstate);
+	}
+	PG_END_TRY(2);
 
 	return retval;
 }
@@ -314,7 +417,13 @@ plpython3_inline_handler(PG_FUNCTION_ARGS)
 	PLyProcedureCache pcache;
 	PLyExecutionContext *exec_ctx;
 	ErrorContextCallback plerrcontext;
+	PyGILState_STATE gilstate;
 
+	/* Acquire the GIL outermost (see plpython3_call_handler). */
+	gilstate = PyGILState_Ensure();
+
+	PG_TRY(2);
+	{
 	/* Note: SPI_finish() happens in plpy_exec.c, which is dubious design */
 	SPI_connect_ext(codeblock->atomic ? 0 : SPI_OPT_NONATOMIC);
 
@@ -325,9 +434,13 @@ plpython3_inline_handler(PG_FUNCTION_ARGS)
 	flinfo.fn_mcxt = CurrentMemoryContext;
 
 	MemSet(&proc, 0, sizeof(PLyProcedure));
-	proc.mcxt = AllocSetContextCreate(TopMemoryContext,
-									  "__plpython_inline_block",
-									  ALLOCSET_DEFAULT_SIZES);
+	proc.mcxt = AllocSetContextCreate(
+		PgRuntimeGetOwnedMemoryContextWithSizes(
+			PgCurrentPLpythonMemoryContextRef(),
+			"PL/Python session",
+			ALLOCSET_DEFAULT_SIZES),
+		"__plpython_inline_block",
+		ALLOCSET_DEFAULT_SIZES);
 	proc.pyname = MemoryContextStrdup(proc.mcxt, "__plpython_inline_block");
 	proc.langid = codeblock->langOid;
 
@@ -384,6 +497,12 @@ plpython3_inline_handler(PG_FUNCTION_ARGS)
 
 	/* Now clean up the transient procedure we made */
 	PLy_procedure_delete(&proc);
+	}
+	PG_FINALLY(2);
+	{
+		PyGILState_Release(gilstate);
+	}
+	PG_END_TRY(2);
 
 	PG_RETURN_VOID();
 }
@@ -439,6 +558,7 @@ plpython_inline_error_callback(void *arg)
 PLyExecutionContext *
 PLy_current_execution_context(void)
 {
+	PLy_AssertHoldsGIL();
 	if (PLy_execution_contexts == NULL)
 		elog(ERROR, "no Python function is currently executing");
 

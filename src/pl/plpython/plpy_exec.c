@@ -360,6 +360,12 @@ PLy_function_cleanup_srfstate(PLyProcedureCache *pcache)
 
 	if (srfstate != NULL)
 	{
+		/*
+		 * Take the GIL.  This also runs at executor shutdown and transaction
+		 * abort, outside any call handler, where nobody has taken it yet.
+		 */
+		PyGILState_STATE gilstate = PyGILState_Ensure();
+
 		/* Release refcount on the iter, if we still have one */
 		Py_XDECREF(srfstate->iter);
 		srfstate->iter = NULL;
@@ -368,6 +374,8 @@ PLy_function_cleanup_srfstate(PLyProcedureCache *pcache)
 		if (srfstate->savedargs)
 			PLy_function_drop_args(srfstate->savedargs);
 		srfstate->savedargs = NULL;
+
+		PyGILState_Release(gilstate);
 
 		pfree(srfstate);
 		pcache->srfstate = NULL;
@@ -1154,6 +1162,7 @@ PLy_procedure_call(PLyProcedure *proc, const char *kargs, PyObject *vargs)
 	PyObject   *rv = NULL;
 	int volatile save_subxact_level = list_length(explicit_subtransactions);
 
+	PLy_AssertHoldsGIL();
 	PyDict_SetItemString(proc->globals, kargs, vargs);
 
 	PG_TRY();
