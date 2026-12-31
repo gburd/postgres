@@ -24,6 +24,7 @@
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
 #include "utils/backend_status.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/json.h"
 #include "utils/ps_status.h"
@@ -112,24 +113,20 @@ write_jsonlog(ErrorData *edata)
 	char	   *start_time;
 	char	   *log_time;
 
-	/* static counter for line numbers */
-	static long log_line_number = 0;
-
-	/* Has the counter been reset in the current process? */
-	static int	log_my_pid = 0;
+	PgBackendLogState *state = PgCurrentBackendLogState();
 
 	/*
 	 * This is one of the few places where we'd rather not inherit a static
 	 * variable's value from the postmaster.  But since we will, reset it when
 	 * MyProcPid changes.
 	 */
-	if (log_my_pid != MyProcPid)
+	if (state->json_line_pid != MyProcPid)
 	{
-		log_line_number = 0;
-		log_my_pid = MyProcPid;
+		state->json_line_number = 0;
+		state->json_line_pid = MyProcPid;
 		reset_formatted_start_time();
 	}
-	log_line_number++;
+	state->json_line_number++;
 
 	initStringInfo(&buf);
 
@@ -172,7 +169,7 @@ write_jsonlog(ErrorData *edata)
 						  MyStartTime, MyProcPid);
 
 	/* Line number */
-	appendJSONKeyValueFmt(&buf, "line_num", false, "%ld", log_line_number);
+	appendJSONKeyValueFmt(&buf, "line_num", false, "%ld", state->json_line_number);
 
 	/* PS display */
 	if (MyProcPort)

@@ -238,6 +238,10 @@ typedef struct PgBackendLogState
 	char		formatted_start_time[PG_BACKEND_FORMATTED_TS_LEN];
 	long		line_number;
 	int			line_pid;
+	long		csv_line_number;
+	int			csv_line_pid;
+	long		json_line_number;
+	int			json_line_pid;
 } PgBackendLogState;
 
 typedef struct PgBackendExprEvalOpLookup
@@ -2063,6 +2067,7 @@ typedef struct PgConnectionSocketIOState
 	bool		comm_busy;
 	bool		comm_reading_msg;
 	int			win32_noblock;
+	int			last_reported_send_errno;
 } PgConnectionSocketIOState;
 
 typedef struct PgConnectionProtocolState

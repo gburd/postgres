@@ -24,6 +24,7 @@
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
 #include "utils/backend_status.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/ps_status.h"
 
@@ -65,24 +66,20 @@ write_csvlog(ErrorData *edata)
 	StringInfoData buf;
 	bool		print_stmt = false;
 
-	/* static counter for line numbers */
-	static long log_line_number = 0;
-
-	/* has counter been reset in current process? */
-	static int	log_my_pid = 0;
+	PgBackendLogState *state = PgCurrentBackendLogState();
 
 	/*
 	 * This is one of the few places where we'd rather not inherit a static
 	 * variable's value from the postmaster.  But since we will, reset it when
 	 * MyProcPid changes.
 	 */
-	if (log_my_pid != MyProcPid)
+	if (state->csv_line_pid != MyProcPid)
 	{
-		log_line_number = 0;
-		log_my_pid = MyProcPid;
+		state->csv_line_number = 0;
+		state->csv_line_pid = MyProcPid;
 		reset_formatted_start_time();
 	}
-	log_line_number++;
+	state->csv_line_number++;
 
 	initStringInfo(&buf);
 
@@ -124,7 +121,7 @@ write_csvlog(ErrorData *edata)
 	appendStringInfoChar(&buf, ',');
 
 	/* Line number */
-	appendStringInfo(&buf, "%ld", log_line_number);
+	appendStringInfo(&buf, "%ld", state->csv_line_number);
 	appendStringInfoChar(&buf, ',');
 
 	/* PS display */

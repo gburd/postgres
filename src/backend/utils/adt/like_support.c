@@ -1412,8 +1412,11 @@ make_greater_string(const Const *str_const, FmgrInfo *ltproc, Oid collation)
 			/* If first time through, determine the suffix to use */
 			static PG_THREAD_LOCAL char suffixchar = 0;
 			static PG_THREAD_LOCAL Oid suffixcollation = 0;
+			static PG_THREAD_LOCAL Oid suffixdatabase = 0;
 
-			if (!suffixchar || suffixcollation != collation)
+			/* The default collation is not the same in every database. */
+			if (!suffixchar || suffixcollation != collation ||
+				suffixdatabase != MyDatabaseId)
 			{
 				char	   *best;
 
@@ -1426,6 +1429,7 @@ make_greater_string(const Const *str_const, FmgrInfo *ltproc, Oid collation)
 					best = "9";
 				suffixchar = *best;
 				suffixcollation = collation;
+				suffixdatabase = MyDatabaseId;
 			}
 
 			/* And build the string to compare to */

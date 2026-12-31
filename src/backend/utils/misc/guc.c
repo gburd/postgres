@@ -4374,7 +4374,7 @@ get_config_unit_name(int flags)
 			return "MB";
 		case GUC_UNIT_BLOCKS:
 			{
-				static char bbuf[8];
+				static PG_THREAD_LOCAL char bbuf[8];
 
 				/* initialize if first time through */
 				if (bbuf[0] == '\0')
@@ -4383,7 +4383,7 @@ get_config_unit_name(int flags)
 			}
 		case GUC_UNIT_XBLOCKS:
 			{
-				static char xbuf[8];
+				static PG_THREAD_LOCAL char xbuf[8];
 
 				/* initialize if first time through */
 				if (xbuf[0] == '\0')

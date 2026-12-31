@@ -1638,8 +1638,7 @@ internal_flush(PgConnectionSocketIOState *io)
 static pg_noinline int
 internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 {
-	static int	last_reported_send_errno = 0;
-
+	PgConnectionSocketIOState *io = CurrentPgConnectionSocketIORuntimeState;
 	const char *bufptr = buf + *start;
 	const char *bufend = buf + *end;
 
@@ -1673,9 +1672,9 @@ internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 			 * might write quite a bit of data before we get to a safe query
 			 * abort point.  So, suppress duplicate log messages.
 			 */
-			if (errno != last_reported_send_errno)
+			if (errno != io->last_reported_send_errno)
 			{
-				last_reported_send_errno = errno;
+				io->last_reported_send_errno = errno;
 				ereport(COMMERROR,
 						(errcode_for_socket_access(),
 						 errmsg("could not send data to client: %m")));
@@ -1693,7 +1692,8 @@ internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 			return EOF;
 		}
 
-		last_reported_send_errno = 0;	/* reset after any successful send */
+		/* reset after any successful send */
+		io->last_reported_send_errno = 0;
 		bufptr += r;
 		*start += r;
 	}
