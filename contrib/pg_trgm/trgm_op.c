@@ -20,13 +20,9 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_trgm",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
-
-/* GUC variables */
-double		similarity_threshold = 0.3f;
-double		word_similarity_threshold = 0.6f;
-double		strict_word_similarity_threshold = 0.5f;
 
 PG_FUNCTION_INFO_V1(set_limit);
 PG_FUNCTION_INFO_V1(show_limit);
@@ -47,6 +43,36 @@ PG_FUNCTION_INFO_V1(strict_word_similarity_dist_commutator_op);
 
 static int	CMPTRGM_CHOOSE(const void *a, const void *b);
 int			(*CMPTRGM) (const void *a, const void *b) = CMPTRGM_CHOOSE;
+
+#define PG_TRGM_SESSION_STATE_KEY "pg_trgm.session"
+
+PgTrgmSessionState *
+pg_trgm_session_state(void)
+{
+	PgTrgmSessionState *state;
+
+	state = (PgTrgmSessionState *)
+		PgSessionEnsureExtensionPrivateState(PG_TRGM_SESSION_STATE_KEY,
+											 sizeof(PgTrgmSessionState),
+											 NULL);
+	if (!state->initialized)
+	{
+		/*
+		 * Use the same float literals as the boot_val passed to
+		 * DefineCustomRealVariable() in _PG_init() (0.3f/0.6f/0.5f).  The
+		 * cassert-only check_GUC_init() asserts the C-variable's initial value
+		 * is bit-identical to the declared boot_val; (double) 0.3 differs from
+		 * (double) 0.3f, so a double literal here would trip that assert when
+		 * pg_trgm's GUCs are defined (e.g. CREATE EXTENSION pg_trgm).
+		 */
+		state->similarity_threshold_value = 0.3f;
+		state->word_similarity_threshold_value = 0.6f;
+		state->strict_word_similarity_threshold_value = 0.5f;
+		state->initialized = true;
+	}
+
+	return state;
+}
 
 /* Trigram with position */
 typedef struct

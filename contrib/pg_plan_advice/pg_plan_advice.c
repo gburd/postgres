@@ -24,29 +24,66 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "funcapi.h"
+#include "miscadmin.h"
+#include "optimizer/extendplan.h"
 #include "optimizer/planner.h"
 #include "storage/dsm_registry.h"
 #include "utils/guc.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_plan_advice",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
-/* GUC variables */
-char	   *pg_plan_advice_advice = NULL;
-bool		pg_plan_advice_always_store_advice_details = false;
-static bool pg_plan_advice_always_explain_supplied_advice = true;
-bool		pg_plan_advice_feedback_warnings = false;
-bool		pg_plan_advice_trace_mask = false;
+#define PG_PLAN_ADVICE_EXPLAIN_RUNTIME_STATE_KEY \
+	"pg_plan_advice.explain.runtime"
+
+typedef struct PgPlanAdviceExplainRuntimeState
+{
+	explain_per_plan_hook_type prev_explain_per_plan;
+	bool		hooks_installed;
+} PgPlanAdviceExplainRuntimeState;
+
+static PgPlanAdviceExplainRuntimeState *
+pg_plan_advice_explain_runtime_state(void)
+{
+	return (PgPlanAdviceExplainRuntimeState *)
+		PgRuntimeEnsureExtensionPrivateState(
+			PG_PLAN_ADVICE_EXPLAIN_RUNTIME_STATE_KEY,
+			sizeof(PgPlanAdviceExplainRuntimeState),
+			NULL);
+}
+
+PgPlanAdviceSessionState *
+pg_plan_advice_session_state(void)
+{
+	PgPlanAdviceSessionState *state;
+
+	state = (PgPlanAdviceSessionState *)
+		PgSessionEnsureExtensionPrivateState(PG_PLAN_ADVICE_SESSION_STATE_KEY,
+											 sizeof(PgPlanAdviceSessionState),
+											 NULL);
+	if (!state->initialized)
+	{
+		state->always_explain_supplied_advice = true;
+		state->es_extension_id = -1;
+		state->planner_extension_id = -1;
+		state->initialized = true;
+	}
+
+	return state;
+}
+
+#define pgpa_memory_context (*PgCurrentPgPlanAdviceContextRef())
+#define advisor_hook_list (*PgCurrentPgPlanAdviceAdvisorHookListRef())
 
 /* Saved hook value */
-static explain_per_plan_hook_type prev_explain_per_plan = NULL;
-
-/* Other file-level globals */
-static int	es_extension_id;
-static MemoryContext pgpa_memory_context = NULL;
-static List *advisor_hook_list = NIL;
+#define prev_explain_per_plan \
+	(pg_plan_advice_explain_runtime_state()->prev_explain_per_plan)
+/* GetExplainExtensionId()'s registry is per session, and so is its ID. */
+#define session_es_extension_id \
+	(pg_plan_advice_session_state()->es_extension_id)
 
 static void pg_plan_advice_explain_option_handler(ExplainState *es,
 												  DefElem *opt,
@@ -60,6 +97,37 @@ static void pg_plan_advice_explain_per_plan_hook(PlannedStmt *plannedstmt,
 static bool pg_plan_advice_advice_check_hook(char **newval, void **extra,
 											 GucSource source);
 static DefElem *find_defelem_by_defname(List *deflist, char *defname);
+
+/* Per-session value cells of the session-scoped GUCs. */
+static char **
+pgpa_advice_ref(void)
+{
+	return &pg_plan_advice_session_state()->advice;
+}
+
+static bool *
+pgpa_always_explain_supplied_advice_ref(void)
+{
+	return &pg_plan_advice_session_state()->always_explain_supplied_advice;
+}
+
+static bool *
+pgpa_always_store_advice_details_ref(void)
+{
+	return &pg_plan_advice_session_state()->always_store_advice_details;
+}
+
+static bool *
+pgpa_feedback_warnings_ref(void)
+{
+	return &pg_plan_advice_session_state()->feedback_warnings;
+}
+
+static bool *
+pgpa_trace_mask_ref(void)
+{
+	return &pg_plan_advice_session_state()->trace_mask;
+}
 
 /*
  * Initialize this module.
@@ -124,18 +192,45 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("pg_plan_advice");
 
-	/* Get an ID that we can use to cache data in an ExplainState. */
-	es_extension_id = GetExplainExtensionId("pg_plan_advice");
+	/*
+	 * When preloaded, point each threaded session's GUCs at its own cells.
+	 * The accessors can be registered only during preload, and in process
+	 * mode they are no-ops.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+	{
+		RegisterCustomGUCSessionAccessorString("pg_plan_advice.advice",
+											   pgpa_advice_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.always_explain_supplied_advice",
+										 pgpa_always_explain_supplied_advice_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.always_store_advice_details",
+										 pgpa_always_store_advice_details_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.feedback_warnings",
+										 pgpa_feedback_warnings_ref);
+		RegisterCustomGUCSessionAccessor("pg_plan_advice.trace_mask",
+										 pgpa_trace_mask_ref);
+	}
+
+	/* Get IDs that we can use to cache data in ExplainState and planner nodes. */
+	session_es_extension_id = GetExplainExtensionId("pg_plan_advice");
+	pg_plan_advice_session_state()->planner_extension_id =
+		GetPlannerExtensionId("pg_plan_advice");
 
 	/* Register the new EXPLAIN options implemented by this module. */
 	RegisterExtensionExplainOption("plan_advice",
 								   pg_plan_advice_explain_option_handler,
 								   GUCCheckBooleanExplainOption);
 
-	/* Install hooks */
+	/*
+	 * Install hooks.  The hooks are process-wide, and a threaded runtime runs
+	 * _PG_init() again in every session, so install them only once.
+	 */
+	if (pg_plan_advice_explain_runtime_state()->hooks_installed)
+		return;
 	pgpa_planner_install_hooks();
 	prev_explain_per_plan = explain_per_plan_hook;
 	explain_per_plan_hook = pg_plan_advice_explain_per_plan_hook;
+	pg_plan_advice_explain_runtime_state()->hooks_installed = true;
 }
 
 /*
@@ -145,12 +240,20 @@ _PG_init(void)
 MemoryContext
 pg_plan_advice_get_mcxt(void)
 {
-	if (pgpa_memory_context == NULL)
-		pgpa_memory_context = AllocSetContextCreate(TopMemoryContext,
-													"pg_plan_advice",
-													ALLOCSET_DEFAULT_SIZES);
+	MemoryContext *context = PgCurrentPgPlanAdviceContextRef();
 
-	return pgpa_memory_context;
+	/*
+	 * The context holds the advisor hook list, which every threaded session
+	 * shares, so it must outlive the session that happens to create it.  Make
+	 * it a child of the runtime's extension context rather than of the
+	 * calling backend's TopMemoryContext.
+	 */
+	if (*context == NULL)
+		*context = AllocSetContextCreate(PgCurrentRuntimeExtensionModuleMemoryContext(),
+										 "pg_plan_advice",
+										 ALLOCSET_DEFAULT_SIZES);
+
+	return *context;
 }
 
 /*
@@ -159,10 +262,16 @@ pg_plan_advice_get_mcxt(void)
 bool
 pg_plan_advice_should_explain(ExplainState *es)
 {
+	PgPlanAdviceSessionState *state;
 	bool	   *plan_advice = NULL;
 
-	if (es != NULL)
-		plan_advice = GetExplainExtensionState(es, es_extension_id);
+	/*
+	 * The hooks that call this are process-wide, so they also run in sessions
+	 * that never ran our _PG_init() and so have no ID of their own.
+	 */
+	state = PgSessionGetExtensionPrivateState(PG_PLAN_ADVICE_SESSION_STATE_KEY);
+	if (es != NULL && state != NULL && state->es_extension_id >= 0)
+		plan_advice = GetExplainExtensionState(es, state->es_extension_id);
 	return plan_advice != NULL && *plan_advice;
 }
 
@@ -208,6 +317,14 @@ void
 pg_plan_advice_add_advisor(pg_plan_advice_advisor_hook hook)
 {
 	MemoryContext oldcontext;
+
+	/*
+	 * A module that is not preloaded has its _PG_init() run again in each
+	 * threaded session that loads it, while every session shares this list.
+	 * Add each advisor only once.
+	 */
+	if (list_member_ptr(advisor_hook_list, hook))
+		return;
 
 	oldcontext = MemoryContextSwitchTo(pg_plan_advice_get_mcxt());
 	advisor_hook_list = lappend(advisor_hook_list, hook);
@@ -262,12 +379,12 @@ pg_plan_advice_explain_option_handler(ExplainState *es, DefElem *opt,
 {
 	bool	   *plan_advice;
 
-	plan_advice = GetExplainExtensionState(es, es_extension_id);
+	plan_advice = GetExplainExtensionState(es, session_es_extension_id);
 
 	if (plan_advice == NULL)
 	{
 		plan_advice = palloc0_object(bool);
-		SetExplainExtensionState(es, es_extension_id, plan_advice);
+		SetExplainExtensionState(es, session_es_extension_id, plan_advice);
 	}
 
 	*plan_advice = defGetBoolean(opt);
@@ -358,6 +475,10 @@ pg_plan_advice_explain_per_plan_hook(PlannedStmt *plannedstmt,
 	if (prev_explain_per_plan)
 		prev_explain_per_plan(plannedstmt, into, es, queryString, params,
 							  queryEnv);
+
+	/* The hook is process-wide; do nothing where the module isn't loaded. */
+	if (PgSessionGetExtensionPrivateState(PG_PLAN_ADVICE_SESSION_STATE_KEY) == NULL)
+		return;
 
 	/* Should an advice string be part of the EXPLAIN output? */
 	should_explain = pg_plan_advice_should_explain(es);

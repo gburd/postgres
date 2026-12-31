@@ -18,12 +18,14 @@
 #include "fmgr.h"
 #include "parser/parsetree.h"
 #include "storage/lock.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_overexplain",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
 typedef struct
@@ -59,9 +61,64 @@ static void overexplain_bitmapset_list(const char *qlabel, List *bms_list,
 static void overexplain_intlist(const char *qlabel, List *list,
 								ExplainState *es);
 
-static int	es_extension_id;
-static explain_per_node_hook_type prev_explain_per_node_hook;
-static explain_per_plan_hook_type prev_explain_per_plan_hook;
+#define PG_OVEREXPLAIN_RUNTIME_STATE_KEY "pg_overexplain.runtime"
+#define PG_OVEREXPLAIN_SESSION_STATE_KEY "pg_overexplain.session"
+
+typedef struct PgOverexplainRuntimeState
+{
+	explain_per_node_hook_type prev_explain_per_node_hook;
+	explain_per_plan_hook_type prev_explain_per_plan_hook;
+	bool		hooks_installed;
+} PgOverexplainRuntimeState;
+
+static PgOverexplainRuntimeState *
+overexplain_runtime_state(void)
+{
+	return (PgOverexplainRuntimeState *)
+		PgRuntimeEnsureExtensionPrivateState(PG_OVEREXPLAIN_RUNTIME_STATE_KEY,
+											 sizeof(PgOverexplainRuntimeState),
+											 NULL);
+}
+
+/*
+ * The ID GetExplainExtensionId() hands out indexes a per-session registry,
+ * so it is session state.
+ */
+typedef struct PgOverexplainSessionState
+{
+	int			es_extension_id;
+} PgOverexplainSessionState;
+
+static PgOverexplainSessionState *
+overexplain_session_state(void)
+{
+	return (PgOverexplainSessionState *)
+		PgSessionEnsureExtensionPrivateState(PG_OVEREXPLAIN_SESSION_STATE_KEY,
+											 sizeof(PgOverexplainSessionState),
+											 NULL);
+}
+
+/*
+ * The hooks are process-wide, so they also run in sessions that never loaded
+ * this module and so have no ID of their own.  Those sessions have no options
+ * of ours to report.
+ */
+static overexplain_options *
+overexplain_get_options(ExplainState *es)
+{
+	PgOverexplainSessionState *state;
+
+	state = PgSessionGetExtensionPrivateState(PG_OVEREXPLAIN_SESSION_STATE_KEY);
+	if (state == NULL)
+		return NULL;
+	return GetExplainExtensionState(es, state->es_extension_id);
+}
+
+#define session_es_extension_id (overexplain_session_state()->es_extension_id)
+#define prev_explain_per_node_hook \
+	(overexplain_runtime_state()->prev_explain_per_node_hook)
+#define prev_explain_per_plan_hook \
+	(overexplain_runtime_state()->prev_explain_per_plan_hook)
 
 /*
  * Initialization we do when this module is loaded.
@@ -70,7 +127,7 @@ void
 _PG_init(void)
 {
 	/* Get an ID that we can use to cache data in an ExplainState. */
-	es_extension_id = GetExplainExtensionId("pg_overexplain");
+	session_es_extension_id = GetExplainExtensionId("pg_overexplain");
 
 	/* Register the new EXPLAIN options implemented by this module. */
 	RegisterExtensionExplainOption("debug", overexplain_debug_handler,
@@ -79,11 +136,18 @@ _PG_init(void)
 								   overexplain_range_table_handler,
 								   GUCCheckBooleanExplainOption);
 
-	/* Use the per-node and per-plan hooks to make our options do something. */
+	/*
+	 * Use the per-node and per-plan hooks to make our options do something.
+	 * The hooks are process-wide, and a threaded runtime runs _PG_init()
+	 * again in every session, so install them only once.
+	 */
+	if (overexplain_runtime_state()->hooks_installed)
+		return;
 	prev_explain_per_node_hook = explain_per_node_hook;
 	explain_per_node_hook = overexplain_per_node_hook;
 	prev_explain_per_plan_hook = explain_per_plan_hook;
 	explain_per_plan_hook = overexplain_per_plan_hook;
+	overexplain_runtime_state()->hooks_installed = true;
 }
 
 /*
@@ -95,12 +159,12 @@ overexplain_ensure_options(ExplainState *es)
 {
 	overexplain_options *options;
 
-	options = GetExplainExtensionState(es, es_extension_id);
+	options = GetExplainExtensionState(es, session_es_extension_id);
 
 	if (options == NULL)
 	{
 		options = palloc0_object(overexplain_options);
-		SetExplainExtensionState(es, es_extension_id, options);
+		SetExplainExtensionState(es, session_es_extension_id, options);
 	}
 
 	return options;
@@ -146,7 +210,7 @@ overexplain_per_node_hook(PlanState *planstate, List *ancestors,
 		(*prev_explain_per_node_hook) (planstate, ancestors, relationship,
 									   plan_name, es);
 
-	options = GetExplainExtensionState(es, es_extension_id);
+	options = overexplain_get_options(es);
 	if (options == NULL)
 		return;
 
@@ -341,7 +405,7 @@ overexplain_per_plan_hook(PlannedStmt *plannedstmt,
 		(*prev_explain_per_plan_hook) (plannedstmt, into, es, queryString,
 									   params, queryEnv);
 
-	options = GetExplainExtensionState(es, es_extension_id);
+	options = overexplain_get_options(es);
 	if (options == NULL)
 		return;
 

@@ -93,17 +93,68 @@ typedef struct pgpa_baserel_state
 	bool		discard_partial_paths;
 } pgpa_baserel_state;
 
-/* Saved hook values */
-static build_simple_rel_hook_type prev_build_simple_rel = NULL;
-static set_rel_pathlist_hook_type prev_set_rel_pathlist = NULL;
-static join_path_setup_hook_type prev_join_path_setup = NULL;
-static joinrel_setup_hook_type prev_joinrel_setup = NULL;
-static planner_setup_hook_type prev_planner_setup = NULL;
-static planner_shutdown_hook_type prev_planner_shutdown = NULL;
+#define PG_PLAN_ADVICE_PLANNER_RUNTIME_STATE_KEY \
+	"pg_plan_advice.planner.runtime"
 
-/* Other global variables */
-int			pgpa_planner_generate_advice = 0;
-static int	planner_extension_id = -1;
+typedef struct PgPlanAdvicePlannerRuntimeState
+{
+	bool		initialized;
+	build_simple_rel_hook_type prev_build_simple_rel;
+	set_rel_pathlist_hook_type prev_set_rel_pathlist;
+	join_path_setup_hook_type prev_join_path_setup;
+	joinrel_setup_hook_type prev_joinrel_setup;
+	planner_setup_hook_type prev_planner_setup;
+	planner_shutdown_hook_type prev_planner_shutdown;
+} PgPlanAdvicePlannerRuntimeState;
+
+static PgPlanAdvicePlannerRuntimeState *
+pgpa_planner_runtime_state(void)
+{
+	PgPlanAdvicePlannerRuntimeState *state;
+
+	state = (PgPlanAdvicePlannerRuntimeState *)
+		PgRuntimeEnsureExtensionPrivateState(
+			PG_PLAN_ADVICE_PLANNER_RUNTIME_STATE_KEY,
+			sizeof(PgPlanAdvicePlannerRuntimeState),
+			NULL);
+	if (!state->initialized)
+		state->initialized = true;
+
+	return state;
+}
+
+/* Saved hook values */
+#define prev_build_simple_rel \
+	(pgpa_planner_runtime_state()->prev_build_simple_rel)
+#define prev_set_rel_pathlist \
+	(pgpa_planner_runtime_state()->prev_set_rel_pathlist)
+#define prev_join_path_setup \
+	(pgpa_planner_runtime_state()->prev_join_path_setup)
+#define prev_joinrel_setup \
+	(pgpa_planner_runtime_state()->prev_joinrel_setup)
+#define prev_planner_setup \
+	(pgpa_planner_runtime_state()->prev_planner_setup)
+#define prev_planner_shutdown \
+	(pgpa_planner_runtime_state()->prev_planner_shutdown)
+/*
+ * GetPlannerExtensionId()'s registry is per session, and so is its ID.
+ */
+#define session_planner_extension_id \
+	(pg_plan_advice_session_state()->planner_extension_id)
+
+/*
+ * The hooks are process-wide, so they also run in sessions that never loaded
+ * this module.  Such a session has no ID of its own, and its hooks just pass
+ * the call on.
+ */
+static bool
+pgpa_planner_active(void)
+{
+	PgPlanAdviceSessionState *state;
+
+	state = PgSessionGetExtensionPrivateState(PG_PLAN_ADVICE_SESSION_STATE_KEY);
+	return state != NULL && state->planner_extension_id >= 0;
+}
 
 /* Function prototypes. */
 static void pgpa_planner_setup(PlannerGlobal *glob, Query *parse,
@@ -193,7 +244,6 @@ static const char *pgpa_jointype_to_cstring(JoinType jointype);
 void
 pgpa_planner_install_hooks(void)
 {
-	planner_extension_id = GetPlannerExtensionId("pg_plan_advice");
 	prev_planner_setup = planner_setup_hook;
 	planner_setup_hook = pgpa_planner_setup;
 	prev_planner_shutdown = planner_shutdown_hook;
@@ -222,6 +272,14 @@ pgpa_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 	bool		generate_advice_feedback = false;
 	bool		generate_advice_string = false;
 	bool		needs_pps = false;
+
+	if (!pgpa_planner_active())
+	{
+		if (prev_planner_setup)
+			(*prev_planner_setup) (glob, parse, query_string, cursorOptions,
+								   tuple_fraction, es);
+		return;
+	}
 
 	/*
 	 * Decide whether we need to generate an advice string. We must do this if
@@ -299,7 +357,7 @@ pgpa_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		pps->generate_advice_feedback = generate_advice_feedback;
 		pps->generate_advice_string = generate_advice_string;
 		pps->trove = trove;
-		SetPlannerGlobalExtensionState(glob, planner_extension_id, pps);
+		SetPlannerGlobalExtensionState(glob, session_planner_extension_id, pps);
 	}
 
 	/* Pass call to previous hook. */
@@ -323,8 +381,15 @@ pgpa_planner_shutdown(PlannerGlobal *glob, Query *parse,
 	List	   *pgpa_items = NIL;
 	pgpa_identifier *rt_identifiers = NULL;
 
+	if (!pgpa_planner_active())
+	{
+		if (prev_planner_shutdown)
+			(*prev_planner_shutdown) (glob, parse, query_string, pstmt);
+		return;
+	}
+
 	/* Fetch our private state, set up by pgpa_planner_setup(). */
-	pps = GetPlannerGlobalExtensionState(glob, planner_extension_id);
+	pps = GetPlannerGlobalExtensionState(glob, session_planner_extension_id);
 	if (pps != NULL)
 	{
 		/* Set up some local variables. */
@@ -421,8 +486,15 @@ pgpa_build_simple_rel(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 	pgpa_planner_state *pps;
 	pgpa_planner_info *proot = NULL;
 
+	if (!pgpa_planner_active())
+	{
+		if (prev_build_simple_rel)
+			(*prev_build_simple_rel) (root, rel, rte);
+		return;
+	}
+
 	/* Fetch our private state, set up by pgpa_planner_setup(). */
-	pps = GetPlannerGlobalExtensionState(root->glob, planner_extension_id);
+	pps = GetPlannerGlobalExtensionState(root->glob, session_planner_extension_id);
 
 	/*
 	 * Look up the pgpa_planner_info for this subquery, and make sure we've
@@ -494,12 +566,15 @@ pgpa_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	if (prev_set_rel_pathlist)
 		(*prev_set_rel_pathlist) (root, rel, rti, rte);
 
+	if (!pgpa_planner_active())
+		return;
+
 	/*
 	 * Discard any partial paths, if we were asked to do so. We do this after
 	 * calling any previous hook, so that we can discard whatever paths it may
 	 * have added in addition to whatever came from the core code.
 	 */
-	pbs = GetRelOptInfoExtensionState(rel, planner_extension_id);
+	pbs = GetRelOptInfoExtensionState(rel, session_planner_extension_id);
 	if (pbs != NULL && pbs->discard_partial_paths)
 		rel->partial_pathlist = NIL;
 }
@@ -520,6 +595,14 @@ pgpa_joinrel_setup(PlannerInfo *root, RelOptInfo *joinrel,
 	pgpa_join_state *pjs;
 
 	Assert(bms_membership(joinrel->relids) == BMS_MULTIPLE);
+
+	if (!pgpa_planner_active())
+	{
+		if (prev_joinrel_setup)
+			(*prev_joinrel_setup) (root, joinrel, outerrel, innerrel,
+								   sjinfo, restrictlist);
+		return;
+	}
 
 	/* Get our private state information for this join. */
 	pjs = pgpa_get_join_state(root, joinrel, outerrel, innerrel);
@@ -571,6 +654,14 @@ pgpa_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 
 	Assert(bms_membership(joinrel->relids) == BMS_MULTIPLE);
 
+	if (!pgpa_planner_active())
+	{
+		if (prev_join_path_setup)
+			(*prev_join_path_setup) (root, joinrel, outerrel, innerrel,
+									 jointype, extra);
+		return;
+	}
+
 	/*
 	 * If we're considering implementing a semijoin by making one side unique,
 	 * make a note of it in the pgpa_planner_state.
@@ -581,7 +672,7 @@ pgpa_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 		RelOptInfo *uniquerel;
 
 		uniquerel = jointype == JOIN_UNIQUE_OUTER ? outerrel : innerrel;
-		pps = GetPlannerGlobalExtensionState(root->glob, planner_extension_id);
+		pps = GetPlannerGlobalExtensionState(root->glob, session_planner_extension_id);
 		if (pps != NULL &&
 			(pps->generate_advice_string || pps->generate_advice_feedback))
 		{
@@ -671,7 +762,7 @@ pgpa_get_join_state(PlannerInfo *root, RelOptInfo *joinrel,
 	bool		new_pjs = false;
 
 	/* Fetch our private state, set up by pgpa_planner_setup(). */
-	pps = GetPlannerGlobalExtensionState(root->glob, planner_extension_id);
+	pps = GetPlannerGlobalExtensionState(root->glob, session_planner_extension_id);
 	if (pps == NULL || pps->trove == NULL)
 	{
 		/* No advice applies to this query, hence none to this joinrel. */
@@ -685,7 +776,7 @@ pgpa_get_join_state(PlannerInfo *root, RelOptInfo *joinrel,
 	 * we can simply use it, and (b) if they have changed, we need to rejigger
 	 * the array of identifiers but can still skip the trove lookup.
 	 */
-	pjs = GetRelOptInfoExtensionState(joinrel, planner_extension_id);
+	pjs = GetRelOptInfoExtensionState(joinrel, session_planner_extension_id);
 	if (pjs != NULL)
 	{
 		if (pjs->join_indexes == NULL && pjs->rel_indexes == NULL)
@@ -760,7 +851,7 @@ pgpa_get_join_state(PlannerInfo *root, RelOptInfo *joinrel,
 		pjs->rel_indexes = tresult.indexes;
 
 		/* Now that the new pgpa_join_state is fully valid, save a pointer. */
-		SetRelOptInfoExtensionState(joinrel, planner_extension_id, pjs);
+		SetRelOptInfoExtensionState(joinrel, session_planner_extension_id, pjs);
 
 		/*
 		 * If there was no relevant advice found, just return NULL. This
@@ -1979,7 +2070,7 @@ pgpa_planner_apply_scan_advice(RelOptInfo *rel,
 			 */
 			pbs = palloc_object(pgpa_baserel_state);
 			pbs->discard_partial_paths = true;
-			SetRelOptInfoExtensionState(rel, planner_extension_id, pbs);
+			SetRelOptInfoExtensionState(rel, session_planner_extension_id, pbs);
 		}
 	}
 

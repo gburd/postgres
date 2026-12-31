@@ -19,46 +19,20 @@
 #include "pg_stash_advice.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm_registry.h"
+#include "storage/ipc.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_stash_advice",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
-/* Shared memory hash table parameters */
-static dshash_parameters pgsa_stash_dshash_parameters = {
-	NAMEDATALEN,
-	sizeof(pgsa_stash),
-	dshash_strcmp,
-	dshash_strhash,
-	dshash_strcpy,
-	LWTRANCHE_INVALID			/* gets set at runtime */
-};
-
-static dshash_parameters pgsa_entry_dshash_parameters = {
-	sizeof(pgsa_entry_key),
-	sizeof(pgsa_entry),
-	dshash_memcmp,
-	dshash_memhash,
-	dshash_memcpy,
-	LWTRANCHE_INVALID			/* gets set at runtime */
-};
-
-/* GUC variables */
-static char *pg_stash_advice_stash_name = "";
-bool		pg_stash_advice_persist = true;
-int			pg_stash_advice_persist_interval = 30;
-
-/* Shared memory pointers */
-pgsa_shared_state *pgsa_state;
-dsa_area   *pgsa_dsa_area;
-dshash_table *pgsa_stash_dshash;
-dshash_table *pgsa_entry_dshash;
-
-/* Other global variables */
-static MemoryContext pg_stash_advice_mcxt;
+/* Backend-local memory context. */
+#define pg_stash_advice_mcxt \
+	(pg_stash_advice_backend_state()->context)
 
 /* Function prototypes */
 static char *pgsa_advisor(PlannerGlobal *glob,
@@ -66,6 +40,7 @@ static char *pgsa_advisor(PlannerGlobal *glob,
 						  const char *query_string,
 						  int cursorOptions,
 						  ExplainState *es);
+static void pg_stash_advice_backend_state_cleanup(void *arg);
 static bool pgsa_check_stash_name_guc(char **newval, void **extra,
 									  GucSource source);
 static void pgsa_init_shared_state(void *ptr, void *arg);
@@ -81,6 +56,45 @@ static bool pgsa_is_identifier(char *str);
 #define SH_SCOPE extern
 #define SH_DEFINE
 #include "lib/simplehash.h"
+
+PgStashAdviceBackendState *
+pg_stash_advice_backend_state(void)
+{
+	return (PgStashAdviceBackendState *)
+		PgBackendEnsureExtensionPrivateState(PG_STASH_ADVICE_BACKEND_STATE_KEY,
+											 sizeof(PgStashAdviceBackendState),
+											 pg_stash_advice_backend_state_cleanup);
+}
+
+static void
+pg_stash_advice_backend_state_cleanup(void *arg)
+{
+	PgStashAdviceBackendState *state = (PgStashAdviceBackendState *) arg;
+
+	/*
+	 * At backend exit, dsm_backend_shutdown() has already detached every DSM
+	 * segment, the area and the tables included, so detach them only when a
+	 * live threaded session is being reset.
+	 */
+	if (!PgBackendExitInProgress())
+	{
+		if (state->entry_dshash != NULL)
+			dshash_detach(state->entry_dshash);
+		if (state->stash_dshash != NULL)
+			dshash_detach(state->stash_dshash);
+		if (state->dsa_area != NULL)
+			dsa_detach(state->dsa_area);
+	}
+	if (state->context != NULL)
+		MemoryContextDelete(state->context);
+}
+
+/* Per-session value cell of pg_stash_advice.stash_name. */
+static char **
+pgsa_stash_name_ref(void)
+{
+	return &pg_stash_advice_session_state()->stash_name;
+}
 
 /*
  * Initialize this module.
@@ -134,6 +148,14 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("pg_stash_advice");
 
+	/*
+	 * Tell guc.c where each session keeps its own stash_name.  That is
+	 * possible only while preloading.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+		RegisterCustomGUCSessionAccessorString("pg_stash_advice.stash_name",
+											   pgsa_stash_name_ref);
+
 	/* Start the background worker for persistence, if enabled. */
 	if (pg_stash_advice_persist)
 		pgsa_start_worker();
@@ -157,12 +179,17 @@ pgsa_advisor(PlannerGlobal *glob, Query *parse,
 	pgsa_entry_key key;
 	pgsa_entry *entry;
 	char	   *advice_string;
+	char	   *stash_name;
 	uint64		stash_id;
 
 	/*
-	 * Exit quickly if the stash name is empty or there's no query ID.
+	 * Exit quickly if the stash name is empty or there's no query ID.  The
+	 * stash name is NULL in a threaded session that has not loaded this
+	 * module: every session shares pg_plan_advice's advisor list, so this
+	 * hook also runs where _PG_init() has not yet defined the GUC.
 	 */
-	if (pg_stash_advice_stash_name[0] == '\0' || parse->queryId == 0)
+	stash_name = pg_stash_advice_stash_name;
+	if (stash_name == NULL || stash_name[0] == '\0' || parse->queryId == 0)
 		return NULL;
 
 	/* Attach to dynamic shared memory if not already done. */
@@ -225,15 +252,31 @@ pgsa_attach(void)
 {
 	bool		found;
 	MemoryContext oldcontext;
+	dshash_parameters pgsa_stash_dshash_parameters = {
+		NAMEDATALEN,
+		sizeof(pgsa_stash),
+		dshash_strcmp,
+		dshash_strhash,
+		dshash_strcpy,
+		LWTRANCHE_INVALID		/* gets set at runtime */
+	};
+	dshash_parameters pgsa_entry_dshash_parameters = {
+		sizeof(pgsa_entry_key),
+		sizeof(pgsa_entry),
+		dshash_memcmp,
+		dshash_memhash,
+		dshash_memcpy,
+		LWTRANCHE_INVALID		/* gets set at runtime */
+	};
 
 	/*
 	 * Create a memory context to make sure that any control structures
 	 * allocated in local memory are sufficiently persistent.
 	 */
-	if (pg_stash_advice_mcxt == NULL)
-		pg_stash_advice_mcxt = AllocSetContextCreate(TopMemoryContext,
-													 "pg_stash_advice",
-													 ALLOCSET_DEFAULT_SIZES);
+	pg_stash_advice_mcxt =
+		PgRuntimeGetOwnedMemoryContextWithSizes(&pg_stash_advice_mcxt,
+												"pg_stash_advice",
+												ALLOCSET_DEFAULT_SIZES);
 	oldcontext = MemoryContextSwitchTo(pg_stash_advice_mcxt);
 
 	/* Attach to the fixed-size state object if not already done. */
@@ -734,6 +777,7 @@ pgsa_start_worker(void)
 	pid_t		pid;
 
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	worker.bgw_backend_model = BgWorkerBackendThreadSafe;
 	worker.bgw_start_time = BgWorkerStart_ConsistentState;
 	worker.bgw_restart_time = BGW_DEFAULT_RESTART_INTERVAL;
 	strcpy(worker.bgw_library_name, "pg_stash_advice");
@@ -761,7 +805,7 @@ pgsa_start_worker(void)
 	 * complete. (If we do happen to be in single-user mode, this will error
 	 * out, which is fine.)
 	 */
-	worker.bgw_notify_pid = MyProcPid;
+	worker.bgw_notify_pid = PgCurrentBackendSignalPid();
 	if (!RegisterDynamicBackgroundWorker(&worker, &handle))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
