@@ -226,7 +226,7 @@ extern void *PgCurrentBackendInterruptMaskRef(void);
  */
 #ifndef FRONTEND
 extern PGDLLIMPORT pg_atomic_uint32 xtc_pg_tick;
-extern PGDLLIMPORT PG_THREAD_LOCAL uint32 xtc_pg_tick_seen;
+extern PGDLLIMPORT PG_THREAD_LOCAL uint32 xtc_pg_tick_seen pg_attribute_server_tls;
 #endif
 extern bool xtc_pg_yield_if_due(void);
 

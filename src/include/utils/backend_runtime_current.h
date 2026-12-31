@@ -157,7 +157,7 @@ extern PG_THREAD_LOCAL PgRuntimeCurrentBridge
 extern PGDLLEXPORT PgRuntimeCurrentBridge *PgRuntimeCurrentBridgeRef(void);
 #else
 extern PGDLLIMPORT PG_THREAD_LOCAL PgRuntimeCurrentBridge
-			PgRuntimeCurrentBridgeState;
+			PgRuntimeCurrentBridgeState pg_attribute_server_tls;
 #endif
 
 #define PG_RUNTIME_CURRENT_ROOT_REF(name, type, field) \

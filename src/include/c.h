@@ -477,6 +477,25 @@ extern "C++"
 #endif
 
 /*
+ * Put this after the declaration of a thread-local variable that the server
+ * defines and that is used too often for the default access model, which has
+ * to allow for a variable in a library loaded at run time and so calls a
+ * function in each place that uses the variable.  A variable of the server
+ * itself is at a fixed offset from the thread pointer.  The server's own code
+ * can use the offset as a constant, and a loadable module reads it from its
+ * GOT.
+ */
+#if defined(__ELF__) && defined(__GNUC__)
+#ifdef BUILDING_DLL
+#define pg_attribute_server_tls __attribute__((tls_model("local-exec")))
+#else
+#define pg_attribute_server_tls __attribute__((tls_model("initial-exec")))
+#endif
+#else
+#define pg_attribute_server_tls
+#endif
+
+/*
  * For now, just define pg_attribute_cold and pg_attribute_hot to be empty
  * macros on minGW 8.1.  There appears to be a compiler bug that results in
  * compilation failure.  At this time, we still have at least one buildfarm
