@@ -87,8 +87,14 @@ extern size_t pg_strftime(char *s, size_t maxsize, const char *format,
 
 /* these functions and variables are in pgtz.c */
 
-extern PGDLLIMPORT pg_tz *session_timezone;
-extern PGDLLIMPORT pg_tz *log_timezone;
+#ifndef PgCurrentSessionTimeZoneRef
+extern pg_tz **PgCurrentSessionTimeZoneRef(void);
+#endif
+#ifndef PgCurrentLogTimeZoneRef
+extern pg_tz **PgCurrentLogTimeZoneRef(void);
+#endif
+#define session_timezone (*PgCurrentSessionTimeZoneRef())
+#define log_timezone (*PgCurrentLogTimeZoneRef())
 
 extern void pg_timezone_initialize(void);
 extern pg_tz *pg_tzset(const char *tzname);
@@ -97,12 +103,5 @@ extern pg_tz *pg_tzset_offset(long gmtoffset);
 extern pg_tzenum *pg_tzenumerate_start(void);
 extern pg_tz *pg_tzenumerate_next(pg_tzenum *dir);
 extern void pg_tzenumerate_end(pg_tzenum *dir);
-
-#ifndef PgCurrentSessionTimeZoneRef
-extern pg_tz **PgCurrentSessionTimeZoneRef(void);
-#endif
-#ifndef PgCurrentLogTimeZoneRef
-extern pg_tz **PgCurrentLogTimeZoneRef(void);
-#endif
 
 #endif							/* _PGTIME_H */
