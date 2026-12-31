@@ -123,6 +123,7 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 {
 	IpcMemoryId shmid;
 	void	   *requestedAddress = NULL;
+	bool		address_is_default = false;
 	void	   *memAddress;
 
 	/*
@@ -149,6 +150,13 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 			 * ASLR on the current macOS release.
 			 */
 			requestedAddress = (void *) 0x80000000000;
+#elif SIZEOF_VOID_P == 8
+			/*
+			 * On other systems, this is far from where executables, libraries,
+			 * and the heap go, so that it is free in an exec'd child too.
+			 */
+			requestedAddress = (void *) 0x200000000000;
+			address_is_default = true;
 #endif
 		}
 	}
@@ -254,6 +262,10 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 
 	/* OK, should be able to attach to the segment */
 	memAddress = shmat(shmid, requestedAddress, PG_SHMAT_FLAGS);
+
+	/* The address space can be too small for our choice of address. */
+	if (memAddress == (void *) -1 && address_is_default)
+		memAddress = shmat(shmid, NULL, PG_SHMAT_FLAGS);
 
 	if (memAddress == (void *) -1)
 		elog(FATAL, "shmat(id=%d, addr=%p, flags=0x%x) failed: %m",
