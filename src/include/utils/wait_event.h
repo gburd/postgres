@@ -20,7 +20,14 @@ static inline void pgstat_report_wait_end(void);
 extern void pgstat_set_wait_event_storage(uint32 *wait_event_info);
 extern void pgstat_reset_wait_event_storage(void);
 
+#ifdef S_LOCK_TEST
 extern PGDLLIMPORT uint32 *my_wait_event_info;
+#else
+#ifndef PgCurrentMyWaitEventInfoRef
+extern uint32 **PgCurrentMyWaitEventInfoRef(void);
+#endif
+#define my_wait_event_info (*PgCurrentMyWaitEventInfoRef())
+#endif
 
 
 /*

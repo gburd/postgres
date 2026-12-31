@@ -63,4 +63,8 @@ extern List *raw_parser(const char *str, RawParseMode mode);
 extern List *SystemFuncName(char *name);
 extern TypeName *SystemTypeName(char *name);
 
+#ifndef PgCurrentBackslashQuoteRef
+extern int *(PgCurrentBackslashQuoteRef)(void);
+#endif
+
 #endif							/* PARSER_H */

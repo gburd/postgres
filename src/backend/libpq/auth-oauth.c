@@ -28,6 +28,7 @@
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
+#include "utils/backend_runtime.h"
 #include "utils/json.h"
 #include "utils/varlena.h"
 
@@ -43,12 +44,34 @@ static void load_validator_library(const char *libname);
 static void shutdown_validator_library(void *arg);
 static bool check_validator_hba_options(Port *port, const char **logdetail);
 
-static ValidatorModuleState *validator_module_state;
-static const OAuthValidatorCallbacks *ValidatorCallbacks;
+/*
+ * The validator a connection authenticates with, and its state.  Threaded
+ * backends authenticate concurrently in one process, each possibly with a
+ * different validator, so these live in backend state.
+ */
+typedef struct OAuthValidatorBackendState
+{
+	ValidatorModuleState *module_state;
+	const OAuthValidatorCallbacks *callbacks;
+	MemoryContext memory_context;
+	List	   *options;
+	bool		options_checked;
+} OAuthValidatorBackendState;
 
-static MemoryContext ValidatorMemoryContext;
-static List *ValidatorOptions;
-static bool ValidatorOptionsChecked;
+static OAuthValidatorBackendState *
+oauth_validator_backend_state(void)
+{
+	return (OAuthValidatorBackendState *)
+		PgBackendEnsureExtensionPrivateState("auth-oauth.validator",
+											 sizeof(OAuthValidatorBackendState),
+											 NULL);
+}
+
+#define validator_module_state (oauth_validator_backend_state()->module_state)
+#define ValidatorCallbacks (oauth_validator_backend_state()->callbacks)
+#define ValidatorMemoryContext (oauth_validator_backend_state()->memory_context)
+#define ValidatorOptions (oauth_validator_backend_state()->options)
+#define ValidatorOptionsChecked (oauth_validator_backend_state()->options_checked)
 
 /* Mechanism declaration */
 const pg_be_sasl_mech pg_be_oauth_mech = {
@@ -389,7 +412,7 @@ validate_kvpair(const char *key, const char *val)
 	 * From Sec 3.1:
 	 *     key            = 1*(ALPHA)
 	 */
-	static const char *key_allowed_set =
+	static const char *const key_allowed_set =
 		"abcdefghijklmnopqrstuvwxyz"
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -1041,7 +1064,7 @@ valid_oauth_hba_option_name(const char *name)
 	 * obviously fine, and it's difficult to argue against the punctuation
 	 * that's already included in some HBA option names and identifiers.
 	 */
-	static const char *name_allowed_set =
+	static const char *const name_allowed_set =
 		"abcdefghijklmnopqrstuvwxyz"
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 		"0123456789_-";

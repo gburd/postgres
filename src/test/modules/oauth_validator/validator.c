@@ -16,10 +16,15 @@
 #include "fmgr.h"
 #include "libpq/oauth.h"
 #include "miscadmin.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "validator",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 static void validator_startup(ValidatorModuleState *state);
 static void validator_shutdown(ValidatorModuleState *state);
@@ -37,12 +42,43 @@ static const OAuthValidatorCallbacks validator_callbacks = {
 	.validate_cb = validate_token
 };
 
-/* GUCs */
-static char *authn_id = NULL;
-static bool authorize_tokens = true;
-static char *error_detail = NULL;
-static bool internal_error = false;
-static bool invalid_hba = false;
+/*
+ * GUCs.  The module is loaded by each session that authenticates, and each
+ * session defines the GUCs in its own GUC table, so the values are per
+ * session.
+ */
+typedef struct ValidatorSessionState
+{
+	bool		initialized;
+	char	   *authn_id;
+	bool		authorize_tokens;
+	char	   *error_detail;
+	bool		internal_error;
+	bool		invalid_hba;
+} ValidatorSessionState;
+
+static ValidatorSessionState *
+validator_session_state(void)
+{
+	ValidatorSessionState *state;
+
+	state = (ValidatorSessionState *)
+		PgSessionEnsureExtensionPrivateState("oauth_validator.session",
+											 sizeof(ValidatorSessionState),
+											 NULL);
+	if (!state->initialized)
+	{
+		state->authorize_tokens = true;
+		state->initialized = true;
+	}
+	return state;
+}
+
+#define guc_authn_id (validator_session_state()->authn_id)
+#define guc_authorize_tokens (validator_session_state()->authorize_tokens)
+#define guc_error_detail (validator_session_state()->error_detail)
+#define guc_internal_error (validator_session_state()->internal_error)
+#define guc_invalid_hba (validator_session_state()->invalid_hba)
 
 /* HBA options */
 static const char *hba_opts[] = {
@@ -75,7 +111,7 @@ _PG_init(void)
 	DefineCustomStringVariable("oauth_validator.authn_id",
 							   "Authenticated identity to use for future connections",
 							   NULL,
-							   &authn_id,
+							   &guc_authn_id,
 							   NULL,
 							   PGC_SIGHUP,
 							   0,
@@ -83,7 +119,7 @@ _PG_init(void)
 	DefineCustomBoolVariable("oauth_validator.authorize_tokens",
 							 "Should tokens be marked valid?",
 							 NULL,
-							 &authorize_tokens,
+							 &guc_authorize_tokens,
 							 true,
 							 PGC_SIGHUP,
 							 0,
@@ -91,7 +127,7 @@ _PG_init(void)
 	DefineCustomStringVariable("oauth_validator.error_detail",
 							   "Error message to print during failures",
 							   NULL,
-							   &error_detail,
+							   &guc_error_detail,
 							   NULL,
 							   PGC_SIGHUP,
 							   0,
@@ -99,7 +135,7 @@ _PG_init(void)
 	DefineCustomBoolVariable("oauth_validator.internal_error",
 							 "Should the validator report an internal error?",
 							 NULL,
-							 &internal_error,
+							 &guc_internal_error,
 							 false,
 							 PGC_SIGHUP,
 							 0,
@@ -107,7 +143,7 @@ _PG_init(void)
 	DefineCustomBoolVariable("oauth_validator.invalid_hba",
 							 "Should the validator register an invalid option?",
 							 NULL,
-							 &invalid_hba,
+							 &guc_invalid_hba,
 							 false,
 							 PGC_SIGHUP,
 							 0,
@@ -155,7 +191,7 @@ validator_startup(ValidatorModuleState *state)
 				 hba_opts[i]);
 	}
 
-	if (invalid_hba)
+	if (guc_invalid_hba)
 	{
 		/* Register a bad option, which should print a WARNING to the logs. */
 		const char *invalid = "bad option name";
@@ -200,13 +236,13 @@ validate_token(const ValidatorModuleState *state,
 		 MyProcPort->hba->oauth_issuer,
 		 MyProcPort->hba->oauth_scope);
 
-	res->error_detail = error_detail;	/* only relevant for failures */
-	if (internal_error)
+	res->error_detail = guc_error_detail;	/* only relevant for failures */
+	if (guc_internal_error)
 		return false;
 
-	res->authorized = authorize_tokens;
-	if (authn_id)
-		res->authn_id = pstrdup(authn_id);
+	res->authorized = guc_authorize_tokens;
+	if (guc_authn_id)
+		res->authn_id = pstrdup(guc_authn_id);
 	else if (GetOAuthHBAOption(state, "authn_id"))
 		res->authn_id = pstrdup(GetOAuthHBAOption(state, "authn_id"));
 	else

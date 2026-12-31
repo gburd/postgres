@@ -168,6 +168,7 @@
 #include "storage/procarray.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc_hooks.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -379,19 +380,29 @@ static const PREDICATELOCKTARGETTAG ScratchTargetTag = {0, 0, 0, 0};
 static uint32 ScratchTargetTagHash;
 static LWLock *ScratchPartitionLock;
 
+#define PredicateBackendHotFieldRef(variable, fallback) \
+	PG_RUNTIME_CURRENT_HOT_FIELD_REF(variable, CurrentPgBackend, fallback)
+
 /*
  * The local hash table used to determine when to combine multiple fine-
  * grained locks into a single courser-grained lock.
  */
-static HTAB *LocalPredicateLockHash = NULL;
+#define LocalPredicateLockHash \
+	(*PredicateBackendHotFieldRef(PgCurrentLocalPredicateLockHashHotRef, \
+								  PgCurrentLocalPredicateLockHashRef))
 
 /*
  * Keep a pointer to the currently-running serializable transaction (if any)
  * for quick reference. Also, remember if we have written anything that could
  * cause a rw-conflict.
  */
-static SERIALIZABLEXACT *MySerializableXact = InvalidSerializableXact;
-static bool MyXactDidWrite = false;
+#define MySerializableXact \
+	(*(SERIALIZABLEXACT **) \
+	 PredicateBackendHotFieldRef(PgCurrentMySerializableXactHotRef, \
+								 PgCurrentMySerializableXactRef))
+#define MyXactDidWrite \
+	(*PredicateBackendHotFieldRef(PgCurrentMyXactDidWriteHotRef, \
+								  PgCurrentMyXactDidWriteRef))
 
 /*
  * The SXACT_FLAG_RO_UNSAFE optimization might lead us to release
@@ -400,7 +411,10 @@ static bool MyXactDidWrite = false;
  * transaction, because the workers still have a reference to it.  In that
  * case, the leader stores it here.
  */
-static SERIALIZABLEXACT *SavedSerializableXact = InvalidSerializableXact;
+#define SavedSerializableXact \
+	(*(SERIALIZABLEXACT **) \
+	 PredicateBackendHotFieldRef(PgCurrentSavedSerializableXactHotRef, \
+								 PgCurrentSavedSerializableXactRef))
 
 static int64 max_serializable_xacts;
 
@@ -1516,18 +1530,25 @@ int
 GetSafeSnapshotBlockingPids(int blocked_pid, int *output, int output_size)
 {
 	int			num_written = 0;
+	PGPROC	   *blocked_proc;
+	ProcNumber	blocked_pgprocno;
 	dlist_iter	iter;
 	SERIALIZABLEXACT *blocking_sxact = NULL;
 
+	blocked_proc = BackendSignalPidGetProc(blocked_pid);
+	if (blocked_proc == NULL)
+		return 0;				/* session gone: definitely unblocked */
+	blocked_pgprocno = GetNumberFromPGProc(blocked_proc);
+
 	LWLockAcquire(SerializableXactHashLock, LW_SHARED);
 
-	/* Find blocked_pid's SERIALIZABLEXACT by linear search. */
+	/* Find the blocked backend's SERIALIZABLEXACT by linear search. */
 	dlist_foreach(iter, &PredXact->activeList)
 	{
 		SERIALIZABLEXACT *sxact =
 			dlist_container(SERIALIZABLEXACT, xactLink, iter.cur);
 
-		if (sxact->pid == blocked_pid)
+		if (sxact->pgprocno == blocked_pgprocno)
 		{
 			blocking_sxact = sxact;
 			break;
@@ -1747,7 +1768,7 @@ GetSerializableTransactionSnapshotInt(Snapshot snapshot,
 	sxact->topXid = GetTopTransactionIdIfAny();
 	sxact->finishedBefore = InvalidTransactionId;
 	sxact->xmin = snapshot->xmin;
-	sxact->pid = MyProcPid;
+	sxact->pid = PgCurrentBackendSignalPid();
 	sxact->pgprocno = MyProcNumber;
 	dlist_init(&sxact->predicateLocks);
 	dlist_node_init(&sxact->finishedLink);

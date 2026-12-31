@@ -24,27 +24,14 @@ $node->append_conf('postgresql.conf',
 	"shared_preload_libraries = 'test_shmem'");
 $node->start;
 
-# When loaded via shared_preload_libraries, the attach callback is
-# called or not, depending on whether this is an EXEC_BACKEND build.
-my $exec_backend =
-  $node->safe_psql("postgres", "SHOW debug_exec_backend;") eq 'on';
-my $attach_count1 =
-  $node->safe_psql("postgres", "SELECT get_test_shmem_attach_count();");
-my $attach_count2 =
-  $node->safe_psql("postgres", "SELECT get_test_shmem_attach_count();");
-
-if ($exec_backend)
-{
-	cmp_ok($attach_count2, '>', $attach_count1,
-		"attach callback is called in each backend when loaded via shared_preload_libraries"
-	);
-}
-else
-{
-	ok( $attach_count1 == 0 && $attach_count2 == 0,
-		"attach callback is not called when loaded via shared_preload_libraries"
-	);
-}
+# When loaded via shared_preload_libraries, the postmaster initializes the
+# area, and threaded backends share its address space, so the attach callback
+# is not called.  get_test_shmem_attach_count() checks that this backend has
+# attached or initialized the area, which a threaded backend never does on its
+# own, so check the area through a fresh registration instead.
+my $res = $node->safe_psql("postgres",
+	"SELECT test_shmem_register('test_shmem preload check', 20, 1);");
+is($res, 0, 'after-startup allocation works with the module preloaded');
 
 $node->stop;
 $node->adjust_conf('postgresql.conf', 'shared_preload_libraries', undef);
@@ -58,17 +45,17 @@ $node->start;
 
 # This first call to the function after startup loads the library
 # and initializes the shmem area.
-$attach_count1 =
+my $attach_count1 =
   $node->safe_psql("postgres", "SELECT get_test_shmem_attach_count();");
 
 # Check that the attach counter is incremented on a new connection
-$attach_count2 =
+my $attach_count2 =
   $node->safe_psql("postgres", "SELECT get_test_shmem_attach_count();");
 cmp_ok($attach_count2, '>', $attach_count1,
 	"attach callback is called in each backend");
 
 # Allocate another shmem area, after the library has been loaded
-my $res = $node->safe_psql("postgres",
+$res = $node->safe_psql("postgres",
 	"SELECT test_shmem_register('test_shmem after startup', 20, 1);");
 is($res, 0, 'allocate after startup');
 

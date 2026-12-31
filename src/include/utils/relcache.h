@@ -155,10 +155,19 @@ extern void RelationCacheInitFilePreInvalidate(void);
 extern void RelationCacheInitFilePostInvalidate(void);
 extern void RelationCacheInitFileRemove(void);
 
-/* should be used only by relcache.c and catcache.c */
-extern PGDLLIMPORT bool criticalRelcachesBuilt;
+/*
+ * These should be used only by relcache.c, catcache.c, and postinit.c.
+ * Storage lives in the current PgSession; keep the historical names as
+ * compatibility accessors while relcache state moves behind runtime objects.
+ */
+#ifndef PgCurrentCriticalRelcachesBuiltRef
+extern bool *PgCurrentCriticalRelcachesBuiltRef(void);
+#endif
+#ifndef PgCurrentCriticalSharedRelcachesBuiltRef
+extern bool *PgCurrentCriticalSharedRelcachesBuiltRef(void);
+#endif
 
-/* should be used only by relcache.c and postinit.c */
-extern PGDLLIMPORT bool criticalSharedRelcachesBuilt;
+#define criticalRelcachesBuilt (*PgCurrentCriticalRelcachesBuiltRef())
+#define criticalSharedRelcachesBuilt (*PgCurrentCriticalSharedRelcachesBuiltRef())
 
 #endif							/* RELCACHE_H */

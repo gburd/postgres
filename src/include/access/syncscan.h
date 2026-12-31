@@ -19,7 +19,10 @@
 
 /* GUC variables */
 #ifdef TRACE_SYNCSCAN
-extern PGDLLIMPORT bool trace_syncscan;
+#ifndef PgCurrentTraceSyncscanRef
+extern bool *PgCurrentTraceSyncscanRef(void);
+#endif
+#define trace_syncscan (*PgCurrentTraceSyncscanRef())
 #endif
 
 extern void ss_report_location(Relation rel, BlockNumber location);

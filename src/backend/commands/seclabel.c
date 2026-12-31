@@ -20,6 +20,7 @@
 #include "catalog/pg_shseclabel.h"
 #include "commands/seclabel.h"
 #include "miscadmin.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/memutils.h"
@@ -577,13 +578,24 @@ DeleteSecurityLabel(const ObjectAddress *object)
 	table_close(pg_seclabel, RowExclusiveLock);
 }
 
+/*
+ * Register a security label provider.  The provider list is server-wide.  A
+ * threaded runtime runs a module's _PG_init() once in every session, so
+ * registering a provider name that is already there is a no-op.
+ */
 void
 register_label_provider(const char *provider_name, check_object_relabel_type hook)
 {
 	LabelProvider *provider;
 	MemoryContext oldcxt;
 
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	foreach_ptr(LabelProvider, lp, label_provider_list)
+	{
+		if (strcmp(lp->provider_name, provider_name) == 0)
+			return;
+	}
+
+	oldcxt = MemoryContextSwitchTo(PgCurrentRuntimeExtensionModuleMemoryContext());
 	provider = palloc_object(LabelProvider);
 	provider->provider_name = pstrdup(provider_name);
 	provider->hook = hook;

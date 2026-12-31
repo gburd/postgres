@@ -1,0 +1,68 @@
+/*
+ * PgSession closed-reset order.
+ *
+ * PgSession teardown intentionally does not follow constructor/adoption order.
+ * Each row is:
+ * PG_SESSION_RESET_BUCKET(field, closed_reset)
+ */
+PG_SESSION_RESET_BUCKET(tcop, PgSessionResetTcopClosedState(session))
+PG_SESSION_RESET_BUCKET(prepared_statement, PgSessionResetPreparedStatementClosedState(session))
+PG_SESSION_RESET_BUCKET(large_object, PgSessionResetLargeObjectClosedState(session))
+PG_SESSION_RESET_BUCKET(temp_file, PgSessionResetTempFileClosedState(session))
+/*
+ * extension_modules and function_manager must both run BEFORE plan_cache:
+ * they own the plans still on saved_plan_list at session close.
+ *   - extension_modules invokes registered session-reset callbacks (notably
+ *     PL/pgSQL's, which SPI_freeplan() -> DropCachedPlan() its SPI_keepplan()'d
+ *     statement plans);
+ *   - function_manager destroys the cached-function hash
+ *     (DestroyCachedFunctionHash -> delete_function_storage ->
+ *     sql_delete_callback -> DropCachedPlan), draining SQL-language function
+ *     plans that were SaveCachedPlan()'d.
+ * Both must precede PgSessionResetPlanCacheClosedState, which asserts the list
+ * empty.  (Ordering either after plan_cache tripped that assert on a threaded
+ * session that had run a PL/pgSQL or SQL-language function.)
+ *
+ * ruleutils and ri_triggers likewise SPI_keepplan() long-lived internal plans
+ * (ruleutils' pg_rewrite catalog lookups for pg_get_viewdef/ruledef; RI's
+ * foreign-key enforcement queries) into session-rooted state.  These also must
+ * be drained before plan_cache or they trip the same saved_plan_list-empty
+ * assert (seen as ~12-18 cores across a full cassert regress -- plpgsql leaves
+ * the ruleutils plan, foreign_key leaves the RI plans; PROCESS mode too, not
+ * threaded-only).  Drain these plans at the start of the plan_cache reset
+ * step, without inventing root fields for the prerequisite cleanup.  The
+ * later catalog_lookup and ri_globals steps still own their cache storage,
+ * but must not free the saved plans again.
+ */
+PG_SESSION_RESET_BUCKET(extension_modules, PgSessionResetExtensionModuleClosedState(session))
+PG_SESSION_RESET_BUCKET(function_manager, PgSessionResetFunctionManagerClosedState(session))
+PG_SESSION_RESET_BUCKET(plan_cache, RuleUtilsResetSessionCachedPlans(session); RIResetSessionCachedPlans(session); PgSessionResetPlanCacheClosedState(session))
+PG_SESSION_RESET_BUCKET(on_commit, PG_RUNTIME_LIST_FREE_DEEP(session->on_commit.on_commits))
+PG_SESSION_RESET_BUCKET(xact_callbacks, PgSessionResetXactCallbackClosedState(session))
+PG_SESSION_RESET_BUCKET(backup, PgSessionResetBackupClosedState(session))
+PG_SESSION_RESET_BUCKET(async, PgSessionResetAsyncClosedState(session))
+PG_SESSION_RESET_BUCKET(datetime, PgSessionResetDateTimeClosedState(session))
+PG_SESSION_RESET_BUCKET(guc, PgSessionResetGUCClosedState(session))
+PG_SESSION_RESET_BUCKET(pgstat, PgSessionResetPgStatClosedState(session))
+PG_SESSION_RESET_BUCKET(vacuum, PgSessionResetVacuumClosedState(session))
+PG_SESSION_RESET_BUCKET(lock_wait, PgSessionResetLockWaitClosedState(session))
+PG_SESSION_RESET_BUCKET(namespace_state, PgSessionResetNamespaceClosedState(session))
+PG_SESSION_RESET_BUCKET(encoding, PgSessionResetEncodingClosedState(session))
+PG_SESSION_RESET_BUCKET(text_search, PgSessionResetTextSearchClosedState(session))
+PG_SESSION_RESET_BUCKET(catalog_lookup, PgSessionResetCatalogLookupClosedState(session))
+PG_SESSION_RESET_BUCKET(invalidation_callbacks, PgSessionResetInvalidationCallbackClosedState(session))
+PG_SESSION_RESET_BUCKET(ri_globals, PgSessionResetRIGlobalsClosedState(session))
+PG_SESSION_RESET_BUCKET(relmap, PgSessionResetRelMapClosedState(session))
+PG_SESSION_RESET_BUCKET(logical_replication, PgSessionResetLogicalReplicationClosedState(session))
+PG_SESSION_RESET_BUCKET(user_identity, PgSessionResetUserIdentityClosedState(session))
+PG_SESSION_RESET_BUCKET(database, PgSessionResetDatabaseClosedState(session))
+PG_SESSION_RESET_BUCKET(dynamic_library_inits, PgSessionResetDynamicLibraryInitsClosedState(session))
+PG_SESSION_RESET_BUCKET(dynamic_library_context, PG_RUNTIME_DELETE_MEMORY_CONTEXT(session->dynamic_library_context))
+PG_SESSION_RESET_BUCKET(parser, PG_RUNTIME_DESTROY_HASH(session->parser.operator_lookup_cache))
+PG_SESSION_RESET_BUCKET(sequence, PG_RUNTIME_DESTROY_HASH(session->sequence.seqhashtab); session->sequence.last_used_seq = NULL)
+PG_SESSION_RESET_BUCKET(regex, PgSessionResetRegexClosedState(session))
+PG_SESSION_RESET_BUCKET(portal_manager, PgSessionResetPortalManagerClosedState(session))
+PG_SESSION_RESET_BUCKET(optimizer, PgSessionResetOptimizerClosedState(session))
+PG_SESSION_RESET_BUCKET(locale, PgSessionResetLocaleClosedState(session))
+PG_SESSION_RESET_BUCKET(legacy_session_context, PgSessionResetLegacySessionContextClosedState(session))
+PG_SESSION_RESET_BUCKET(legacy_session, PgSessionResetLegacySessionClosedState(session))

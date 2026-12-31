@@ -289,6 +289,7 @@
 #include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
@@ -311,7 +312,8 @@ typedef struct FlushPosition
 	XLogRecPtr	remote_end;
 } FlushPosition;
 
-static dlist_head lsn_mapping = DLIST_STATIC_INIT(lsn_mapping);
+#define lsn_mapping \
+	(PgCurrentLogicalReplicationState()->lsn_mapping)
 
 typedef struct ApplyExecutionData
 {
@@ -324,34 +326,6 @@ typedef struct ApplyExecutionData
 	ModifyTableState *mtstate;	/* dummy ModifyTable state */
 	PartitionTupleRouting *proute;	/* partition routing info */
 } ApplyExecutionData;
-
-/*
- * Context describing the remote transaction whose changes are currently
- * being applied, and the change within it.
- *
- * The remote transaction information (remote_xid, finish_lsn, and commit_ts)
- * is set when the transaction's changes begin to be applied. finish_lsn is
- * invalid when the final LSN of the remote transaction is not yet known (e.g.
- * while streaming an in-progress transaction). Similarly, commit_ts is 0 when
- * the remote commit timestamp is not yet known; for a streamed transaction it
- * is filled in only if and when the leader apply worker processes the commit
- * record, so it remains 0 for conflicts handled by a parallel apply worker.
- *
- * The remaining fields describe the individual change being applied and are
- * used only for error context reporting.
- */
-typedef struct ApplyRemoteCtx
-{
-	LogicalRepMsgType command;	/* 0 if invalid */
-	LogicalRepRelMapEntry *rel;
-
-	/* Remote node information */
-	int			remote_attnum;	/* -1 if invalid */
-	TransactionId remote_xid;
-	XLogRecPtr	finish_lsn;
-	TimestampTz commit_ts;		/* remote commit ts; 0 if unknown */
-	char	   *origin_name;
-} ApplyRemoteCtx;
 
 /*
  * The action to be taken for the changes in the transaction.
@@ -476,49 +450,38 @@ typedef struct RetainDeadTuplesData
 #define MIN_XID_ADVANCE_INTERVAL 100
 #define MAX_XID_ADVANCE_INTERVAL 180000
 
-/* Context of the remote transaction being applied */
-static ApplyRemoteCtx remote_ctx =
-{
-	.command = 0,
-	.rel = NULL,
-	.remote_attnum = -1,
-	.remote_xid = InvalidTransactionId,
-	.finish_lsn = InvalidXLogRecPtr,
-	.commit_ts = 0,
-	.origin_name = NULL,
-};
-
-ErrorContextCallback *apply_error_context_stack = NULL;
-
-MemoryContext ApplyMessageContext = NULL;
-MemoryContext ApplyContext = NULL;
+/*
+ * Context of the remote transaction being applied.
+ *
+ * Several apply workers can run in one process, so this belongs to the
+ * session.  apply_error_context_stack, ApplyMessageContext, and ApplyContext
+ * do too; see replication/worker_internal.h.
+ */
+#define remote_ctx \
+	(PgCurrentLogicalReplicationState()->remote_ctx)
 
 /* per stream context for streaming transactions */
-static MemoryContext LogicalStreamingContext = NULL;
+#define LogicalStreamingContext (*PgCurrentLogicalStreamingContextRef())
 
-WalReceiverConn *LogRepWorkerWalRcvConn = NULL;
+#define MySubscriptionValid \
+	(PgCurrentLogicalReplicationState()->my_subscription_valid)
 
-Subscription *MySubscription = NULL;
-char	   *MySubscriptionConninfo = NULL;
-static bool MySubscriptionValid = false;
+#define on_commit_wakeup_workers_subids \
+	(PgCurrentLogicalReplicationState()->on_commit_wakeup_workers_subids)
 
-static List *on_commit_wakeup_workers_subids = NIL;
-
-bool		in_remote_transaction = false;
 
 /* fields valid only when processing streamed transaction */
-static bool in_streamed_transaction = false;
-
-static TransactionId stream_xid = InvalidTransactionId;
+#define in_streamed_transaction \
+	(PgCurrentLogicalReplicationState()->in_streamed_transaction)
+#define stream_xid \
+	(PgCurrentLogicalReplicationState()->stream_xid)
 
 /*
  * The number of changes applied by parallel apply worker during one streaming
  * block.
  */
-static uint32 parallel_stream_nchanges = 0;
-
-/* Are we initializing an apply worker? */
-bool		InitializingApplyWorker = false;
+#define parallel_stream_nchanges \
+	(PgCurrentLogicalReplicationState()->parallel_stream_nchanges)
 
 /*
  * We enable skipping all data modification changes (INSERT, UPDATE, etc.) for
@@ -535,36 +498,23 @@ bool		InitializingApplyWorker = false;
  * the changes. So, we don't start parallel apply worker when finish LSN is set
  * by the user.
  */
-static XLogRecPtr skip_xact_finish_lsn = InvalidXLogRecPtr;
+#define skip_xact_finish_lsn \
+	(PgCurrentLogicalReplicationState()->skip_xact_finish_lsn)
 #define is_skipping_changes() (unlikely(XLogRecPtrIsValid(skip_xact_finish_lsn)))
 
 /* BufFile handle of the current streaming file */
-static BufFile *stream_fd = NULL;
+#define stream_fd (PgCurrentLogicalReplicationState()->stream_fd)
 
 /*
  * The remote WAL position that has been applied and flushed locally. We record
  * and use this information both while sending feedback to the server and
  * advancing oldest_nonremovable_xid.
  */
-static XLogRecPtr last_flushpos = InvalidXLogRecPtr;
-
-typedef struct SubXactInfo
-{
-	TransactionId xid;			/* XID of the subxact */
-	int			fileno;			/* file number in the buffile */
-	pgoff_t		offset;			/* offset in the file */
-} SubXactInfo;
+#define last_flushpos (PgCurrentLogicalReplicationState()->last_flushpos)
 
 /* Sub-transaction data for the current streaming transaction */
-typedef struct ApplySubXactData
-{
-	uint32		nsubxacts;		/* number of sub-transactions */
-	uint32		nsubxacts_max;	/* current capacity of subxacts */
-	TransactionId subxact_last; /* xid of the last sub-transaction */
-	SubXactInfo *subxacts;		/* sub-xact offset in changes file */
-} ApplySubXactData;
-
-static ApplySubXactData subxact_data = {0, 0, InvalidTransactionId, NULL};
+#define subxact_data \
+	(PgCurrentLogicalReplicationState()->subxact_data)
 
 static inline void subxact_filename(char *path, Oid subid, TransactionId xid);
 static inline void changes_filename(char *path, Oid subid, TransactionId xid);
@@ -607,6 +557,8 @@ static void adjust_xid_advance_interval(RetainDeadTuplesData *rdt_data,
 										bool new_xid_found);
 
 static void apply_worker_exit(void);
+static bool LogicalRepWorkerThreadedRuntime(void);
+static void ProcessLogicalRepConfigReload(void);
 
 static void apply_handle_commit_internal(LogicalRepCommitData *commit_data);
 static void apply_handle_insert_internal(ApplyExecutionData *edata,
@@ -4170,10 +4122,7 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 					StringInfoData s;
 
 					if (ConfigReloadPending)
-					{
-						ConfigReloadPending = false;
-						ProcessConfigFile(PGC_SIGHUP);
-					}
+						ProcessLogicalRepConfigReload();
 
 					/* Reset timeout. */
 					last_recv_timestamp = GetCurrentTimestamp();
@@ -4330,10 +4279,7 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 		}
 
 		if (ConfigReloadPending)
-		{
-			ConfigReloadPending = false;
-			ProcessConfigFile(PGC_SIGHUP);
-		}
+			ProcessLogicalRepConfigReload();
 
 		if (rc & WL_TIMEOUT)
 		{
@@ -4412,11 +4358,10 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 static void
 send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 {
-	static StringInfo reply_message = NULL;
-	static TimestampTz send_time = 0;
-
-	static XLogRecPtr last_recvpos = InvalidXLogRecPtr;
-	static XLogRecPtr last_writepos = InvalidXLogRecPtr;
+#define reply_message (PgCurrentLogicalReplicationState()->feedback_reply_message)
+#define send_time (PgCurrentLogicalReplicationState()->feedback_send_time)
+#define last_recvpos (PgCurrentLogicalReplicationState()->feedback_last_recvpos)
+#define last_writepos (PgCurrentLogicalReplicationState()->feedback_last_writepos)
 
 	XLogRecPtr	writepos;
 	XLogRecPtr	flushpos;
@@ -4492,6 +4437,10 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 		last_writepos = writepos;
 	if (flushpos > last_flushpos)
 		last_flushpos = flushpos;
+#undef reply_message
+#undef send_time
+#undef last_recvpos
+#undef last_writepos
 }
 
 /*
@@ -4631,7 +4580,8 @@ get_candidate_xid(RetainDeadTuplesData *rdt_data)
 static void
 request_publisher_status(RetainDeadTuplesData *rdt_data)
 {
-	static StringInfo request_message = NULL;
+#define request_message \
+	(PgCurrentLogicalReplicationState()->publisher_status_request_message)
 
 	if (!request_message)
 	{
@@ -4662,6 +4612,7 @@ request_publisher_status(RetainDeadTuplesData *rdt_data)
 	 * Skip calling maybe_advance_nonremovable_xid() since further transition
 	 * is possible only once we receive the publisher status message.
 	 */
+#undef request_message
 }
 
 /*
@@ -5114,6 +5065,19 @@ adjust_xid_advance_interval(RetainDeadTuplesData *rdt_data, bool new_xid_found)
 											 MySubscription->maxretention);
 }
 
+static bool
+LogicalRepWorkerThreadedRuntime(void)
+{
+	return PgRuntimeIsThreadBacked(CurrentPgRuntime);
+}
+
+static void
+ProcessLogicalRepConfigReload(void)
+{
+	ConfigReloadPending = false;
+	ProcessConfigFile(PGC_SIGHUP);
+}
+
 /*
  * Exit routine for apply workers due to subscription parameter changes.
  */
@@ -5142,7 +5106,7 @@ apply_worker_exit(void)
 	if (am_leader_apply_worker())
 		ApplyLauncherForgetWorkerStartTime(MyLogicalRepWorker->subid);
 
-	proc_exit(0);
+	PgBackendExit(0);
 }
 
 /*
@@ -5190,7 +5154,7 @@ maybe_reread_subscription(void)
 		if (am_leader_apply_worker())
 			ApplyLauncherForgetWorkerStartTime(MyLogicalRepWorker->subid);
 
-		proc_exit(0);
+		PgBackendExit(0);
 	}
 
 	/* Exit if the subscription was disabled. */
@@ -5922,6 +5886,8 @@ run_apply_worker(void)
 void
 InitializeLogRepWorker(void)
 {
+	dlist_init(&lsn_mapping);
+
 	/* Run as replica session replication role. */
 	SetConfigOption("session_replication_role", "replica",
 					PGC_SUSET, PGC_S_OVERRIDE);
@@ -5975,7 +5941,7 @@ InitializeLogRepWorker(void)
 		if (am_leader_apply_worker())
 			ApplyLauncherForgetWorkerStartTime(MyLogicalRepWorker->subid);
 
-		proc_exit(0);
+		PgBackendExit(0);
 	}
 
 	if (!MySubscription->enabled)
@@ -6132,8 +6098,11 @@ SetupApplyOrSyncWorker(int worker_slot)
 	Assert(am_tablesync_worker() || am_sequencesync_worker() || am_leader_apply_worker());
 
 	/* Setup signal handling */
-	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	BackgroundWorkerUnblockSignals();
+	if (!LogicalRepWorkerThreadedRuntime())
+	{
+		pqsignal(SIGHUP, SignalHandlerForConfigReload);
+		BackgroundWorkerUnblockSignals();
+	}
 
 	/*
 	 * We don't currently need any ResourceOwner in a walreceiver process, but
@@ -6182,7 +6151,7 @@ ApplyWorkerMain(Datum main_arg)
 
 	run_apply_worker();
 
-	proc_exit(0);
+	PgBackendExit(0);
 }
 
 /*
@@ -6241,7 +6210,7 @@ DisableSubscriptionAndExit(void)
 							   MySubscription->retaindeadtuples,
 							   MySubscription->retentionactive, false);
 
-	proc_exit(0);
+	PgBackendExit(0);
 }
 
 /*

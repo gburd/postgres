@@ -248,12 +248,17 @@ static const PGLZ_Strategy strategy_always_data = {
 const PGLZ_Strategy *const PGLZ_strategy_always = &strategy_always_data;
 
 
-/* ----------
- * Statically allocated work arrays for history
- * ----------
+/*----------
+ * Work arrays for history.
+ *
+ * pglz_compress() overwrites these on each call and never waits, so one copy
+ * per thread is enough.
+ *----------
  */
-static int16 hist_start[PGLZ_MAX_HISTORY_LISTS];
-static PGLZ_HistEntry hist_entries[PGLZ_HISTORY_SIZE + 1];
+static PG_THREAD_LOCAL int16
+			hist_start[PGLZ_MAX_HISTORY_LISTS];
+static PG_THREAD_LOCAL PGLZ_HistEntry
+			hist_entries[PGLZ_HISTORY_SIZE + 1];
 
 /*
  * Element 0 in hist_entries is unused, and means 'invalid'. Likewise,

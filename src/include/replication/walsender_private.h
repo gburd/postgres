@@ -18,6 +18,7 @@
 #include "nodes/replnodes.h"
 #include "replication/syncrep.h"
 #include "storage/condition_variable.h"
+#include "storage/procnumber.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 
@@ -40,7 +41,9 @@ typedef enum WalSndState
  */
 typedef struct WalSnd
 {
-	pid_t		pid;			/* this walsender's PID, or 0 if not active */
+	pid_t		pid;			/* this walsender's signal pid (see
+								 * pg_backend_pid()), or 0 if not active */
+	ProcNumber	procno;			/* its ProcNumber, valid while pid != 0 */
 
 	WalSndState state;			/* this walsender's state */
 	XLogRecPtr	sentPtr;		/* WAL has been sent up to this point */
@@ -78,7 +81,9 @@ typedef struct WalSnd
 	ReplicationKind kind;
 } WalSnd;
 
-extern PGDLLIMPORT WalSnd *MyWalSnd;
+#include "utils/backend_runtime.h"
+
+#define MyWalSnd (PgCurrentWalSenderState()->my_wal_snd)
 
 /* There is one WalSndCtl struct for the whole database cluster */
 typedef struct

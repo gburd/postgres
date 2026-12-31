@@ -54,6 +54,7 @@
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/proc.h"
+#include "storage/procsignal.h"
 #include "storage/procarray.h"
 #include "storage/subsystems.h"
 #include "utils/builtins.h"
@@ -153,9 +154,6 @@ const ShmemCallbacks ReplicationSlotsShmemCallbacks = {
 	.request_fn = ReplicationSlotsShmemRequest,
 	.init_fn = ReplicationSlotsShmemInit,
 };
-
-/* My backend's replication slot in the shared memory array */
-ReplicationSlot *MyReplicationSlot = NULL;
 
 /* GUC variables */
 int			max_replication_slots = 10; /* the maximum number of replication
@@ -695,7 +693,7 @@ retry:
 		s->active_proc = active_proc = MyProcNumber;
 		ReplicationSlotSetInactiveSince(s, 0, true);
 	}
-	active_pid = GetPGProcByNumber(active_proc)->pid;
+	active_pid = GetPGProcSignalPid(GetPGProcByNumber(active_proc));
 	LWLockRelease(ReplicationSlotControlLock);
 
 	/*
@@ -1600,7 +1598,8 @@ restart:
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_IN_USE),
 					 errmsg("replication slot \"%s\" is active for PID %d",
-							slotname, GetPGProcByNumber(active_proc)->pid)));
+							slotname,
+							GetPGProcSignalPid(GetPGProcByNumber(active_proc)))));
 
 		/*
 		 * To avoid duplicating ReplicationSlotDropAcquired() and to avoid
@@ -2096,7 +2095,7 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 		}
 		else
 		{
-			active_pid = GetPGProcByNumber(active_proc)->pid;
+			active_pid = GetPGProcSignalPid(GetPGProcByNumber(active_proc));
 			Assert(active_pid != 0);
 		}
 
@@ -2147,10 +2146,10 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 
 				if (MyBackendType == B_STARTUP)
 					(void) SignalRecoveryConflict(GetPGProcByNumber(active_proc),
-												  active_pid,
+												  GetPGProcByNumber(active_proc)->pid,
 												  RECOVERY_CONFLICT_LOGICALSLOT);
 				else
-					(void) kill(active_pid, SIGTERM);
+					TerminateBackendByProc(GetPGProcByNumber(active_proc));
 
 				last_signaled_pid = active_pid;
 			}

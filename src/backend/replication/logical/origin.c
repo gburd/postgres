@@ -90,6 +90,7 @@
 #include "storage/lmgr.h"
 #include "storage/subsystems.h"
 #include "utils/builtins.h"
+#include "utils/backend_runtime.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/pg_lsn.h"
@@ -164,13 +165,6 @@ typedef struct ReplicationStateCtl
 	ReplicationState states[FLEXIBLE_ARRAY_MEMBER];
 } ReplicationStateCtl;
 
-/* Global variable for per-transaction replication origin state */
-ReplOriginXactState replorigin_xact_state = {
-	.origin = InvalidReplOriginId,	/* assumed identity */
-	.origin_lsn = InvalidXLogRecPtr,
-	.origin_timestamp = 0
-};
-
 /*
  * Base address into a shared memory array of replication states of size
  * max_active_replication_origins.
@@ -198,7 +192,10 @@ static ReplicationStateCtl *replication_states_ctl;
  * remote commit.  (Ownership of a backend's own entry can only be changed by
  * that backend.)
  */
-static ReplicationState *session_replication_state = NULL;
+#define session_replication_state (*PgCurrentReplicationOriginSessionStateRef())
+
+/* Registration follows the backend exit stack, not session origin resets. */
+#define registered_cleanup (*PgCurrentReplicationOriginCleanupRegisteredRef())
 
 /* Magic for on disk files. */
 #define REPLICATION_STATE_MAGIC ((uint32) 0x1257DADE)
@@ -1108,7 +1105,7 @@ replorigin_session_reset_internal(void)
 	 * origin. This avoids clearing the first process's PID when any other
 	 * session releases the origin.
 	 */
-	if (session_replication_state->acquired_by == MyProcPid)
+	if (session_replication_state->acquired_by == PgCurrentBackendSignalPid())
 		session_replication_state->acquired_by = 0;
 
 	session_replication_state->refcount--;
@@ -1128,6 +1125,9 @@ replorigin_session_reset_internal(void)
 static void
 ReplicationOriginExitCleanup(int code, Datum arg)
 {
+	/* shmem_exit removes the callback before invoking it. */
+	registered_cleanup = false;
+
 	if (session_replication_state == NULL)
 		return;
 
@@ -1155,7 +1155,6 @@ ReplicationOriginExitCleanup(int code, Datum arg)
 void
 replorigin_session_setup(ReplOriginId node, int acquired_by)
 {
-	static bool registered_cleanup;
 	int			i;
 	int			free_slot = -1;
 
@@ -1270,7 +1269,7 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 
 	if (acquired_by == 0)
 	{
-		session_replication_state->acquired_by = MyProcPid;
+		session_replication_state->acquired_by = PgCurrentBackendSignalPid();
 		Assert(session_replication_state->refcount == 0);
 	}
 	else
@@ -1313,7 +1312,7 @@ replorigin_session_reset(void)
 	 * system handles this safely (as happens if the first session exits
 	 * without calling reset), it is best to avoid doing so.
 	 */
-	if (session_replication_state->acquired_by == MyProcPid &&
+	if (session_replication_state->acquired_by == PgCurrentBackendSignalPid() &&
 		session_replication_state->refcount > 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),

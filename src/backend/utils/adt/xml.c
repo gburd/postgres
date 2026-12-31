@@ -77,6 +77,17 @@
 #define PgXmlErrorPtr xmlErrorPtr
 #endif
 
+/*
+ * libxml2 2.13 added per-parser-context / per-xpath-context structured error
+ * handlers (xmlCtxtSetErrorHandler / xmlXPathSetErrorHandler).  When available,
+ * we attach our handler to each context we create as well as installing the
+ * thread-local one with xmlSetStructuredErrorFunc, which still catches errors
+ * raised outside a context and on older libxml2.
+ */
+#if LIBXML_VERSION >= 21300
+#define HAVE_XML_PER_CTXT_ERRHANDLER 1
+#endif
+
 #endif							/* USE_LIBXML */
 
 #include "access/htup_details.h"
@@ -95,6 +106,7 @@
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "utils/array.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/datetime.h"
@@ -104,9 +116,8 @@
 #include "utils/xml.h"
 
 
-/* GUC variables */
-int			xmlbinary = XMLBINARY_BASE64;
-int			xmloption = XMLOPTION_CONTENT;
+/* Keep the compatibility name local to avoid colliding with struct fields. */
+#define xmloption (*PgCurrentXmlOptionRef())
 
 #ifdef USE_LIBXML
 
@@ -124,8 +135,8 @@ struct PgXmlErrorContext
 	/* previous libxml error handling state (saved by pg_xml_init) */
 	xmlStructuredErrorFunc saved_errfunc;
 	void	   *saved_errcxt;
-	/* previous libxml entity handler (saved by pg_xml_init) */
-	xmlExternalEntityLoader saved_entityfunc;
+	/* this backend's enclosing context (or NULL) */
+	PgXmlErrorContext *prev;
 };
 
 static xmlParserInputPtr xmlPgEntityLoader(const char *URL, const char *ID,
@@ -133,13 +144,14 @@ static xmlParserInputPtr xmlPgEntityLoader(const char *URL, const char *ID,
 static void xml_errsave(Node *escontext, PgXmlErrorContext *errcxt,
 						int sqlcode, const char *msg);
 static void xml_errorHandler(void *data, PgXmlErrorPtr error);
+static void xml_resume_hook(void);
 static int	errdetail_for_xml_code(int code);
 static void chopStringInfoNewlines(StringInfo str);
 static void appendStringInfoLineSeparator(StringInfo str);
 
 #ifdef USE_LIBXMLCONTEXT
 
-static MemoryContext LibxmlContext = NULL;
+#define LibxmlContext (*PgCurrentLibxmlContextRef())
 
 static void xml_memory_init(void);
 static void *xml_palloc(size_t size);
@@ -1211,6 +1223,19 @@ pg_xml_init_library(void)
 		/* Check library compatibility */
 		LIBXML_TEST_VERSION;
 
+		/*
+		 * Install an entity loader to prevent unwanted fetches of external
+		 * files and URLs.  libxml's entity loader is one process-wide pointer
+		 * shared by every session, so it cannot be saved and restored around
+		 * each call: one session's restore would reopen external entity
+		 * loading while another is still parsing.  Install ours for the life
+		 * of the process instead.  The error handler is per thread, and
+		 * xml_resume_hook moves it with the fiber.  Every session stores the
+		 * same values, so concurrent first calls race harmlessly.
+		 */
+		xmlSetExternalEntityLoader(xmlPgEntityLoader);
+		pg_runtime_resume_hook = xml_resume_hook;
+
 		first_time = false;
 	}
 }
@@ -1247,19 +1272,14 @@ pg_xml_init(PgXmlStrictness strictness)
 	initStringInfo(&errcxt->err_buf);
 
 	/*
-	 * Save original error handler and install ours. libxml originally didn't
-	 * distinguish between the contexts for generic and for structured error
-	 * handlers.  If we're using an old libxml version, we must thus save the
-	 * generic error context, even though we're using a structured error
-	 * handler.
+	 * Save the error handler to return to and install ours.  The thread's
+	 * handler may belong to another session whose fiber parked on this
+	 * thread, so the state to return to is this backend's own enclosing
+	 * context, if any, and otherwise no handler.
 	 */
-	errcxt->saved_errfunc = xmlStructuredError;
-
-#ifdef HAVE_XMLSTRUCTUREDERRORCONTEXT
-	errcxt->saved_errcxt = xmlStructuredErrorContext;
-#else
-	errcxt->saved_errcxt = xmlGenericErrorContext;
-#endif
+	errcxt->prev = (PgXmlErrorContext *) *PgCurrentLibxmlErrcxtRef();
+	errcxt->saved_errfunc = errcxt->prev ? xml_errorHandler : NULL;
+	errcxt->saved_errcxt = errcxt->prev;
 
 	xmlSetStructuredErrorFunc(errcxt, xml_errorHandler);
 
@@ -1292,11 +1312,12 @@ pg_xml_init(PgXmlStrictness strictness)
 						 " header files that PostgreSQL was built with.")));
 
 	/*
-	 * Also, install an entity loader to prevent unwanted fetches of external
-	 * files and URLs.
+	 * libxml keeps the structured error handler in a thread-local.  A fiber
+	 * can park inside this span (a catalog lookup can wait on an LWLock), and
+	 * another session's fiber may run on the thread meanwhile, so record the
+	 * context on the backend; xml_resume_hook puts it back after every park.
 	 */
-	errcxt->saved_entityfunc = xmlGetExternalEntityLoader();
-	xmlSetExternalEntityLoader(xmlPgEntityLoader);
+	*PgCurrentLibxmlErrcxtRef() = errcxt;
 
 	return errcxt;
 }
@@ -1340,9 +1361,9 @@ pg_xml_done(PgXmlErrorContext *errcxt, bool isError)
 	if (cur_errcxt != errcxt)
 		elog(WARNING, "libxml error handling state is out of sync with xml.c");
 
-	/* Restore the saved handlers */
+	/* Restore the saved handler */
 	xmlSetStructuredErrorFunc(errcxt->saved_errcxt, errcxt->saved_errfunc);
-	xmlSetExternalEntityLoader(errcxt->saved_entityfunc);
+	*PgCurrentLibxmlErrcxtRef() = errcxt->prev;
 
 	/*
 	 * Mark the struct as invalid, just in case somebody somehow manages to
@@ -1353,6 +1374,67 @@ pg_xml_done(PgXmlErrorContext *errcxt, bool isError)
 	/* Release memory */
 	pfree(errcxt->err_buf.data);
 	pfree(errcxt);
+}
+
+/*
+ * xml_resume_hook --- reinstall this backend's libxml error handler
+ *
+ * Runs after a fiber resumes from a park, with the backend's own roots
+ * current.  The thread may have run another session meanwhile, which left its
+ * own handler, or none, in libxml's thread-local; put ours back.
+ */
+static void
+xml_resume_hook(void)
+{
+	PgXmlErrorContext *errcxt;
+
+	if (CurrentPgBackend == NULL)
+		return;
+	errcxt = (PgXmlErrorContext *) *PgCurrentLibxmlErrcxtRef();
+	if (errcxt != NULL)
+		xmlSetStructuredErrorFunc(errcxt, xml_errorHandler);
+}
+
+/*
+ * pg_xml_ctxt_seterror --- attach errcxt's structured error handler directly to
+ * a parser context (libxml2 >= 2.13), so parse errors route to errcxt without
+ * touching the OS-thread-global handler.  On older libxml2 this is a no-op and
+ * the global installed by pg_xml_init() catches the errors (legacy path).  Call
+ * right after creating the parser context and before parsing.
+ *
+ * Not static: exported for use by contrib/xml2, which parses XML documents
+ * with its own xmlNewParserCtxt()/xmlXPathNewContext() call sites (see the
+ * "exported for use by contrib/xml2" note on pg_xml_init above).  There is no
+ * shared header declaration because the parameter types are libxml types that
+ * xml.h deliberately does not expose to callers built without libxml headers;
+ * contrib/xml2 declares matching extern prototypes locally, mirroring how it
+ * already does for pgxml_parser_init.
+ */
+void
+pg_xml_ctxt_seterror(PgXmlErrorContext *errcxt, xmlParserCtxtPtr ctxt)
+{
+#ifdef HAVE_XML_PER_CTXT_ERRHANDLER
+	if (ctxt != NULL)
+		xmlCtxtSetErrorHandler(ctxt, xml_errorHandler, (void *) errcxt);
+#else
+	(void) errcxt;
+	(void) ctxt;
+#endif
+}
+
+/*
+ * pg_xml_xpath_seterror --- same, for an xpath context (libxml2 >= 2.13).
+ */
+void
+pg_xml_xpath_seterror(PgXmlErrorContext *errcxt, xmlXPathContextPtr xpathctx)
+{
+#ifdef HAVE_XML_PER_CTXT_ERRHANDLER
+	if (xpathctx != NULL)
+		xmlXPathSetErrorHandler(xpathctx, xml_errorHandler, (void *) errcxt);
+#else
+	(void) errcxt;
+	(void) xpathctx;
+#endif
 }
 
 
@@ -1861,6 +1943,7 @@ xml_parse(text *data, XmlOptionType xmloption_arg,
 			if (ctxt == NULL || xmlerrcxt->err_occurred)
 				xml_ereport(xmlerrcxt, ERROR, ERRCODE_OUT_OF_MEMORY,
 							"could not allocate parser context");
+			pg_xml_ctxt_seterror(xmlerrcxt, ctxt);
 
 			doc = xmlCtxtReadDoc(ctxt, utf8string,
 								 NULL,	/* no URL */
@@ -4505,6 +4588,7 @@ xpath_internal(text *xpath_expr_text, xmltype *data, ArrayType *namespaces,
 		if (ctxt == NULL || xmlerrcxt->err_occurred)
 			xml_ereport(xmlerrcxt, ERROR, ERRCODE_OUT_OF_MEMORY,
 						"could not allocate parser context");
+		pg_xml_ctxt_seterror(xmlerrcxt, ctxt);
 		doc = xmlCtxtReadMemory(ctxt, (char *) string + xmldecl_len,
 								len - xmldecl_len, NULL, NULL, 0);
 		if (doc == NULL || xmlerrcxt->err_occurred)
@@ -4514,6 +4598,7 @@ xpath_internal(text *xpath_expr_text, xmltype *data, ArrayType *namespaces,
 		if (xpathctx == NULL || xmlerrcxt->err_occurred)
 			xml_ereport(xmlerrcxt, ERROR, ERRCODE_OUT_OF_MEMORY,
 						"could not allocate XPath context");
+		pg_xml_xpath_seterror(xmlerrcxt, xpathctx);
 		xpathctx->node = (xmlNodePtr) doc;
 
 		/* register namespaces, if any */
@@ -4851,6 +4936,7 @@ XmlTableSetDocument(TableFuncScanState *state, Datum value)
 		if (xpathcxt == NULL || xtCxt->xmlerrcxt->err_occurred)
 			xml_ereport(xtCxt->xmlerrcxt, ERROR, ERRCODE_OUT_OF_MEMORY,
 						"could not allocate XPath context");
+		pg_xml_xpath_seterror(xtCxt->xmlerrcxt, xpathcxt);
 		xpathcxt->node = (xmlNodePtr) doc;
 	}
 	PG_CATCH();

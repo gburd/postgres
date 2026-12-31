@@ -98,4 +98,11 @@ extern pg_tzenum *pg_tzenumerate_start(void);
 extern pg_tz *pg_tzenumerate_next(pg_tzenum *dir);
 extern void pg_tzenumerate_end(pg_tzenum *dir);
 
+#ifndef PgCurrentSessionTimeZoneRef
+extern pg_tz **PgCurrentSessionTimeZoneRef(void);
+#endif
+#ifndef PgCurrentLogTimeZoneRef
+extern pg_tz **PgCurrentLogTimeZoneRef(void);
+#endif
+
 #endif							/* _PGTIME_H */

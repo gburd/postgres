@@ -27,10 +27,15 @@
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/tablespace.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#ifndef WIN32
+#include "port/pg_pthread.h"
+#endif
 #include "storage/lock.h"
 #include "utils/array.h"
 #include "utils/attoptcache.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -617,12 +622,115 @@ static relopt_gen **relOpts = NULL;
 static uint32 last_assigned_kind = RELOPT_KIND_LAST_DEFAULT;
 
 static int	num_custom_options = 0;
+static int max_custom_options = 0;
 static relopt_gen **custom_options = NULL;
 static bool need_initialization = true;
 
+#ifndef WIN32
+static pthread_mutex_t ThreadedRelOptionsMutex = PTHREAD_MUTEX_INITIALIZER;
+#define ThreadedRelOptionsMutexDepth (*PgCurrentThreadedRelOptionsMutexDepthRef())
+#endif
+/*
+ * Custom reloptions are process-global, so they must not be parented under a
+ * backend carrier's TopMemoryContext, which is deleted when that logical
+ * backend exits.
+ */
+static MemoryContext ThreadedRelOptionsMemoryContext = NULL;
+
+static bool ThreadedRelOptionsLock(void);
+static void ThreadedRelOptionsUnlock(bool locked);
+static MemoryContext RelOptionsGlobalMemoryContext(void);
 static void initialize_reloptions(void);
 static void parse_one_reloption(relopt_value *option, char *text_str,
 								int text_len, bool validate);
+
+static bool
+ThreadedRelOptionsLock(void)
+{
+#ifndef WIN32
+	int			rc;
+
+	if (ThreadedRelOptionsMutexDepth++ > 0)
+		return false;
+
+	HOLD_INTERRUPTS();
+	rc = pthread_mutex_lock(&ThreadedRelOptionsMutex);
+	if (rc != 0)
+	{
+		ThreadedRelOptionsMutexDepth--;
+		RESUME_INTERRUPTS();
+		errno = rc;
+		ereport(FATAL,
+				(errmsg("could not enter threaded reloptions critical section: %m")));
+	}
+
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void
+ThreadedRelOptionsUnlock(bool locked)
+{
+#ifndef WIN32
+	int			rc;
+
+	/*
+	 * Drive off the depth counter rather than asserting it is positive.  The
+	 * locked regions here can reach ereport(ERROR)/elog(ERROR) during unwind
+	 * under ordinary conditions -- e.g. a palloc/pstrdup failure inside the
+	 * PG_TRY blocks in add_reloption() and allocate_reloption() whose
+	 * PG_CATCH calls this function while unwinding.  errfinish() (elog.c)
+	 * unconditionally resets InterruptHoldoffCount to 0 while unwinding ANY
+	 * error, and that reset can run before the PG_CATCH unlock does -- so by
+	 * the time we get here the depth may legitimately already be 0.
+	 * Asserting would turn an ordinary SQL error into a crash.  Same hazard,
+	 * same shape of fix as the dfmgr critical section and
+	 * the sibling GUC critical section (guc.c).
+	 */
+	if (ThreadedRelOptionsMutexDepth == 0)
+		return;
+
+	ThreadedRelOptionsMutexDepth--;
+
+	if (!locked)
+		return;
+
+	rc = pthread_mutex_unlock(&ThreadedRelOptionsMutex);
+
+	/*
+	 * Likewise tolerate a holdoff count already reset to 0 by an intervening
+	 * error unwind; only undo our own HOLD_INTERRUPTS() if it survived.
+	 * A plain RESUME_INTERRUPTS() would trip its own
+	 * Assert(InterruptHoldoffCount > 0) on those ordinary error paths.
+	 */
+	if (InterruptHoldoffCount > 0)
+		InterruptHoldoffCount--;
+
+	if (rc != 0)
+	{
+		errno = rc;
+		elog(FATAL, "could not leave threaded reloptions critical section: %m");
+	}
+#else
+	(void) locked;
+#endif
+}
+
+static MemoryContext
+RelOptionsGlobalMemoryContext(void)
+{
+#ifndef WIN32
+	Assert(ThreadedRelOptionsMutexDepth > 0);
+#endif
+	if (ThreadedRelOptionsMemoryContext == NULL)
+		ThreadedRelOptionsMemoryContext =
+			AllocSetContextCreate(NULL,
+								  "ThreadedRelOptions",
+								  ALLOCSET_DEFAULT_SIZES);
+	return ThreadedRelOptionsMemoryContext;
+}
 
 /*
  * Get the length of a string reloption (either default or the user-defined
@@ -757,7 +865,7 @@ initialize_reloptions(void)
 
 	if (relOpts)
 		pfree(relOpts);
-	relOpts = MemoryContextAlloc(TopMemoryContext,
+	relOpts = MemoryContextAlloc(RelOptionsGlobalMemoryContext(),
 								 (j + 1) * sizeof(relopt_gen *));
 
 	j = 0;
@@ -834,13 +942,25 @@ initialize_reloptions(void)
 relopt_kind
 add_reloption_kind(void)
 {
+	bool		locked;
+	relopt_kind result;
+
+	locked = ThreadedRelOptionsLock();
+
 	/* don't hand out the last bit so that the enum's behavior is portable */
 	if (last_assigned_kind >= RELOPT_KIND_MAX)
+	{
+		ThreadedRelOptionsUnlock(locked);
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("user-defined relation parameter types limit exceeded")));
+	}
+
 	last_assigned_kind <<= 1;
-	return (relopt_kind) last_assigned_kind;
+	result = (relopt_kind) last_assigned_kind;
+
+	ThreadedRelOptionsUnlock(locked);
+	return result;
 }
 
 /*
@@ -851,29 +971,43 @@ add_reloption_kind(void)
 static void
 add_reloption(relopt_gen *newoption)
 {
-	static int	max_custom_options = 0;
+	bool		locked;
 
-	if (num_custom_options >= max_custom_options)
+	locked = ThreadedRelOptionsLock();
+
+	PG_TRY();
 	{
-		MemoryContext oldcxt;
-
-		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-
-		if (max_custom_options == 0)
+		if (num_custom_options >= max_custom_options)
 		{
-			max_custom_options = 8;
-			custom_options = palloc_array(relopt_gen *, max_custom_options);
+			MemoryContext oldcxt;
+
+			oldcxt = MemoryContextSwitchTo(RelOptionsGlobalMemoryContext());
+
+			if (max_custom_options == 0)
+			{
+				max_custom_options = 8;
+				custom_options = palloc(max_custom_options * sizeof(relopt_gen *));
+			}
+			else
+			{
+				max_custom_options *= 2;
+				custom_options = repalloc(custom_options,
+										  max_custom_options * sizeof(relopt_gen *));
+			}
+			MemoryContextSwitchTo(oldcxt);
 		}
-		else
-		{
-			max_custom_options *= 2;
-			custom_options = repalloc_array(custom_options, relopt_gen *, max_custom_options);
-		}
-		MemoryContextSwitchTo(oldcxt);
+		custom_options[num_custom_options++] = newoption;
+
+		need_initialization = true;
 	}
-	custom_options[num_custom_options++] = newoption;
+	PG_CATCH();
+	{
+		ThreadedRelOptionsUnlock(locked);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
-	need_initialization = true;
+	ThreadedRelOptionsUnlock(locked);
 }
 
 /*
@@ -926,14 +1060,10 @@ static relopt_gen *
 allocate_reloption(uint32 kinds, int type, const char *name, const char *desc,
 				   LOCKMODE lockmode)
 {
-	MemoryContext oldcxt;
+	bool		locked = false;
+	MemoryContext oldcxt = NULL;
 	size_t		size;
 	relopt_gen *newoption;
-
-	if (kinds != RELOPT_KIND_LOCAL)
-		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	else
-		oldcxt = NULL;
 
 	switch (type)
 	{
@@ -960,20 +1090,38 @@ allocate_reloption(uint32 kinds, int type, const char *name, const char *desc,
 			return NULL;		/* keep compiler quiet */
 	}
 
-	newoption = palloc(size);
+	if (kinds != RELOPT_KIND_LOCAL)
+	{
+		locked = ThreadedRelOptionsLock();
+		oldcxt = MemoryContextSwitchTo(RelOptionsGlobalMemoryContext());
+	}
 
-	newoption->name = pstrdup(name);
-	if (desc)
-		newoption->desc = pstrdup(desc);
-	else
-		newoption->desc = NULL;
-	newoption->kinds = kinds;
-	newoption->namelen = strlen(name);
-	newoption->type = type;
-	newoption->lockmode = lockmode;
+	PG_TRY();
+	{
+		newoption = palloc(size);
+
+		newoption->name = pstrdup(name);
+		if (desc)
+			newoption->desc = pstrdup(desc);
+		else
+			newoption->desc = NULL;
+		newoption->kinds = kinds;
+		newoption->namelen = strlen(name);
+		newoption->type = type;
+		newoption->lockmode = lockmode;
+	}
+	PG_CATCH();
+	{
+		if (oldcxt != NULL)
+			MemoryContextSwitchTo(oldcxt);
+		ThreadedRelOptionsUnlock(locked);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	if (oldcxt != NULL)
 		MemoryContextSwitchTo(oldcxt);
+	ThreadedRelOptionsUnlock(locked);
 
 	return newoption;
 }
@@ -1274,7 +1422,23 @@ init_string_reloption(uint32 kinds, const char *name, const char *desc,
 		if (kinds == RELOPT_KIND_LOCAL)
 			newoption->default_val = strdup(default_val);
 		else
-			newoption->default_val = MemoryContextStrdup(TopMemoryContext, default_val);
+		{
+			bool		locked;
+
+			locked = ThreadedRelOptionsLock();
+			PG_TRY();
+			{
+				newoption->default_val =
+					MemoryContextStrdup(RelOptionsGlobalMemoryContext(), default_val);
+			}
+			PG_CATCH();
+			{
+				ThreadedRelOptionsUnlock(locked);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			ThreadedRelOptionsUnlock(locked);
+		}
 		newoption->default_len = strlen(default_val);
 		newoption->default_isnull = false;
 	}
@@ -1712,33 +1876,46 @@ parseRelOptions(Datum options, bool validate, relopt_kind kind,
 				int *numrelopts)
 {
 	relopt_value *reloptions = NULL;
+	bool		locked;
 	int			numoptions = 0;
 	int			i;
 	int			j;
 
-	if (need_initialization)
-		initialize_reloptions();
+	locked = ThreadedRelOptionsLock();
 
-	/* Build a list of expected options, based on kind */
-
-	for (i = 0; relOpts[i]; i++)
-		if (relOpts[i]->kinds & kind)
-			numoptions++;
-
-	if (numoptions > 0)
+	PG_TRY();
 	{
-		reloptions = palloc_array(relopt_value, numoptions);
+		if (need_initialization)
+			initialize_reloptions();
 
-		for (i = 0, j = 0; relOpts[i]; i++)
-		{
+		/* Build a list of expected options, based on kind. */
+		for (i = 0; relOpts[i]; i++)
 			if (relOpts[i]->kinds & kind)
+				numoptions++;
+
+		if (numoptions > 0)
+		{
+			reloptions = palloc(numoptions * sizeof(relopt_value));
+
+			for (i = 0, j = 0; relOpts[i]; i++)
 			{
-				reloptions[j].gen = relOpts[i];
-				reloptions[j].isset = false;
-				j++;
+				if (relOpts[i]->kinds & kind)
+				{
+					reloptions[j].gen = relOpts[i];
+					reloptions[j].isset = false;
+					j++;
+				}
 			}
 		}
 	}
+	PG_CATCH();
+	{
+		ThreadedRelOptionsUnlock(locked);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	ThreadedRelOptionsUnlock(locked);
 
 	/* Done if no options */
 	if (DatumGetPointer(options) != NULL)
@@ -2079,7 +2256,7 @@ static const relopt_parse_elt stdRdOptionsTab[] = {
 	{"autovacuum_analyze_threshold", RELOPT_TYPE_INT,
 	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, analyze_threshold)},
 	{"autovacuum_vacuum_cost_limit", RELOPT_TYPE_INT,
-	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, vacuum_cost_limit)},
+	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, relopt_vacuum_cost_limit)},
 	{"autovacuum_freeze_min_age", RELOPT_TYPE_INT,
 	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, freeze_min_age)},
 	{"autovacuum_freeze_max_age", RELOPT_TYPE_INT,
@@ -2101,7 +2278,7 @@ static const relopt_parse_elt stdRdOptionsTab[] = {
 	{"toast_value_type", RELOPT_TYPE_ENUM,
 	offsetof(StdRdOptions, toast_value_type)},
 	{"autovacuum_vacuum_cost_delay", RELOPT_TYPE_REAL,
-	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, vacuum_cost_delay)},
+	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, relopt_vacuum_cost_delay)},
 	{"autovacuum_vacuum_scale_factor", RELOPT_TYPE_REAL,
 	offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, vacuum_scale_factor)},
 	{"autovacuum_vacuum_insert_scale_factor", RELOPT_TYPE_REAL,
@@ -2115,9 +2292,9 @@ static const relopt_parse_elt stdRdOptionsTab[] = {
 	{"vacuum_index_cleanup", RELOPT_TYPE_ENUM,
 	offsetof(StdRdOptions, vacuum_index_cleanup)},
 	{"vacuum_truncate", RELOPT_TYPE_TERNARY,
-	offsetof(StdRdOptions, vacuum_truncate)},
+	offsetof(StdRdOptions, relopt_vacuum_truncate)},
 	{"vacuum_max_eager_freeze_failure_rate", RELOPT_TYPE_REAL,
-	offsetof(StdRdOptions, vacuum_max_eager_freeze_failure_rate)}
+	offsetof(StdRdOptions, relopt_vacuum_max_eager_freeze_failure_rate)}
 };
 
 /*
@@ -2434,10 +2611,10 @@ bytea *
 tablespace_reloptions(Datum reloptions, bool validate)
 {
 	static const relopt_parse_elt tab[] = {
-		{"random_page_cost", RELOPT_TYPE_REAL, offsetof(TableSpaceOpts, random_page_cost)},
-		{"seq_page_cost", RELOPT_TYPE_REAL, offsetof(TableSpaceOpts, seq_page_cost)},
-		{"effective_io_concurrency", RELOPT_TYPE_INT, offsetof(TableSpaceOpts, effective_io_concurrency)},
-		{"maintenance_io_concurrency", RELOPT_TYPE_INT, offsetof(TableSpaceOpts, maintenance_io_concurrency)}
+		{"random_page_cost", RELOPT_TYPE_REAL, offsetof(TableSpaceOpts, spc_random_page_cost)},
+		{"seq_page_cost", RELOPT_TYPE_REAL, offsetof(TableSpaceOpts, spc_seq_page_cost)},
+		{"effective_io_concurrency", RELOPT_TYPE_INT, offsetof(TableSpaceOpts, spc_effective_io_concurrency)},
+		{"maintenance_io_concurrency", RELOPT_TYPE_INT, offsetof(TableSpaceOpts, spc_maintenance_io_concurrency)}
 	};
 
 	return (bytea *) build_reloptions(reloptions, validate,
@@ -2456,30 +2633,44 @@ LOCKMODE
 AlterTableGetRelOptionsLockLevel(List *defList)
 {
 	LOCKMODE	lockmode = NoLock;
+	bool		locked;
 	ListCell   *cell;
 
 	if (defList == NIL)
 		return AccessExclusiveLock;
 
-	if (need_initialization)
-		initialize_reloptions();
+	locked = ThreadedRelOptionsLock();
 
-	foreach(cell, defList)
+	PG_TRY();
 	{
-		DefElem    *def = (DefElem *) lfirst(cell);
-		int			i;
+		if (need_initialization)
+			initialize_reloptions();
 
-		for (i = 0; relOpts[i]; i++)
+		foreach(cell, defList)
 		{
-			if (strncmp(relOpts[i]->name,
-						def->defname,
-						relOpts[i]->namelen + 1) == 0)
+			DefElem    *def = (DefElem *) lfirst(cell);
+			int			i;
+
+			for (i = 0; relOpts[i]; i++)
 			{
-				if (lockmode < relOpts[i]->lockmode)
-					lockmode = relOpts[i]->lockmode;
+				if (strncmp(relOpts[i]->name,
+							def->defname,
+							relOpts[i]->namelen + 1) == 0)
+				{
+					if (lockmode < relOpts[i]->lockmode)
+						lockmode = relOpts[i]->lockmode;
+				}
 			}
 		}
 	}
+	PG_CATCH();
+	{
+		ThreadedRelOptionsUnlock(locked);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	ThreadedRelOptionsUnlock(locked);
 
 	return lockmode;
 }

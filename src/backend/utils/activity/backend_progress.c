@@ -99,7 +99,7 @@ pgstat_progress_parallel_incr_param(int index, int64 incr)
 	 */
 	if (IsParallelWorker())
 	{
-		static StringInfoData progress_message;
+		StringInfoData progress_message;
 
 		pq_beginmessage(&progress_message, PqParallelMsg_Progress);
 		pq_sendint32(&progress_message, index);

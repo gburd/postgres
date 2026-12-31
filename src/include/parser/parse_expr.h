@@ -22,4 +22,8 @@ extern Node *transformExpr(ParseState *pstate, Node *expr, ParseExprKind exprKin
 
 extern const char *ParseExprKindName(ParseExprKind exprKind);
 
+#ifndef PgCurrentTransformNullEqualsRef
+extern bool *PgCurrentTransformNullEqualsRef(void);
+#endif
+
 #endif							/* PARSE_EXPR_H */

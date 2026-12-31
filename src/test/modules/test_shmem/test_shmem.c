@@ -20,12 +20,17 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/shmem.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "test_shmem",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 typedef struct TestShmemData
 {
@@ -34,14 +39,52 @@ typedef struct TestShmemData
 	char		dummy_data[FLEXIBLE_ARRAY_MEMBER];
 } TestShmemData;
 
+/* Points into shared memory; set once and the same in every backend. */
 static TestShmemData *TestShmem;
 
 #define DEFAULT_TEST_AREA_BYTES sizeof(TestShmemData)
 #define MAX_TEST_AREA_BYTES 1000000
 
-static bool attached_or_initialized = false;
-static int	test_shmem_area_size = DEFAULT_TEST_AREA_BYTES;
-static bool test_shmem_guc_defined = false;
+/*
+ * Whether this backend has attached to or initialized the area, the area size
+ * it requests, and whether its GUC table has test_shmem.area_size yet.  A
+ * threaded runtime runs many backends in one process, each with its own GUC
+ * table, so all three are per session.
+ */
+typedef struct TestShmemSessionState
+{
+	bool		initialized;
+	bool		attached_or_initialized;
+	int			area_size;
+	bool		guc_defined;
+} TestShmemSessionState;
+
+static TestShmemSessionState *
+test_shmem_session_state(void)
+{
+	TestShmemSessionState *state;
+
+	state = (TestShmemSessionState *)
+		PgSessionEnsureExtensionPrivateState("test_shmem.session",
+											 sizeof(TestShmemSessionState),
+											 NULL);
+	if (!state->initialized)
+	{
+		state->area_size = DEFAULT_TEST_AREA_BYTES;
+		state->initialized = true;
+	}
+	return state;
+}
+
+static int *
+test_shmem_area_size_ref(void)
+{
+	return &test_shmem_session_state()->area_size;
+}
+
+#define attached_or_initialized (test_shmem_session_state()->attached_or_initialized)
+#define test_shmem_area_size (test_shmem_session_state()->area_size)
+#define test_shmem_guc_defined (test_shmem_session_state()->guc_defined)
 
 static void test_shmem_request(void *arg);
 static void test_shmem_init(void *arg);
@@ -115,6 +158,9 @@ _PG_init(void)
 								GUC_UNIT_BYTE,
 								NULL, NULL, NULL);
 		MarkGUCPrefixReserved("test_shmem");
+		if (process_shared_preload_libraries_in_progress)
+			RegisterCustomGUCSessionAccessorInt("test_shmem.area_size",
+												test_shmem_area_size_ref);
 		test_shmem_guc_defined = true;
 	}
 	RegisterShmemCallbacks(&TestShmemCallbacks);

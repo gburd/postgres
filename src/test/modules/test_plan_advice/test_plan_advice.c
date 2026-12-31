@@ -22,11 +22,34 @@
 #include "fmgr.h"
 #include "optimizer/optimizer.h"
 #include "pg_plan_advice.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "test_plan_advice",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
-static bool in_recursion = false;
+/*
+ * Set while this module replans a query, so the nested planning does not
+ * recurse into it again.  It is per session, since sessions plan concurrently.
+ */
+typedef struct TestPlanAdviceSessionState
+{
+	bool		in_recursion;
+} TestPlanAdviceSessionState;
+
+static TestPlanAdviceSessionState *
+test_plan_advice_session_state(void)
+{
+	return (TestPlanAdviceSessionState *)
+		PgSessionEnsureExtensionPrivateState("test_plan_advice.session",
+											 sizeof(TestPlanAdviceSessionState),
+											 NULL);
+}
+
+#define in_recursion (test_plan_advice_session_state()->in_recursion)
 
 static char *test_plan_advice_advisor(PlannerGlobal *glob,
 									  Query *parse,

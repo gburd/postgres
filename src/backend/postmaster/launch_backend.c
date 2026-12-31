@@ -31,10 +31,20 @@
 
 #include "postgres.h"
 
+#include <errno.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <sys/time.h>
 #include <unistd.h>
 
+#include "access/xact.h"
+#include "common/pg_prng.h"
 #include "libpq/libpq-be.h"
+#include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "nodes/queryjumble.h"
+#include "pgtime.h"
 #include "postmaster/autovacuum.h"
 #include "postmaster/bgworker_internals.h"
 #include "postmaster/bgwriter.h"
@@ -50,13 +60,19 @@
 #include "storage/dsm.h"
 #include "storage/io_worker.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
 #include "storage/pg_shmem.h"
 #include "storage/shmem_internal.h"
+#include "storage/waiteventset.h"
 #include "tcop/backend_startup.h"
+#include "tcop/tcopprot.h"
+#include "utils/backend_runtime.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/pgstat_internal.h"
+#include "utils/timestamp.h"
 
 #ifdef EXEC_BACKEND
-#include "nodes/queryjumble.h"
 #include "portability/instr_time.h"
 #include "storage/pg_shmem.h"
 #include "storage/spin.h"
@@ -66,6 +82,7 @@
 #ifdef EXEC_BACKEND
 
 #include "common/file_utils.h"
+#include "storage/aio.h"			/* io_method / IOMETHOD_WORKER for the child remap */
 #include "storage/fd.h"
 #include "storage/lwlock.h"
 #include "storage/pmsignal.h"
@@ -113,7 +130,7 @@ typedef struct
 	pg_time_t	first_syslogger_file_time;
 	bool		redirection_done;
 	bool		IsBinaryUpgrade;
-	bool		query_id_enabled;
+	bool		saved_query_id_enabled;
 	int			max_safe_fds;
 	int			MaxBackends;
 	int			num_pmchild_slots;
@@ -128,7 +145,7 @@ typedef struct
 	char		my_exec_path[MAXPGPATH];
 	char		pkglib_path[MAXPGPATH];
 
-	int			MyPMChildSlot;
+	int			saved_my_pmchild_slot;
 
 	int32		timing_tsc_frequency_khz;
 
@@ -176,7 +193,7 @@ typedef struct
 	bool		shmem_attach;
 } child_process_kind;
 
-static child_process_kind child_process_kinds[] = {
+static const child_process_kind child_process_kinds[] = {
 #define PG_PROCTYPE(bktype, bkcategory, description, main_func, shmem_attach) \
 	[bktype] = {description, main_func, shmem_attach},
 #include "postmaster/proctypelist.h"
@@ -722,7 +739,7 @@ save_backend_variables(BackendParameters *param,
 
 	strlcpy(param->DataDir, DataDir, MAXPGPATH);
 
-	param->MyPMChildSlot = child_slot;
+	param->saved_my_pmchild_slot = child_slot;
 
 #ifdef WIN32
 	param->ShmemProtectiveRegion = ShmemProtectiveRegion;
@@ -747,7 +764,7 @@ save_backend_variables(BackendParameters *param,
 
 	param->redirection_done = redirection_done;
 	param->IsBinaryUpgrade = IsBinaryUpgrade;
-	param->query_id_enabled = query_id_enabled;
+	param->saved_query_id_enabled = query_id_enabled;
 	param->max_safe_fds = max_safe_fds;
 
 	param->MaxBackends = MaxBackends;
@@ -978,7 +995,7 @@ restore_backend_variables(BackendParameters *param)
 
 	SetDataDir(param->DataDir);
 
-	MyPMChildSlot = param->MyPMChildSlot;
+	MyPMChildSlot = param->saved_my_pmchild_slot;
 
 #ifdef WIN32
 	ShmemProtectiveRegion = param->ShmemProtectiveRegion;
@@ -1003,7 +1020,7 @@ restore_backend_variables(BackendParameters *param)
 
 	redirection_done = param->redirection_done;
 	IsBinaryUpgrade = param->IsBinaryUpgrade;
-	query_id_enabled = param->query_id_enabled;
+	query_id_enabled = param->saved_query_id_enabled;
 	max_safe_fds = param->max_safe_fds;
 
 	MaxBackends = param->MaxBackends;

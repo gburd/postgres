@@ -2540,9 +2540,6 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 			"yyyy-mm-dd\"T\"HH24:MI:SS"
 		};
 
-		/* cache for format texts */
-		static text *fmt_txt[lengthof(fmt_str)] = {0};
-
 		/*
 		 * Check for optional precision for methods other than .datetime() and
 		 * .date()
@@ -2571,17 +2568,16 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 		for (size_t i = 0; i < lengthof(fmt_str); i++)
 		{
 			ErrorSaveContext escontext = {T_ErrorSaveContext};
+			text	   *fmt_txt;
 
-			if (!fmt_txt[i])
-			{
-				MemoryContext oldcxt =
-					MemoryContextSwitchTo(TopMemoryContext);
+			/*
+			 * Build the format text in the current context.  It must not be
+			 * cached in a static: a threaded backend's TopMemoryContext is
+			 * its own, and goes away when the session ends.
+			 */
+			fmt_txt = cstring_to_text(fmt_str[i]);
 
-				fmt_txt[i] = cstring_to_text(fmt_str[i]);
-				MemoryContextSwitchTo(oldcxt);
-			}
-
-			value = parse_datetime(datetime, fmt_txt[i], collid, true,
+			value = parse_datetime(datetime, fmt_txt, collid, true,
 								   &typid, &typmod, &tz,
 								   (Node *) &escontext);
 

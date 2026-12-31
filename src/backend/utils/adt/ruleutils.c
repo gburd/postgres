@@ -58,6 +58,7 @@
 #include "rewrite/rewriteManip.h"
 #include "rewrite/rewriteSupport.h"
 #include "utils/array.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -330,14 +331,34 @@ typedef void (*rsv_callback) (Node *node, deparse_context *context,
  * Global data
  * ----------
  */
-static SPIPlanPtr plan_getrulebyoid = NULL;
+#define plan_getrulebyoid (*PgCurrentRuleutilsRuleByOidPlanRef())
 static const char *const query_getrulebyoid = "SELECT * FROM pg_catalog.pg_rewrite WHERE oid = $1";
-static SPIPlanPtr plan_getviewrule = NULL;
+#define plan_getviewrule (*PgCurrentRuleutilsViewRulePlanRef())
 static const char *const query_getviewrule = "SELECT * FROM pg_catalog.pg_rewrite WHERE ev_class = $1 AND rulename = $2";
 
-/* GUC parameters */
-bool		quote_all_identifiers = false;
+/*
+ * RuleUtilsResetSessionCachedPlans -
+ *
+ * Free the plans that this module keeps for the life of a session.  This must
+ * run before the plan cache is reset, which expects no saved plans to be
+ * left.
+ */
+void
+RuleUtilsResetSessionCachedPlans(PgSession *session)
+{
+	Assert(session != NULL);
 
+	if (session->catalog_lookup.ruleutils_rule_by_oid_plan != NULL)
+	{
+		SPI_freeplan(session->catalog_lookup.ruleutils_rule_by_oid_plan);
+		session->catalog_lookup.ruleutils_rule_by_oid_plan = NULL;
+	}
+	if (session->catalog_lookup.ruleutils_view_rule_plan != NULL)
+	{
+		SPI_freeplan(session->catalog_lookup.ruleutils_view_rule_plan);
+		session->catalog_lookup.ruleutils_view_rule_plan = NULL;
+	}
+}
 
 /* ----------
  * Local functions

@@ -23,9 +23,12 @@
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
 #include "storage/fd.h"
 #include "storage/shmem.h"
+#include "utils/backend_runtime.h"
 #include "utils/hsearch.h"
+#include "utils/memutils.h"
 
 
 /* signature for PostgreSQL-specific library init function */
@@ -53,11 +56,53 @@ struct DynamicFileList
 #endif
 	void	   *handle;			/* a handle for pg_dl* functions */
 	const Pg_magic_struct *magic;	/* Location of module's magic block */
+	bool		preloaded;		/* loaded by shared_preload_libraries */
 	char		filename[FLEXIBLE_ARRAY_MEMBER];	/* Full pathname of file */
 };
 
 static DynamicFileList *file_list = NULL;
 static DynamicFileList *file_tail = NULL;
+
+/*
+ * dfmgr's write path (internal_load_library(): file_list/file_tail link-in,
+ * plus find_rendezvous_variable()'s lazy hash creation and hash_search(...,
+ * HASH_ENTER) below) mutates runtime-global state with no other locking.
+ * Several carrier OS threads share ONE address space and can each call
+ * load_external_function()/load_file() concurrently (e.g. two sessions on
+ * separate carriers independently first-referencing the same C function or
+ * LOADing the same library) -- a genuine data race on the file_list linked
+ * list and the rendezvous hash's dynahash internals (hash_create() is not
+ * safe for concurrent first-creation into the same HTAB* slot; hash_search()
+ * HASH_ENTER on a non-partitioned, non-shared HTAB has no internal locking at
+ * all, see dynahash.c).
+ *
+ * Serialize with the same fiber-aware critical section pattern already used
+ * for the threaded GUC and reloptions critical sections (guc.c, reloptions.c).
+ * This MUST be fiber-aware, not a raw pthread_mutex_lock: internal_load_library
+ * calls call_module_init_function(), which runs the loaded module's arbitrary
+ * _PG_init(), and essentially every real extension's _PG_init() calls
+ * DefineCustomXXXVariable()/MarkGUCPrefixReserved(), which take the threaded
+ * GUC critical section.  That GUC lock is a fiber-aware
+ * xtc_amutex that PARKS (yields the carrier loop) on contention rather than
+ * blocking the OS thread.  If dfmgr's own lock were a raw pthread mutex held
+ * across that nested park, another fiber scheduled onto the same carrier OS
+ * thread while the first is parked could try to enter dfmgr's critical section
+ * and deadlock the carrier (the pthread mutex never blocks the *loop*, only
+ * the current fiber's OS thread -- but the parked owner cannot make progress
+ * to release it because the scheduler cannot resume it off-loop).  Use
+ * xtc_amutex here for exactly the same reason guc.c does.
+ *
+ * The section is the GUC critical section itself, the same recursive amutex
+ * slot, not a second lock.  A module's _PG_init() defines GUCs while holding
+ * it, and a GUC check hook can load a library (client_encoding's looks up a
+ * conversion function), so two locks would be taken in both orders and could
+ * deadlock.  The amutex is recursive per fiber, so either section nests
+ * inside the other.
+ */
+#ifndef WIN32
+#define THREADED_DFMGR_AMUTEX_SLOT 0u	/* shared with guc.c's GUC section */
+#define ThreadedDfmgrMutexDepth (*PgCurrentThreadedDfmgrMutexDepthRef())
+#endif
 
 /* stat() call under Win32 returns an st_ino field, but it has no meaning */
 #ifndef WIN32
@@ -66,13 +111,29 @@ static DynamicFileList *file_tail = NULL;
 #define SAME_INODE(A,B) false
 #endif
 
-char	   *Dynamic_library_path;
-
+static bool ThreadedDfmgrLock(void);
+static void ThreadedDfmgrUnlock(bool locked);
 static void *internal_load_library(const char *libname);
+static void *internal_load_library_locked(const char *libname);
+static void call_module_init_function(DynamicFileList *file_scanner);
+static bool module_needs_session_init(DynamicFileList *file_scanner);
+static void remember_module_session_init(DynamicFileList *file_scanner);
 pg_noreturn static void incompatible_module_error(const char *libname,
 												  const Pg_abi_values *module_magic_data);
+static bool module_backend_model_is_valid(PgBackendModel backend_model);
+static bool module_backend_model_is_compatible(PgBackendModel module_backend_model,
+											   PgBackendModel required_backend_model);
+static const char *module_backend_model_name(PgBackendModel backend_model);
+static void check_module_backend_model(const char *libname,
+									   const Pg_magic_struct *magic,
+									   PgBackendModel required_backend_model);
+pg_noreturn static void incompatible_module_backend_model_error(const char *libname,
+																PgBackendModel module_backend_model,
+																PgBackendModel required_backend_model);
+static DynamicFileList *find_loaded_module_by_handle(void *handle);
 static char *expand_dynamic_library_name(const char *name);
 static void check_restricted_library_name(const char *name);
+static HTAB *create_rendezvous_hash(void);
 
 /* ABI values that module needs to match to be accepted */
 static const Pg_abi_values magic_data = PG_MODULE_ABI_DATA;
@@ -170,7 +231,106 @@ load_file(const char *filename, bool restricted)
 void *
 lookup_external_function(void *filehandle, const char *funcname)
 {
+	DynamicFileList *file_scanner;
+
+	file_scanner = find_loaded_module_by_handle(filehandle);
+	if (file_scanner != NULL)
+		check_module_backend_model(file_scanner->filename,
+								   file_scanner->magic,
+								   PgRuntimeGetExtensionBackendModel());
+
 	return dlsym(filehandle, funcname);
+}
+
+
+static bool
+ThreadedDfmgrLock(void)
+{
+#ifndef WIN32
+	int			rc;
+
+	if (ThreadedDfmgrMutexDepth++ > 0)
+		return false;
+
+	/*
+	 * A die interrupt while this process-wide critical section is held can
+	 * strand other carriers in dlopen()/_PG_init() or the rendezvous hash.
+	 * Match the GUC/reloptions critical sections by deferring interrupts
+	 * until the outermost unlock.
+	 */
+	HOLD_INTERRUPTS();
+
+	rc = 0;
+	if (rc != 0)
+	{
+		ThreadedDfmgrMutexDepth--;
+		RESUME_INTERRUPTS();
+		errno = rc;
+		ereport(FATAL,
+				(errmsg("could not enter threaded dfmgr critical section: %m")));
+	}
+
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void
+ThreadedDfmgrUnlock(bool locked)
+{
+#ifndef WIN32
+	int			rc;
+
+	/*
+	 * Drive everything off the per-carrier depth counter; see the matching
+	 * comment in ThreadedGUCUnlock() (guc.c).
+	 */
+	if (ThreadedDfmgrMutexDepth == 0)
+	{
+		Assert(!locked);
+		return;
+	}
+
+	if (--ThreadedDfmgrMutexDepth > 0)
+	{
+		Assert(!locked);
+		return;
+	}
+
+	/* outermost release */
+	Assert(locked);
+	rc = 0;
+
+	/*
+	 * Normally the matching call here would be RESUME_INTERRUPTS(), undoing
+	 * the HOLD_INTERRUPTS() above.  But unlike guc.c/reloptions.c's locked
+	 * regions, this one (internal_load_library_locked() / the body of
+	 * find_rendezvous_variable()) routinely calls ereport(ERROR) under
+	 * completely ordinary conditions -- a bad library path, an incompatible
+	 * magic block, a backend-model mismatch, or a loaded module's own
+	 * _PG_init() erroring out.  errfinish() unconditionally resets
+	 * InterruptHoldoffCount to 0 while unwinding ANY error (elog.c), and that
+	 * reset can run before this PG_FINALLY block does (e.g. CREATE FUNCTION
+	 * against a bad C library, which src/test/regress/sql/create_function*
+	 * and create_procedure exercise as ordinary, expected-to-ERROR cases). A
+	 * plain RESUME_INTERRUPTS() would then hit its own
+	 * Assert(InterruptHoldoffCount > 0) even though the unlock itself is
+	 * entirely legitimate. Tolerate a count already reset to 0 by an
+	 * intervening error unwind; only decrement if there is something to
+	 * undo.
+	 */
+	if (InterruptHoldoffCount > 0)
+		InterruptHoldoffCount--;
+
+	if (rc != 0)
+	{
+		errno = rc;
+		elog(FATAL, "could not leave threaded dfmgr critical section: %m");
+	}
+#else
+	(void) locked;
+#endif
 }
 
 
@@ -188,11 +348,37 @@ lookup_external_function(void *filehandle, const char *funcname)
 static void *
 internal_load_library(const char *libname)
 {
+	void	   *result;
+	bool		locked;
+
+	locked = ThreadedDfmgrLock();
+	PG_TRY();
+	{
+		result = internal_load_library_locked(libname);
+	}
+	PG_FINALLY();
+	{
+		ThreadedDfmgrUnlock(locked);
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+/*
+ * Actual work for internal_load_library(), called with the threaded dfmgr
+ * critical section held.  Split out purely so the lock/unlock wrapper above
+ * has one clean PG_TRY/PG_FINALLY boundary around the whole scan-load-link
+ * sequence; see the ThreadedDfmgrLock comment near the top of this file for
+ * why the lock exists and why it must be fiber-aware under USE_XTC_CARRIER.
+ */
+static void *
+internal_load_library_locked(const char *libname)
+{
 	DynamicFileList *file_scanner;
 	PGModuleMagicFunction magic_func;
 	char	   *load_error;
 	struct stat stat_buf;
-	PG_init_t	PG_init;
 
 	/*
 	 * Scan the list of loaded FILES to see if the file has been loaded.
@@ -259,21 +445,56 @@ internal_load_library(const char *libname)
 		if (magic_func)
 		{
 			const Pg_magic_struct *magic_data_ptr = (*magic_func) ();
+			PgBackendModel required_backend_model;
 
 			/* Check ABI compatibility fields */
 			if (magic_data_ptr->len != sizeof(Pg_magic_struct) ||
 				memcmp(&magic_data_ptr->abi_fields, &magic_data,
 					   sizeof(Pg_abi_values)) != 0)
 			{
-				/* copy data block before unlinking library */
-				Pg_magic_struct module_magic_data = *magic_data_ptr;
+				Pg_abi_values module_abi_data;
+				Size		abi_offset = offsetof(Pg_magic_struct, abi_fields);
+
+				/*
+				 * Copy only the ABI fields before unlinking the library.  A
+				 * stale module may have a shorter magic block than this build's
+				 * Pg_magic_struct, so copying the whole current struct can read
+				 * past the module's static object.
+				 */
+				MemSet(&module_abi_data, 0, sizeof(module_abi_data));
+				if (magic_data_ptr->len > 0 &&
+					(Size) magic_data_ptr->len > abi_offset)
+				{
+					Size		copylen;
+
+					copylen = Min(sizeof(Pg_abi_values),
+								  (Size) magic_data_ptr->len - abi_offset);
+					memcpy(&module_abi_data, &magic_data_ptr->abi_fields,
+						   copylen);
+				}
 
 				/* try to close library */
 				dlclose(file_scanner->handle);
 				free(file_scanner);
 
 				/* issue suitable complaint */
-				incompatible_module_error(libname, &module_magic_data.abi_fields);
+				incompatible_module_error(libname, &module_abi_data);
+			}
+
+			required_backend_model = PgRuntimeGetExtensionBackendModel();
+			if (!module_backend_model_is_valid(magic_data_ptr->backend_model) ||
+				!module_backend_model_is_compatible(magic_data_ptr->backend_model,
+													required_backend_model))
+			{
+				PgBackendModel module_backend_model = magic_data_ptr->backend_model;
+
+				/* try to close library */
+				dlclose(file_scanner->handle);
+				free(file_scanner);
+
+				incompatible_module_backend_model_error(libname,
+														module_backend_model,
+														required_backend_model);
 			}
 
 			/* Remember the magic block's location for future use */
@@ -291,22 +512,107 @@ internal_load_library(const char *libname)
 					 errhint("Extension libraries are required to use the PG_MODULE_MAGIC macro.")));
 		}
 
-		/*
-		 * If the library has a _PG_init() function, call it.
-		 */
-		PG_init = (PG_init_t) dlsym(file_scanner->handle, "_PG_init");
-		if (PG_init)
-			(*PG_init) ();
+		file_scanner->preloaded = process_shared_preload_libraries_in_progress;
+		call_module_init_function(file_scanner);
 
-		/* OK to link it into list */
+		/*
+		 * OK to link it into list.  Other backends walk the list without the
+		 * dfmgr lock, so the entry must be complete before it is reachable.
+		 */
+		pg_write_barrier();
 		if (file_list == NULL)
 			file_list = file_scanner;
 		else
 			file_tail->next = file_scanner;
 		file_tail = file_scanner;
 	}
+	else
+	{
+		check_module_backend_model(libname,
+								   file_scanner->magic,
+								   PgRuntimeGetExtensionBackendModel());
+		if (module_needs_session_init(file_scanner))
+			call_module_init_function(file_scanner);
+	}
 
 	return file_scanner->handle;
+}
+
+static void
+call_module_init_function(DynamicFileList *file_scanner)
+{
+	PG_init_t	PG_init;
+
+	/*
+	 * If the library has a _PG_init() function, call it.
+	 */
+	PG_init = (PG_init_t) dlsym(file_scanner->handle, "_PG_init");
+	if (PG_init)
+		(*PG_init) ();
+
+	remember_module_session_init(file_scanner);
+}
+
+static bool
+module_needs_session_init(DynamicFileList *file_scanner)
+{
+	List	  **dynamic_library_inits;
+
+	if (!PgRuntimeIsThreadBacked(CurrentPgRuntime) ||
+		CurrentPgSession == NULL)
+		return false;
+
+	/*
+	 * A preloaded module's _PG_init ran once, in the postmaster, and every
+	 * threaded session already has its custom GUCs (SeedPreloadCustomGUCs).
+	 * Running it again would try to define them a second time.
+	 */
+	if (file_scanner->preloaded)
+		return false;
+
+	dynamic_library_inits = PgCurrentSessionDynamicLibraryInitsRef();
+	return !list_member_ptr(*dynamic_library_inits, file_scanner);
+}
+
+static void
+remember_module_session_init(DynamicFileList *file_scanner)
+{
+	List	  **dynamic_library_inits;
+	MemoryContext oldcontext;
+
+	if (!PgRuntimeIsThreadBacked(CurrentPgRuntime) ||
+		CurrentPgSession == NULL)
+		return;
+
+	dynamic_library_inits = PgCurrentSessionDynamicLibraryInitsRef();
+	if (list_member_ptr(*dynamic_library_inits, file_scanner))
+		return;
+
+	oldcontext = MemoryContextSwitchTo(
+		PgSessionGetDynamicLibraryMemoryContext(CurrentPgSession));
+	*dynamic_library_inits = lappend(*dynamic_library_inits, file_scanner);
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Verify all libraries already loaded in this backend can run under the
+ * required backend model.
+ */
+void
+check_loaded_modules_backend_model(PgBackendModel required_backend_model)
+{
+	DynamicFileList *file_scanner;
+
+	if (!module_backend_model_is_valid(required_backend_model))
+		elog(ERROR, "invalid required backend model: %d",
+			 required_backend_model);
+
+	for (file_scanner = file_list;
+		 file_scanner != NULL;
+		 file_scanner = file_scanner->next)
+		check_module_backend_model(file_scanner->filename,
+								   file_scanner->magic,
+								   required_backend_model);
 }
 
 /*
@@ -412,6 +718,104 @@ incompatible_module_error(const char *libname,
 			(errmsg("incompatible library \"%s\": magic block mismatch",
 					libname),
 			 errdetail_internal("%s", details.data)));
+}
+
+static bool
+module_backend_model_is_valid(PgBackendModel backend_model)
+{
+	return backend_model >= PG_BACKEND_MODEL_PROCESS &&
+		backend_model <= PG_BACKEND_MODEL_THREAD_SAFE;
+}
+
+static bool
+module_backend_model_is_compatible(PgBackendModel module_backend_model,
+								   PgBackendModel required_backend_model)
+{
+	if (!module_backend_model_is_valid(module_backend_model) ||
+		!module_backend_model_is_valid(required_backend_model))
+		return false;
+
+	if (required_backend_model == PG_BACKEND_MODEL_PROCESS)
+		return true;
+
+	return module_backend_model == PG_BACKEND_MODEL_THREAD_SAFE;
+}
+
+static const char *
+module_backend_model_name(PgBackendModel backend_model)
+{
+	switch (backend_model)
+	{
+		case PG_BACKEND_MODEL_PROCESS:
+			return "process";
+		case PG_BACKEND_MODEL_THREAD_SAFE:
+			return "thread-safe";
+	}
+
+	return "unknown";
+}
+
+static void
+check_module_backend_model(const char *libname, const Pg_magic_struct *magic,
+						   PgBackendModel required_backend_model)
+{
+	PgBackendModel module_backend_model;
+
+	Assert(magic != NULL);
+
+	module_backend_model = magic->backend_model;
+	if (!module_backend_model_is_valid(module_backend_model) ||
+		!module_backend_model_is_compatible(module_backend_model,
+											required_backend_model))
+		incompatible_module_backend_model_error(libname,
+												module_backend_model,
+												required_backend_model);
+}
+
+/*
+ * Report an error for a module that cannot run under the active backend model.
+ */
+static void
+incompatible_module_backend_model_error(const char *libname,
+										PgBackendModel module_backend_model,
+										PgBackendModel required_backend_model)
+{
+	if (!module_backend_model_is_valid(module_backend_model))
+		ereport(ERROR,
+				(errmsg("incompatible library \"%s\": invalid backend model",
+						libname),
+				 errdetail("Library declares backend model %d.",
+						   module_backend_model)));
+
+	/*
+	 * A valid module is incompatible only when it is process-only and the
+	 * runtime is threaded.  The module is never loaded into the shared address
+	 * space; the hint tells the operator how to use it anyway.
+	 */
+	Assert(module_backend_model == PG_BACKEND_MODEL_PROCESS);
+	ereport(ERROR,
+			(errmsg("library \"%s\" is not supported in the threaded backend runtime",
+					libname),
+			 errdetail("The active backend model is \"%s\", but the library is process-only.",
+					   module_backend_model_name(required_backend_model)),
+			 errhint("Adapt the module for the threaded runtime and mark it with "
+					 "threaded backend model metadata after auditing it.")));
+}
+
+static DynamicFileList *
+find_loaded_module_by_handle(void *handle)
+{
+	DynamicFileList *file_scanner;
+
+	for (file_scanner = file_list;
+		 file_scanner != NULL;
+		 file_scanner = file_scanner->next)
+	{
+		if (file_scanner->handle == handle)
+			return file_scanner;
+	}
+
+	return NULL;
 }
 
 
@@ -663,35 +1067,66 @@ find_in_path(const char *basename, const char *path, const char *path_param,
 void	  **
 find_rendezvous_variable(const char *varName)
 {
-	static HTAB *rendezvousHash = NULL;
-
+	HTAB	  **rendezvous_hash;
 	rendezvousHashEntry *hentry;
 	bool		found;
+	bool		locked;
 
-	/* Create a hashtable if we haven't already done so in this process */
-	if (rendezvousHash == NULL)
+	/*
+	 * The hash pointer's lazy creation (create_rendezvous_hash()) and every
+	 * hash_search() call below race across carrier OS threads exactly like
+	 * internal_load_library()'s file_list -- see the ThreadedDfmgrLock
+	 * comment near the top of this file.  hash_search()'s stable-entry-
+	 * pointer guarantee (dynahash.c) means it is safe to return &hentry->
+	 * varValue and let the caller keep using it after this function (and its
+	 * lock) returns; only the lazy-create + insert must be serialized.
+	 */
+	locked = ThreadedDfmgrLock();
+	PG_TRY();
 	{
-		HASHCTL		ctl;
+		/* Create a hashtable if we haven't already done so in this process */
+		rendezvous_hash = PgCurrentRendezvousHashRef();
+		if (*rendezvous_hash == NULL)
+			*rendezvous_hash = create_rendezvous_hash();
 
-		ctl.keysize = NAMEDATALEN;
-		ctl.entrysize = sizeof(rendezvousHashEntry);
-		rendezvousHash = hash_create("Rendezvous variable hash",
-									 16,
-									 &ctl,
-									 HASH_ELEM | HASH_STRINGS);
+		/* Find or create the hashtable entry for this varName */
+		hentry = (rendezvousHashEntry *) hash_search(*rendezvous_hash,
+													 varName,
+													 HASH_ENTER,
+													 &found);
+
+		/* Initialize to NULL if first time */
+		if (!found)
+			hentry->varValue = NULL;
 	}
-
-	/* Find or create the hashtable entry for this varName */
-	hentry = (rendezvousHashEntry *) hash_search(rendezvousHash,
-												 varName,
-												 HASH_ENTER,
-												 &found);
-
-	/* Initialize to NULL if first time */
-	if (!found)
-		hentry->varValue = NULL;
+	PG_FINALLY();
+	{
+		ThreadedDfmgrUnlock(locked);
+	}
+	PG_END_TRY();
 
 	return &hentry->varValue;
+}
+
+static HTAB *
+create_rendezvous_hash(void)
+{
+	HASHCTL		ctl;
+
+	ctl.keysize = NAMEDATALEN;
+	ctl.entrysize = sizeof(rendezvousHashEntry);
+	ctl.hcxt = PgCurrentRuntimeExtensionModuleMemoryContext();
+
+	/*
+	 * Rendezvous variables last for the life of the address-space runtime.
+	 * In threaded mode, this table must not be allocated under the first
+	 * backend carrier's TopMemoryContext, because that root is deleted when
+	 * the logical backend exits.
+	 */
+	return hash_create("Rendezvous variable hash",
+					   16,
+					   &ctl,
+					   HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 }
 
 /*
@@ -714,6 +1149,11 @@ EstimateLibraryStateSpace(void)
 
 /*
  * Serialize the list of libraries we have loaded to a chunk of memory.
+ *
+ * The list is shared by every backend in the process, and another session
+ * may load a library after our EstimateLibraryStateSpace() call.  The list
+ * only grows at the tail, so stop at the first name that does not fit: those
+ * are libraries this backend has not used.
  */
 void
 SerializeLibraryState(Size maxsize, char *start_address)
@@ -724,10 +1164,11 @@ SerializeLibraryState(Size maxsize, char *start_address)
 		 file_scanner != NULL;
 		 file_scanner = file_scanner->next)
 	{
-		Size		len;
+		Size		len = strlen(file_scanner->filename) + 1;
 
-		len = strlcpy(start_address, file_scanner->filename, maxsize) + 1;
-		Assert(len < maxsize);
+		if (len >= maxsize)
+			break;
+		memcpy(start_address, file_scanner->filename, len);
 		maxsize -= len;
 		start_address += len;
 	}

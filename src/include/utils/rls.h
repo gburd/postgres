@@ -14,7 +14,10 @@
 #define RLS_H
 
 /* GUC variable */
-extern PGDLLIMPORT bool row_security;
+#ifndef PgCurrentRowSecurityRef
+extern bool *PgCurrentRowSecurityRef(void);
+#endif
+#define row_security (*PgCurrentRowSecurityRef())
 
 /*
  * Used by callers of check_enable_rls.

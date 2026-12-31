@@ -133,7 +133,11 @@ typedef struct TransitionCaptureState
 #define SESSION_REPLICATION_ROLE_ORIGIN		0
 #define SESSION_REPLICATION_ROLE_REPLICA	1
 #define SESSION_REPLICATION_ROLE_LOCAL		2
-extern PGDLLIMPORT int SessionReplicationRole;
+#ifndef PgCurrentSessionReplicationRoleRef
+extern int *PgCurrentSessionReplicationRoleRef(void);
+#endif
+
+#define SessionReplicationRole (*PgCurrentSessionReplicationRoleRef())
 
 /*
  * States at which a trigger can be fired. These are the
@@ -281,6 +285,15 @@ extern void RI_PartitionRemove_Check(Trigger *trigger, Relation fk_rel,
 #define RI_TRIGGER_NONE 0		/* is not an RI trigger function */
 
 extern int	RI_FKey_trigger_type(Oid tgfoid);
+
+/*
+ * Drop the per-session RI query cache's SPI_keepplan()'d FK-enforcement plans
+ * at session close so they are not left on the session's saved_plan_list
+ * (threaded/session-reset runtime).  Called from a session reset bucket before
+ * the plan-cache bucket.
+ */
+struct PgSession;
+extern void RIResetSessionCachedPlans(struct PgSession *session);
 
 extern void AtEOXact_RI(bool isCommit);
 

@@ -61,10 +61,14 @@ static void cleanup(void);
  * ----------------
  */
 
-Relation	boot_reldesc;		/* current relation descriptor */
+/* current relation descriptor */
+Relation boot_reldesc;
 
-Form_pg_attribute attrtypes[MAXATTR];	/* points to attribute info */
-int			numattr;			/* number of attributes for cur. rel */
+/* points to attribute info */
+Form_pg_attribute attrtypes[MAXATTR];
+
+/* number of attributes for cur. rel */
+int numattr;
 
 
 /*
@@ -149,7 +153,8 @@ struct typmap
 	FormData_pg_type am_typ;
 };
 
-static List *Typ = NIL;			/* List of struct typmap* */
+/* List of struct typmap* */
+static List *Typ = NIL;
 static struct typmap *Ap = NULL;
 
 /*
@@ -189,10 +194,12 @@ static const struct rolinfo RolInfo[] = {
 };
 
 
-static Datum values[MAXATTR];	/* current row's attribute values */
+/* current row's attribute values */
+static Datum values[MAXATTR];
 static bool Nulls[MAXATTR];
 
-static MemoryContext nogc = NULL;	/* special no-gc mem context */
+/* special no-gc mem context */
+static MemoryContext nogc = NULL;
 
 /*
  *	At bootstrap time, we first declare all the indices to be built, and

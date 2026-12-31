@@ -414,7 +414,11 @@ extern PGDLLIMPORT const IoMethodOps pgaio_uring_ops;
 
 extern PGDLLIMPORT const IoMethodOps *pgaio_method_ops;
 extern PGDLLIMPORT PgAioCtl *pgaio_ctl;
-extern PGDLLIMPORT PgAioBackend *pgaio_my_backend;
+extern PgAioBackend **(PgCurrentAioBackendRef) (void);
+#define pgaio_my_backend \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentAioBackendHotRef, \
+									   CurrentPgBackend, \
+									   PgCurrentAioBackendRef))
 
 
 

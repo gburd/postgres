@@ -465,6 +465,18 @@ extern "C++"
 #endif
 
 /*
+ * PG_THREAD_LOCAL gives each OS thread its own copy of a static variable.
+ * Backends are fibers that share OS threads, so it does not make a variable
+ * private to a backend.  Use it only for a value that is never needed across
+ * a point where the backend can wait.
+ */
+#if defined(_MSC_VER)
+#define PG_THREAD_LOCAL __declspec(thread)
+#else
+#define PG_THREAD_LOCAL __thread
+#endif
+
+/*
  * For now, just define pg_attribute_cold and pg_attribute_hot to be empty
  * macros on minGW 8.1.  There appears to be a compiler bug that results in
  * compilation failure.  At this time, we still have at least one buildfarm

@@ -63,6 +63,7 @@
 #include "storage/procsignal.h"
 #include "storage/subsystems.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
@@ -181,15 +182,6 @@ const struct ShmemCallbacks ProcArrayShmemCallbacks = {
  *
  * The typedef is in the header.
  */
-struct GlobalVisState
-{
-	/* XIDs >= are considered running by some backend */
-	FullTransactionId definitely_needed;
-
-	/* XIDs < are not considered to be running by any backend */
-	FullTransactionId maybe_needed;
-};
-
 /*
  * Result of ComputeXidHorizons().
  */
@@ -287,7 +279,7 @@ static PGPROC *allProcs;
 /*
  * Cache to reduce overhead of repeated calls to TransactionIdIsInProgress()
  */
-static TransactionId cachedXidIsNotInProgress = InvalidTransactionId;
+#define cachedXidIsNotInProgress (*PgCurrentProcArrayCachedXidNotInProgressRef())
 
 /*
  * Bookkeeping for tracking emulated transactions in recovery
@@ -311,30 +303,30 @@ static TransactionId standbySnapshotPendingXmin;
  * GlobalVisState for details. As shared, catalog, normal and temporary
  * relations can have different horizons, one such state exists for each.
  */
-static GlobalVisState GlobalVisSharedRels;
-static GlobalVisState GlobalVisCatalogRels;
-static GlobalVisState GlobalVisDataRels;
-static GlobalVisState GlobalVisTempRels;
+#define GlobalVisSharedRels (*PgCurrentGlobalVisSharedRelsRef())
+#define GlobalVisCatalogRels (*PgCurrentGlobalVisCatalogRelsRef())
+#define GlobalVisDataRels (*PgCurrentGlobalVisDataRelsRef())
+#define GlobalVisTempRels (*PgCurrentGlobalVisTempRelsRef())
 
 /*
  * This backend's RecentXmin at the last time the accurate xmin horizon was
  * recomputed, or InvalidTransactionId if it has not. Used to limit how many
  * times accurate horizons are recomputed. See GlobalVisTestShouldUpdate().
  */
-static TransactionId ComputeXidHorizonsResultLastXmin;
+#define ComputeXidHorizonsResultLastXmin (*PgCurrentComputeXidHorizonsResultLastXminRef())
 
 #ifdef XIDCACHE_DEBUG
 
 /* counters for XidCache measurement */
-static long xc_by_recent_xmin = 0;
-static long xc_by_known_xact = 0;
-static long xc_by_my_xact = 0;
-static long xc_by_latest_xid = 0;
-static long xc_by_main_xid = 0;
-static long xc_by_child_xid = 0;
-static long xc_by_known_assigned = 0;
-static long xc_no_overflow = 0;
-static long xc_slow_answer = 0;
+#define xc_by_recent_xmin (*PgCurrentXidCacheByRecentXminRef())
+#define xc_by_known_xact (*PgCurrentXidCacheByKnownXactRef())
+#define xc_by_my_xact (*PgCurrentXidCacheByMyXactRef())
+#define xc_by_latest_xid (*PgCurrentXidCacheByLatestXidRef())
+#define xc_by_main_xid (*PgCurrentXidCacheByMainXidRef())
+#define xc_by_child_xid (*PgCurrentXidCacheByChildXidRef())
+#define xc_by_known_assigned (*PgCurrentXidCacheByKnownAssignedRef())
+#define xc_no_overflow (*PgCurrentXidCacheNoOverflowRef())
+#define xc_slow_answer (*PgCurrentXidCacheSlowAnswerRef())
 
 #define xc_by_recent_xmin_inc()		(xc_by_recent_xmin++)
 #define xc_by_known_xact_inc()		(xc_by_known_xact++)
@@ -820,7 +812,7 @@ ProcArrayGroupClearXid(PGPROC *proc, TransactionId latestXid)
 		for (;;)
 		{
 			/* acts as a read barrier */
-			PGSemaphoreLock(proc->sem);
+			ProcWaitOnSemaphore(proc, WAIT_EVENT_PROCARRAY_GROUP_UPDATE);
 			if (!proc->procArrayGroupMember)
 				break;
 			extraWaits++;
@@ -830,8 +822,7 @@ ProcArrayGroupClearXid(PGPROC *proc, TransactionId latestXid)
 		Assert(pg_atomic_read_u32(&proc->procArrayGroupNext) == INVALID_PROC_NUMBER);
 
 		/* Fix semaphore count for any absorbed wakeups */
-		while (extraWaits-- > 0)
-			PGSemaphoreUnlock(proc->sem);
+		ProcSemaphoreAbsorbExtraWaits(proc, extraWaits);
 		return;
 	}
 
@@ -883,7 +874,7 @@ ProcArrayGroupClearXid(PGPROC *proc, TransactionId latestXid)
 		nextproc->procArrayGroupMember = false;
 
 		if (nextproc != MyProc)
-			PGSemaphoreUnlock(nextproc->sem);
+			ProcWakeSemaphore(nextproc);
 	}
 }
 
@@ -1392,8 +1383,9 @@ ProcArrayApplyXidAssignment(TransactionId topxid,
 bool
 TransactionIdIsInProgress(TransactionId xid)
 {
-	static TransactionId *xids = NULL;
-	static TransactionId *other_xids;
+	TransactionId **xids_ref = PgCurrentProcArrayInProgressXidsRef();
+	TransactionId *xids;
+	TransactionId *other_xids;
 	XidCacheStatus *other_subxidstates;
 	int			nxids = 0;
 	ProcArrayStruct *arrayP = procArray;
@@ -1438,9 +1430,11 @@ TransactionIdIsInProgress(TransactionId xid)
 
 	/*
 	 * If first time through, get workspace to remember main XIDs in. We
-	 * malloc it permanently to avoid repeated palloc/pfree overhead.
+	 * malloc it permanently to avoid repeated palloc/pfree overhead.  It is
+	 * read after ProcArrayLock is released, so it must be this backend's own,
+	 * not a static that every backend thread shares.
 	 */
-	if (xids == NULL)
+	if (*xids_ref == NULL)
 	{
 		/*
 		 * In hot standby mode, reserve enough space to hold all xids in the
@@ -1449,12 +1443,13 @@ TransactionIdIsInProgress(TransactionId xid)
 		 */
 		int			maxxids = RecoveryInProgress() ? TOTAL_MAX_CACHED_SUBXIDS : arrayP->maxProcs;
 
-		xids = (TransactionId *) malloc(maxxids * sizeof(TransactionId));
-		if (xids == NULL)
+		*xids_ref = (TransactionId *) malloc(maxxids * sizeof(TransactionId));
+		if (*xids_ref == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("out of memory")));
 	}
+	xids = *xids_ref;
 
 	other_xids = ProcGlobal->xids;
 	other_subxidstates = ProcGlobal->subxidStates;
@@ -2618,8 +2613,8 @@ ProcArrayInstallRestoredXmin(TransactionId xmin, PGPROC *proc)
  * lock. Acquiring ProcArrayLock ensures that no transactions commit until the
  * lock is released.
  *
- * The returned data structure is statically allocated; caller should not
- * modify it, and must not assume it is valid past the next call.
+ * The returned data structure belongs to the calling backend; caller should
+ * not modify it, and must not assume it is valid past the next call.
  *
  * This is never executed during recovery so there is no need to look at
  * KnownAssignedXids.
@@ -2639,12 +2634,16 @@ ProcArrayInstallRestoredXmin(TransactionId xmin, PGPROC *proc)
 RunningTransactions
 GetRunningTransactionData(void)
 {
-	/* result workspace */
-	static RunningTransactionsData CurrentRunningXactsData;
+	/*
+	 * Result workspace.  It is filled while holding ProcArrayLock only in
+	 * shared mode, and callers read it after releasing the lock, so each
+	 * backend thread needs its own.
+	 */
+	RunningTransactions *workspace_ref = PgCurrentProcArrayRunningXactsRef();
+	RunningTransactions CurrentRunningXacts;
 
 	ProcArrayStruct *arrayP = procArray;
 	TransactionId *other_xids = ProcGlobal->xids;
-	RunningTransactions CurrentRunningXacts = &CurrentRunningXactsData;
 	TransactionId latestCompletedXid;
 	TransactionId oldestRunningXid;
 	TransactionId oldestDatabaseRunningXid;
@@ -2662,21 +2661,31 @@ GetRunningTransactionData(void)
 	 * the lock, so we can't look at numProcs.  Likewise, we allocate much
 	 * more subxip storage than is probably needed.
 	 *
-	 * Should only be allocated in bgwriter, since only ever executed during
-	 * checkpoints.
+	 * Usually allocated only in the bgwriter and the checkpointer, but
+	 * logical decoding's initial snapshot and pg_log_standby_snapshot() call
+	 * this from client backends too.
 	 */
-	if (CurrentRunningXacts->xids == NULL)
+	if (*workspace_ref == NULL)
 	{
 		/*
 		 * First call
 		 */
-		CurrentRunningXacts->xids = (TransactionId *)
-			malloc(TOTAL_MAX_CACHED_SUBXIDS * sizeof(TransactionId));
-		if (CurrentRunningXacts->xids == NULL)
+		RunningTransactions workspace = (RunningTransactions)
+			calloc(1, sizeof(RunningTransactionsData));
+
+		if (workspace != NULL)
+			workspace->xids = (TransactionId *)
+				malloc(TOTAL_MAX_CACHED_SUBXIDS * sizeof(TransactionId));
+		if (workspace == NULL || workspace->xids == NULL)
+		{
+			free(workspace);
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("out of memory")));
+		}
+		*workspace_ref = workspace;
 	}
+	CurrentRunningXacts = *workspace_ref;
 
 	xids = CurrentRunningXacts->xids;
 
@@ -3201,6 +3210,72 @@ BackendPidGetProcWithLock(int pid)
 	}
 
 	return result;
+}
+
+/*
+ * BackendSignalPidGetProc -- get a backend's PGPROC given the pid that SQL
+ * functions and views show for it.
+ *
+ * For a backend that is a process, that is its OS pid.  Backends that are
+ * fibers share the postmaster's OS pid, so for those it is the backend ID.
+ */
+PGPROC *
+BackendSignalPidGetProc(int pid)
+{
+	PGPROC	   *result;
+
+	if (pid == 0)
+		return NULL;
+
+	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	result = BackendSignalPidGetProcWithLock(pid);
+
+	LWLockRelease(ProcArrayLock);
+
+	return result;
+}
+
+/*
+ * BackendSignalPidGetProcWithLock -- get a backend's PGPROC given its
+ * SQL-visible signal target id.
+ *
+ * Same as above, except caller must be holding ProcArrayLock.
+ */
+PGPROC *
+BackendSignalPidGetProcWithLock(int pid)
+{
+	PGPROC	   *result = NULL;
+	ProcArrayStruct *arrayP = procArray;
+	int			index;
+
+	if (pid == 0)
+		return NULL;
+
+	for (index = 0; index < arrayP->numProcs; index++)
+	{
+		PGPROC	   *proc = &allProcs[arrayP->pgprocnos[index]];
+
+		if (proc->pid == PostmasterPid && proc->backendId == (PgBackendId) pid)
+		{
+			result = proc;
+			break;
+		}
+
+		if (proc->pid == pid && proc->pid != PostmasterPid)
+		{
+			result = proc;
+			break;
+		}
+	}
+
+	return result;
+}
+
+bool
+BackendSignalPidIsActive(int pid)
+{
+	return BackendSignalPidGetProc(pid) != NULL;
 }
 
 /*
@@ -3748,7 +3823,7 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 	ProcArrayStruct *arrayP = procArray;
 
 #define MAXAUTOVACPIDS	10		/* max autovacs to SIGTERM per iteration */
-	int			autovac_pids[MAXAUTOVACPIDS];
+	PGPROC	   *autovac_procs[MAXAUTOVACPIDS];
 
 	/*
 	 * Retry up to 50 times with 100ms between attempts (max 5s total). Can be
@@ -3793,7 +3868,7 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 				(*nbackends)++;
 				if ((statusFlags & PROC_IS_AUTOVACUUM) &&
 					nautovacs < MAXAUTOVACPIDS)
-					autovac_pids[nautovacs++] = proc->pid;
+					autovac_procs[nautovacs++] = proc;
 			}
 		}
 
@@ -3809,7 +3884,7 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 		 * block kill() inside the kernel...
 		 */
 		for (index = 0; index < nautovacs; index++)
-			(void) kill(autovac_pids[index], SIGTERM);	/* ignore any error */
+			TerminateBackendByProc(autovac_procs[index]);
 
 		/*
 		 * Terminate all background workers for this database, if they have
@@ -3839,7 +3914,7 @@ void
 TerminateOtherDBBackends(Oid databaseId)
 {
 	ProcArrayStruct *arrayP = procArray;
-	List	   *pids = NIL;
+	List	   *procs = NIL;
 	int			nprepared = 0;
 	int			i;
 
@@ -3856,7 +3931,7 @@ TerminateOtherDBBackends(Oid databaseId)
 			continue;
 
 		if (proc->pid != 0)
-			pids = lappend_int(pids, proc->pid);
+			procs = lappend_int(procs, pgprocno);
 		else
 			nprepared++;
 	}
@@ -3873,7 +3948,7 @@ TerminateOtherDBBackends(Oid databaseId)
 								  nprepared,
 								  nprepared)));
 
-	if (pids)
+	if (procs)
 	{
 		ListCell   *lc;
 
@@ -3893,12 +3968,11 @@ TerminateOtherDBBackends(Oid databaseId)
 		 * "PID %d is not a PostgreSQL server process", because for us already
 		 * finished session is not a problem.
 		 */
-		foreach(lc, pids)
+		foreach(lc, procs)
 		{
-			int			pid = lfirst_int(lc);
-			PGPROC	   *proc = BackendPidGetProc(pid);
+			PGPROC	   *proc = GetPGProcByNumber(lfirst_int(lc));
 
-			if (proc != NULL)
+			if (proc->pid != 0)
 			{
 				PGPROC	   *leader = proc->lockGroupLeader;
 				Oid			roleId = proc->roleId;
@@ -3939,12 +4013,16 @@ TerminateOtherDBBackends(Oid databaseId)
 		 * race condition possibility seems too unlikely to worry about.  See
 		 * pg_signal_backend.
 		 */
-		foreach(lc, pids)
+		foreach(lc, procs)
 		{
-			int			pid = lfirst_int(lc);
-			PGPROC	   *proc = BackendPidGetProc(pid);
+			PGPROC	   *proc = GetPGProcByNumber(lfirst_int(lc));
+			pid_t		pid = proc->pid;
 
-			if (proc != NULL)
+			if (pid == 0)
+				continue;
+			if (pid == PostmasterPid && proc->backendId != 0)
+				TerminateBackendByProc(proc);
+			else
 			{
 				/*
 				 * If we have setsid(), signal the backend's whole process

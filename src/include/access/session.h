@@ -39,6 +39,9 @@ extern void AttachSession(dsm_handle handle);
 extern void DetachSession(void);
 
 /* The current session, or NULL for none. */
-extern PGDLLIMPORT Session *CurrentSession;
+#ifndef PgCurrentLegacySessionRef
+extern Session **PgCurrentLegacySessionRef(void);
+#endif
+#define CurrentSession (*PgCurrentLegacySessionRef())
 
 #endif							/* SESSION_H */

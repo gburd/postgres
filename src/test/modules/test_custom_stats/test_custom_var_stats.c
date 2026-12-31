@@ -17,13 +17,15 @@
 #include "funcapi.h"
 #include "storage/dsm_registry.h"
 #include "storage/fd.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/pgstat_internal.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "test_custom_var_stats",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
 /* Local helpers for stats file I/O */
@@ -76,14 +78,37 @@ typedef struct PgStatShared_CustomVarEntry
  *--------------------------------------------------------------------------
  */
 
+/*
+ * The stats file is read and written once, by one backend, at startup and at
+ * shutdown, so the file state is server-wide.
+ */
+
 /* File handle for auxiliary data serialization */
 static FILE *fd_description = NULL;
 
 /* Current write offset in fd_description file */
 static pgoff_t fd_description_offset = 0;
 
-/* DSA area for storing variable-length description strings */
-static dsa_area *custom_stats_description_dsa = NULL;
+/*
+ * DSA area for storing variable-length description strings.  Each backend
+ * attaches to it on its own, so the attachment lives in backend state.
+ */
+typedef struct TestCustomVarStatsBackendState
+{
+	dsa_area   *description_dsa;
+} TestCustomVarStatsBackendState;
+
+static TestCustomVarStatsBackendState *
+test_custom_var_stats_backend_state(void)
+{
+	return (TestCustomVarStatsBackendState *)
+		PgBackendEnsureExtensionPrivateState("test_custom_var_stats.backend",
+											 sizeof(TestCustomVarStatsBackendState),
+											 NULL);
+}
+
+#define custom_stats_description_dsa \
+	(test_custom_var_stats_backend_state()->description_dsa)
 
 /*--------------------------------------------------------------------------
  * Function prototypes
@@ -112,7 +137,10 @@ static void test_custom_stats_var_finish(PgStat_StatsFileOp status);
  *--------------------------------------------------------------------------
  */
 
-/* Which variable-sized custom stats kind definition to register. */
+/*
+ * Which variable-sized custom stats kind definition to register.  This is
+ * PGC_POSTMASTER, so one server-wide value.
+ */
 static char *test_custom_stats_kind = "test_custom_var_stats";
 
 static const PgStat_KindInfo custom_stats_own_hash = {

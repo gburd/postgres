@@ -75,8 +75,10 @@
 #include "storage/pmsignal.h"
 #include "storage/latch.h"
 #include "storage/waiteventset.h"
+#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/timeout.h"
 #include "utils/wait_event.h"
 
 /*
@@ -107,8 +109,8 @@
 #if defined(WAIT_USE_POLL) || defined(WAIT_USE_EPOLL)
 #if defined(WAIT_USE_SELF_PIPE) || defined(WAIT_USE_SIGNALFD)
 /* don't overwrite manual choice */
-#elif defined(WAIT_USE_EPOLL) && defined(HAVE_SYS_SIGNALFD_H)
-#define WAIT_USE_SIGNALFD
+#elif defined(WAIT_USE_EPOLL)
+#define WAIT_USE_SELF_PIPE
 #else
 #define WAIT_USE_SELF_PIPE
 #endif
@@ -167,27 +169,37 @@ struct WaitEventSet
 #endif
 };
 
+typedef struct WaitEventSetWaitArgs
+{
+	WaitEventSet *set;
+	long		timeout;
+	WaitEvent  *occurred_events;
+	int			nevents;
+	uint32		wait_event_info;
+} WaitEventSetWaitArgs;
+
 #ifndef WIN32
 /* Are we currently in WaitLatch? The signal handler would like to know. */
-static volatile sig_atomic_t waiting = false;
+#define waiting (*PgCurrentWaitEventWaitingRef())
 #endif
 
 #ifdef WAIT_USE_SIGNALFD
 /* On Linux, we'll receive SIGURG via a signalfd file descriptor. */
-static int	signal_fd = -1;
+#define signal_fd (*PgCurrentWaitEventSignalFdRef())
 #endif
 
 #ifdef WAIT_USE_SELF_PIPE
 /* Read and write ends of the self-pipe */
-static int	selfpipe_readfd = -1;
-static int	selfpipe_writefd = -1;
+#define selfpipe_readfd (*PgCurrentWaitEventSelfPipeReadFdRef())
+#define selfpipe_writefd (*PgCurrentWaitEventSelfPipeWriteFdRef())
 
 /* Process owning the self-pipe --- needed for checking purposes */
-static int	selfpipe_owner_pid = 0;
+#define selfpipe_owner_pid (*PgCurrentWaitEventSelfPipeOwnerPidRef())
 
 /* Private function prototypes */
 static void latch_sigurg_handler(SIGNAL_ARGS);
 static void sendSelfPipeByte(void);
+static void sendSelfPipeByteToFd(int fd);
 #endif
 
 #if defined(WAIT_USE_SELF_PIPE) || defined(WAIT_USE_SIGNALFD)
@@ -206,6 +218,7 @@ static void WaitEventAdjustWin32(WaitEventSet *set, WaitEvent *event);
 
 static inline int WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 										WaitEvent *occurred_events, int nevents);
+static int WaitEventSetWaitInternal(void *callback_arg);
 
 /* ResourceOwner support to hold WaitEventSets */
 static void ResOwnerReleaseWaitEventSet(Datum res);
@@ -349,6 +362,46 @@ InitializeWaitEventSupport(void)
 #ifdef WAIT_USE_KQUEUE
 	/* Ignore SIGURG, because we'll receive it via kqueue. */
 	pqsignal(SIGURG, PG_SIG_IGN);
+#endif
+}
+
+/*
+ * Release process-level wait event support owned by the current carrier.
+ *
+ * Backends historically relied on process exit to close these descriptors.
+ * Threaded carriers exit without process exit, so descriptor and fd.c
+ * accounting must be released explicitly at carrier teardown.
+ */
+void
+ShutdownWaitEventSupport(void)
+{
+#ifndef WIN32
+	waiting = false;
+#endif
+
+#ifdef WAIT_USE_SIGNALFD
+	if (signal_fd != -1)
+	{
+		(void) close(signal_fd);
+		signal_fd = -1;
+		ReleaseExternalFD();
+	}
+#endif
+
+#ifdef WAIT_USE_SELF_PIPE
+	if (selfpipe_readfd != -1)
+	{
+		(void) close(selfpipe_readfd);
+		selfpipe_readfd = -1;
+		ReleaseExternalFD();
+	}
+	if (selfpipe_writefd != -1)
+	{
+		(void) close(selfpipe_writefd);
+		selfpipe_writefd = -1;
+		ReleaseExternalFD();
+	}
+	selfpipe_owner_pid = 0;
 #endif
 }
 
@@ -870,6 +923,23 @@ WaitEventAdjustKqueueAddLatch(struct kevent *k_ev, WaitEvent *event)
 	AccessWaitEvent(k_ev) = event;
 }
 
+static inline void
+WaitEventAdjustKqueueAddLatchWakeup(struct kevent *k_ev, WaitEvent *event)
+{
+	/*
+	 * Threaded backends in one process cannot reliably target another
+	 * thread's kqueue through the historical process-level SIGURG wakeup.
+	 * Register a user event as a direct wake channel for the wait set that
+	 * owns this latch.
+	 */
+	k_ev->ident = WL_LATCH_SET;
+	k_ev->filter = EVFILT_USER;
+	k_ev->flags = EV_ADD | EV_CLEAR;
+	k_ev->fflags = 0;
+	k_ev->data = 0;
+	AccessWaitEvent(k_ev) = event;
+}
+
 /*
  * old_events is the previous event mask, used to compute what has changed.
  */
@@ -907,6 +977,7 @@ WaitEventAdjustKqueue(WaitEventSet *set, WaitEvent *event, int old_events)
 	{
 		/* We detect latch wakeup using a signal event. */
 		WaitEventAdjustKqueueAddLatch(&k_ev[count++], event);
+		WaitEventAdjustKqueueAddLatchWakeup(&k_ev[count++], event);
 	}
 	else
 	{
@@ -1041,7 +1112,28 @@ WaitEventSetWait(WaitEventSet *set, long timeout,
 				 WaitEvent *occurred_events, int nevents,
 				 uint32 wait_event_info)
 {
+	WaitEventSetWaitArgs args;
+
+	args.set = set;
+	args.timeout = timeout;
+	args.occurred_events = occurred_events;
+	args.nevents = nevents;
+	args.wait_event_info = wait_event_info;
+
+	return WaitEventSetWaitInternal(&args);
+}
+
+static int
+WaitEventSetWaitInternal(void *callback_arg)
+{
+	WaitEventSetWaitArgs *args = (WaitEventSetWaitArgs *) callback_arg;
+	WaitEventSet *set = args->set;
+	long		timeout = args->timeout;
+	WaitEvent  *occurred_events = args->occurred_events;
+	int			nevents = args->nevents;
+	uint32		wait_event_info = args->wait_event_info;
 	int			returned_events = 0;
+	bool		skip_logical_clamp;
 	instr_time	start_time;
 	instr_time	cur_time;
 	long		cur_timeout = -1;
@@ -1069,9 +1161,19 @@ WaitEventSetWait(WaitEventSet *set, long timeout,
 	/* Ensure that signals are serviced even if latch is already set */
 	pgwin32_dispatch_queued_signals();
 #endif
+
+	/*
+	 * Set once if clamping the sleep to an already-due LOGICAL timeout fails to
+	 * fire anything: after that we stop clamping, so a zero-timeout readiness
+	 * poll cannot be retried in a hot loop.  See the rc == 0 handling below.
+	 */
+	skip_logical_clamp = false;
+
 	while (returned_events == 0)
 	{
 		int			rc;
+		long		block_timeout;
+		long		logical_timeout;
 
 		/*
 		 * Check if the latch is set already first.  If so, we either exit
@@ -1133,12 +1235,24 @@ WaitEventSetWait(WaitEventSet *set, long timeout,
 			timeout = 0;
 		}
 
+		block_timeout = cur_timeout;
+
+		/*
+		 * Logical backends do not use process SIGALRM for timeout delivery.
+		 * Clamp the kernel sleep to the next backend-local timeout so the
+		 * normal timeout handlers can run while this backend is blocked.
+		 */
+		logical_timeout = skip_logical_clamp ? -1 : get_logical_timeout_delay_ms();
+		if (logical_timeout >= 0 &&
+			(block_timeout < 0 || logical_timeout < block_timeout))
+			block_timeout = logical_timeout;
+
 		/*
 		 * Wait for events using the readiness primitive chosen at the top of
 		 * this file. If -1 is returned, a timeout has occurred, if 0 we have
 		 * to retry, everything >= 1 is the number of returned events.
 		 */
-		rc = WaitEventSetWaitBlock(set, cur_timeout,
+		rc = WaitEventSetWaitBlock(set, block_timeout,
 								   occurred_events, nevents - returned_events);
 
 		if (set->latch &&
@@ -1146,9 +1260,37 @@ WaitEventSetWait(WaitEventSet *set, long timeout,
 			set->latch->maybe_sleeping = false;
 
 		if (rc == -1)
+		{
+			if (logical_timeout >= 0 && process_due_logical_timeouts())
+				continue;
 			break;				/* timeout occurred */
+		}
 		else
 			returned_events += rc;
+
+		/*
+		 * Nothing was ready, but one of this backend's own timeouts, such as
+		 * the deadlock check, may have expired; that is what limited the
+		 * sleep.  A fiber gets no signal for it, so run the handler here.
+		 * Otherwise a caller without a timeout would poll here forever
+		 * without sleeping.
+		 */
+		if (rc == 0 && logical_timeout == 0)
+		{
+			if (!process_due_logical_timeouts())
+			{
+				/*
+				 * The clamp said a timeout was due but nothing could be fired
+				 * (e.g. timeouts are being delivered by signal, or it was
+				 * cancelled underneath us).  Stop clamping for the rest of this
+				 * wait so we cannot spin on a zero-timeout poll; the next pass
+				 * blocks on the caller's own timeout instead.
+				 */
+				skip_logical_clamp = true;
+			}
+			if (returned_events == 0 && timeout < 0)
+				continue;
+		}
 
 		/* If we're not done, update cur_timeout for next iteration */
 		if (returned_events == 0 && timeout >= 0)
@@ -1905,11 +2047,17 @@ latch_sigurg_handler(SIGNAL_ARGS)
 static void
 sendSelfPipeByte(void)
 {
+	sendSelfPipeByteToFd(selfpipe_writefd);
+}
+
+static void
+sendSelfPipeByteToFd(int fd)
+{
 	ssize_t		rc;
 	char		dummy = 0;
 
 retry:
-	rc = write(selfpipe_writefd, &dummy, 1);
+	rc = write(fd, &dummy, 1);
 	if (rc < 0)
 	{
 		/* If interrupted by signal, just retry */
@@ -2006,6 +2154,16 @@ ResOwnerReleaseWaitEventSet(Datum res)
 }
 
 #ifndef WIN32
+int
+GetWaitEventSetLatchWakeupFd(void)
+{
+#if defined(WAIT_USE_SELF_PIPE)
+	return selfpipe_writefd;
+#else
+	return -1;
+#endif
+}
+
 /*
  * Wake up my process if it's currently sleeping in WaitEventSetWaitBlock()
  *

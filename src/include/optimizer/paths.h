@@ -287,4 +287,26 @@ extern PathKey *make_canonical_pathkey(PlannerInfo *root,
 extern void add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 									List *live_childrels);
 
+#ifndef PgCurrentEnableGeqoRef
+extern bool *PgCurrentEnableGeqoRef(void);
+#endif
+#ifndef PgCurrentEnableEagerAggregateRef
+extern bool *PgCurrentEnableEagerAggregateRef(void);
+#endif
+#ifndef PgCurrentGeqoThresholdRef
+extern int *PgCurrentGeqoThresholdRef(void);
+#endif
+#ifndef PgCurrentMinEagerAggGroupSizeRef
+extern double *PgCurrentMinEagerAggGroupSizeRef(void);
+#endif
+#ifndef PgCurrentMinParallelTableScanSizeRef
+extern int *PgCurrentMinParallelTableScanSizeRef(void);
+#endif
+#ifndef PgCurrentMinParallelIndexScanSizeRef
+extern int *PgCurrentMinParallelIndexScanSizeRef(void);
+#endif
+#ifndef PgCurrentEnableGroupByReorderingRef
+extern bool *PgCurrentEnableGroupByReorderingRef(void);
+#endif
+
 #endif							/* PATHS_H */

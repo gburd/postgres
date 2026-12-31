@@ -77,10 +77,6 @@ int			io_max_concurrency = -1;
 /* global control for AIO */
 PgAioCtl   *pgaio_ctl;
 
-/* current backend's per-backend state */
-PgAioBackend *pgaio_my_backend;
-
-
 static const IoMethodOps *const pgaio_method_ops_table[] = {
 	[IOMETHOD_SYNC] = &pgaio_sync_ops,
 	[IOMETHOD_WORKER] = &pgaio_worker_ops,

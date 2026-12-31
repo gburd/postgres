@@ -470,7 +470,8 @@ set_pglocale_pgservice(const char *argv0, const char *app)
 #ifdef EXEC_BACKEND
 /*
  * For the benefit of PostgreSQL developers testing EXEC_BACKEND on Unix
- * systems (code paths normally exercised only on Windows), provide a way to
+ * systems (code paths normally exercised only on Windows), and of
+ * process-fallback backends, which are fork+exec'd too, provide a way to
  * disable address space layout randomization, if we know how on this platform.
  * Otherwise, backends may fail to attach to shared memory at the fixed address
  * chosen by the postmaster.  (See also the macOS-specific hack in

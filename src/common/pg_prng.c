@@ -30,8 +30,10 @@
 #endif
 
 
-/* process-wide state vector */
+/* frontend default state vector; backend builds route this through PgBackend */
+#ifdef FRONTEND
 pg_prng_state pg_global_prng_state;
+#endif
 
 
 /*

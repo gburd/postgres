@@ -34,6 +34,8 @@
 #include "storage/subsystems.h"
 #include "tcop/tcopprot.h"
 #include "utils/ascii.h"
+#include "utils/backend_runtime.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/timeout.h"
@@ -171,6 +173,7 @@ static const struct
 
 /* Private functions. */
 static bgworker_main_type LookupBackgroundWorkerFunction(const char *libraryname, const char *funcname);
+static bool BackgroundWorkerThreadedRuntime(void);
 
 
 /*
@@ -398,12 +401,13 @@ BackgroundWorkerStateChange(bool allow_new_workers)
 		/*
 		 * Copy various fixed-size fields.
 		 *
-		 * flags, start_time, and restart_time are examined by the postmaster,
-		 * but nothing too bad will happen if they are corrupted.  The
-		 * remaining fields will only be examined by the child process.  It
-		 * might crash, but we won't.
+		 * flags, backend_model, start_time, and restart_time are examined by
+		 * the postmaster, but nothing too bad will happen if they are
+		 * corrupted.  The remaining fields will only be examined by the child
+		 * process.  It might crash, but we won't.
 		 */
 		rw->rw_worker.bgw_flags = slot->worker.bgw_flags;
+		rw->rw_worker.bgw_backend_model = slot->worker.bgw_backend_model;
 		rw->rw_worker.bgw_start_time = slot->worker.bgw_start_time;
 		rw->rw_worker.bgw_restart_time = slot->worker.bgw_restart_time;
 		rw->rw_worker.bgw_main_arg = slot->worker.bgw_main_arg;
@@ -577,8 +581,12 @@ ForgetUnstartedBackgroundWorkers(void)
 		Assert(rw->rw_shmem_slot < max_worker_processes);
 		slot = &BackgroundWorkerData->slot[rw->rw_shmem_slot];
 
-		/* If it's not yet started, and there's someone waiting ... */
-		if (slot->pid == InvalidPid &&
+		/*
+		 * If it's not yet started, and there's someone waiting ...  A worker
+		 * launched as a fiber reports its PID only once it has started up, so
+		 * check rw_pid too; such a worker still has a PMChild pointing at rw.
+		 */
+		if (slot->pid == InvalidPid && rw->rw_pid == 0 &&
 			rw->rw_worker.bgw_notify_pid != 0)
 		{
 			/* ... then zap it, and notify the waiter */
@@ -699,6 +707,16 @@ SanityCheckBackgroundWorker(BackgroundWorker *worker, int elevel)
 		return false;
 	}
 
+	if (worker->bgw_backend_model < BgWorkerBackendProcess ||
+		worker->bgw_backend_model > BgWorkerBackendThreadSafe)
+	{
+		ereport(elevel,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("background worker \"%s\": invalid backend model %d",
+						worker->bgw_name, worker->bgw_backend_model)));
+		return false;
+	}
+
 	if ((worker->bgw_restart_time < 0 &&
 		 worker->bgw_restart_time != BGW_NEVER_RESTART) ||
 		(worker->bgw_restart_time > USECS_PER_DAY / 1000))
@@ -734,6 +752,21 @@ SanityCheckBackgroundWorker(BackgroundWorker *worker, int elevel)
 	return true;
 }
 
+bool
+BackgroundWorkerCanUseThreadCarrier(const BackgroundWorker *worker)
+{
+	if (worker == NULL)
+		return false;
+
+	return worker->bgw_backend_model == BgWorkerBackendThreadSafe;
+}
+
+static bool
+BackgroundWorkerThreadedRuntime(void)
+{
+	return PgRuntimeIsThreadBacked(CurrentPgRuntime);
+}
+
 /*
  * Main entry point for background worker processes.
  */
@@ -743,25 +776,28 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	sigjmp_buf	local_sigjmp_buf;
 	BackgroundWorker *worker;
 	bgworker_main_type entrypt;
+	bool		threaded_worker;
 
 	if (startup_data == NULL)
 		elog(FATAL, "unable to find bgworker entry");
 	Assert(startup_data_len == sizeof(BackgroundWorker));
 	worker = MemoryContextAlloc(TopMemoryContext, sizeof(BackgroundWorker));
 	memcpy(worker, startup_data, sizeof(BackgroundWorker));
+	threaded_worker = BackgroundWorkerThreadedRuntime();
 
 	/*
 	 * Now that we're done reading the startup data, release postmaster's
 	 * working memory context.
 	 */
-	if (PostmasterContext)
+	if (!threaded_worker && PostmasterContext)
 	{
 		MemoryContextDelete(PostmasterContext);
 		PostmasterContext = NULL;
 	}
 
 	MyBgworkerEntry = worker;
-	init_ps_display(worker->bgw_name);
+	if (!threaded_worker)
+		init_ps_display(worker->bgw_name);
 
 	Assert(GetProcessingMode() == InitProcessing);
 
@@ -772,7 +808,8 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	/*
 	 * Set up signal handlers.
 	 */
-	if (worker->bgw_flags & BGWORKER_BACKEND_DATABASE_CONNECTION)
+	if (!threaded_worker &&
+		worker->bgw_flags & BGWORKER_BACKEND_DATABASE_CONNECTION)
 	{
 		/*
 		 * SIGINT is used to signal canceling the current action
@@ -783,20 +820,29 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 
 		/* XXX Any other handlers needed here? */
 	}
-	else
+	else if (!threaded_worker)
 	{
 		pqsignal(SIGINT, PG_SIG_IGN);
 		pqsignal(SIGUSR1, PG_SIG_IGN);
 		pqsignal(SIGFPE, PG_SIG_IGN);
 	}
-	pqsignal(SIGTERM, die);
-	/* SIGQUIT handler was already set up by InitPostmasterChild */
-	pqsignal(SIGHUP, PG_SIG_IGN);
+	if (!threaded_worker)
+	{
+		pqsignal(SIGTERM, die);
+		/* SIGQUIT handler was already set up by InitPostmasterChild */
+		pqsignal(SIGHUP, PG_SIG_IGN);
+	}
 
-	InitializeTimeouts();		/* establishes SIGALRM handler */
+	if (threaded_worker)
+		InitializeLogicalTimeouts();
+	else
+		InitializeTimeouts();	/* establishes SIGALRM handler */
 
-	pqsignal(SIGPIPE, PG_SIG_IGN);
-	pqsignal(SIGUSR2, PG_SIG_IGN);
+	if (!threaded_worker)
+	{
+		pqsignal(SIGPIPE, PG_SIG_IGN);
+		pqsignal(SIGUSR2, PG_SIG_IGN);
+	}
 
 	/*
 	 * If an exception is encountered, processing resumes here.
@@ -844,6 +890,8 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	 * Early initialization.
 	 */
 	BaseInit();
+
+	INJECTION_POINT("bgworker-before-startup-complete", worker);
 
 	/*
 	 * Look up the entry point function, loading its library if necessary.
@@ -941,12 +989,18 @@ BackgroundWorkerInitializeConnectionByOid(Oid dboid, Oid useroid, uint32 flags)
 void
 BackgroundWorkerBlockSignals(void)
 {
+	if (BackgroundWorkerThreadedRuntime())
+		return;
+
 	sigprocmask(SIG_SETMASK, &BlockSig, NULL);
 }
 
 void
 BackgroundWorkerUnblockSignals(void)
 {
+	if (BackgroundWorkerThreadedRuntime())
+		return;
+
 	sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
 }
 
@@ -1162,9 +1216,11 @@ RegisterDynamicBackgroundWorker(BackgroundWorker *worker,
  * Get the PID of a dynamically-registered background worker.
  *
  * If the worker is determined to be running, the return value will be
- * BGWH_STARTED and *pidp will get the PID of the worker process.  If the
- * postmaster has not yet attempted to start the worker, the return value will
- * be BGWH_NOT_YET_STARTED.  Otherwise, the return value is BGWH_STOPPED.
+ * BGWH_STARTED and *pidp will get the worker's signal PID.  If the postmaster
+ * has not yet attempted to start the worker, or a logical worker has not yet
+ * reached its common startup-complete boundary, the return value will be
+ * BGWH_NOT_YET_STARTED.  Otherwise, the return value is BGWH_STOPPED.
+ * BGWH_STARTED does not imply completion of worker-specific initialization.
  *
  * BGWH_STOPPED can indicate either that the worker is temporarily stopped
  * (because it is configured for automatic restart and exited non-zero),
@@ -1240,6 +1296,7 @@ WaitForBackgroundWorkerStartup(BackgroundWorkerHandle *handle, pid_t *pidp)
 	{
 		pid_t		pid;
 
+		PgCurrentBackendApplyInterrupts();
 		CHECK_FOR_INTERRUPTS();
 
 		status = GetBackgroundWorkerPid(handle, &pid);
@@ -1285,6 +1342,7 @@ WaitForBackgroundWorkerShutdown(BackgroundWorkerHandle *handle)
 	{
 		pid_t		pid;
 
+		PgCurrentBackendApplyInterrupts();
 		CHECK_FOR_INTERRUPTS();
 
 		status = GetBackgroundWorkerPid(handle, &pid);
@@ -1449,7 +1507,7 @@ TerminateBackgroundWorkersForDatabase(Oid databaseId)
 			pid_t		pid = slot->pid;
 
 			LWLockAcquire(ProcArrayLock, LW_SHARED);
-			proc = BackendPidGetProcWithLock(pid);
+			proc = BackendSignalPidGetProcWithLock(pid);
 			if (proc && proc->databaseId == databaseId)
 				pids[npids++] = pid;
 			LWLockRelease(ProcArrayLock);
@@ -1463,9 +1521,13 @@ TerminateBackgroundWorkersForDatabase(Oid databaseId)
 	 */
 	for (int i = 0; i < npids; i++)
 	{
+		PGPROC	   *proc;
+
 		elog(DEBUG1, "termination requested for worker (PID %d) on database %u",
 			 (int) pids[i], databaseId);
-		(void) kill(pids[i], SIGTERM);	/* ignore any error */
+		proc = BackendSignalPidGetProc(pids[i]);
+		if (proc != NULL)
+			TerminateBackendByProc(proc);
 	}
 
 	pfree(pids);

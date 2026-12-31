@@ -79,14 +79,6 @@
 #include "utils/syscache.h"
 
 
-/* Potentially set by pg_upgrade_support functions */
-Oid			binary_upgrade_next_heap_pg_class_oid = InvalidOid;
-Oid			binary_upgrade_next_toast_pg_class_oid = InvalidOid;
-Oid			binary_upgrade_next_toast_chunk_id_typoid = InvalidOid;
-RelFileNumber binary_upgrade_next_heap_pg_class_relfilenumber = InvalidRelFileNumber;
-RelFileNumber binary_upgrade_next_toast_pg_class_relfilenumber = InvalidRelFileNumber;
-BinaryUpgradeAttributeVersions *binary_upgrade_next_attribute_versions = NULL;
-
 static void AddNewRelationTuple(Relation pg_class_desc,
 								Relation new_rel_desc,
 								Oid new_rel_oid,

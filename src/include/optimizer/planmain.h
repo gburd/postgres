@@ -124,4 +124,17 @@ extern void record_plan_function_dependency(PlannerInfo *root, Oid funcid);
 extern void record_plan_type_dependency(PlannerInfo *root, Oid typid);
 extern bool extract_query_dependencies_walker(Node *node, PlannerInfo *context);
 
+#ifndef PgCurrentCursorTupleFractionRef
+extern double *PgCurrentCursorTupleFractionRef(void);
+#endif
+#ifndef PgCurrentEnableSelfJoinEliminationRef
+extern bool *PgCurrentEnableSelfJoinEliminationRef(void);
+#endif
+#ifndef PgCurrentFromCollapseLimitRef
+extern int *PgCurrentFromCollapseLimitRef(void);
+#endif
+#ifndef PgCurrentJoinCollapseLimitRef
+extern int *PgCurrentJoinCollapseLimitRef(void);
+#endif
+
 #endif							/* PLANMAIN_H */

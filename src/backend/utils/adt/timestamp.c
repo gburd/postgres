@@ -1867,15 +1867,16 @@ timestamptz_to_time_t(TimestampTz t)
  * Produce a C-string representation of a TimestampTz.
  *
  * This is mostly for use in emitting messages.  The primary difference
- * from timestamptz_out is that we force the output format to ISO.  Note
- * also that the result is in a static buffer, not pstrdup'd.
+ * from timestamptz_out is that we force the output format to ISO.  The
+ * result is palloc'd in the current memory context: every backend thread
+ * calls this, so a static buffer would be shared by concurrent callers.
  *
  * See also pg_strftime.
  */
 const char *
 timestamptz_to_str(TimestampTz t)
 {
-	static char buf[MAXDATELEN + 1];
+	char	   *buf = palloc(MAXDATELEN + 1);
 	int			tz;
 	struct pg_tm tt,
 			   *tm = &tt;
@@ -1887,7 +1888,7 @@ timestamptz_to_str(TimestampTz t)
 	else if (timestamp2tm(t, &tz, tm, &fsec, &tzn, NULL) == 0)
 		EncodeDateTime(tm, fsec, true, tz, tzn, USE_ISO_DATES, buf);
 	else
-		strlcpy(buf, "(timestamp out of range)", sizeof(buf));
+		strlcpy(buf, "(timestamp out of range)", MAXDATELEN + 1);
 
 	return buf;
 }

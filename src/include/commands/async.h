@@ -15,9 +15,17 @@
 
 #include <signal.h>
 
-extern PGDLLIMPORT bool Trace_notify;
+
+#ifndef PgCurrentTraceNotifyRef
+extern bool *PgCurrentTraceNotifyRef(void);
+#endif
 extern PGDLLIMPORT int max_notify_queue_pages;
-extern PGDLLIMPORT volatile sig_atomic_t notifyInterruptPending;
+#ifndef PgCurrentNotifyInterruptPendingRef
+extern volatile sig_atomic_t *PgCurrentNotifyInterruptPendingRef(void);
+#endif
+#define notifyInterruptPending (*PgCurrentNotifyInterruptPendingRef())
+
+#define Trace_notify (*PgCurrentTraceNotifyRef())
 
 extern void NotifyMyFrontEnd(const char *channel,
 							 const char *payload,

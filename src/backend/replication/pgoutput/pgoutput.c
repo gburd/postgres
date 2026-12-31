@@ -29,6 +29,7 @@
 #include "replication/pgoutput.h"
 #include "rewrite/rewriteHandler.h"
 #include "utils/builtins.h"
+#include "utils/backend_runtime.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -38,7 +39,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pgoutput",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
 static void pgoutput_startup(LogicalDecodingContext *ctx,
@@ -84,7 +86,7 @@ static void pgoutput_stream_commit(struct LogicalDecodingContext *ctx,
 static void pgoutput_stream_prepare_txn(LogicalDecodingContext *ctx,
 										ReorderBufferTXN *txn, XLogRecPtr prepare_lsn);
 
-static bool publications_valid;
+#define publications_valid (*PgCurrentPgOutputPublicationsValidRef())
 
 static List *LoadPublications(List *pubnames);
 static void publication_invalidation_cb(Datum arg, SysCacheIdentifier cacheid,
@@ -218,7 +220,16 @@ typedef struct PGOutputTxnData
 } PGOutputTxnData;
 
 /* Map used to remember which relation schemas we sent. */
-static HTAB *RelationSyncCache = NULL;
+#define RelationSyncCache (*PgCurrentPgOutputRelationSyncCacheRef())
+
+/*
+ * Invalidation callbacks are registered per session, so whether this
+ * session has registered ours is session state too.
+ */
+#define publication_callback_registered \
+	(*PgCurrentPgOutputPublicationCallbackRegisteredRef())
+#define relation_callbacks_registered \
+	(*PgCurrentPgOutputRelationCallbacksRegisteredRef())
 
 static void init_rel_sync_cache(MemoryContext cachectx);
 static void cleanup_rel_sync_cache(TransactionId xid, bool mark_schema_sent);
@@ -454,7 +465,6 @@ pgoutput_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt,
 				 bool is_init)
 {
 	PGOutputData *data = palloc0_object(PGOutputData);
-	static bool publication_callback_registered = false;
 	MemoryContextCallback *mcallback;
 
 	/* Create our memory context for private allocations. */
@@ -1980,7 +1990,6 @@ static void
 init_rel_sync_cache(MemoryContext cachectx)
 {
 	HASHCTL		ctl;
-	static bool relation_callbacks_registered = false;
 
 	/* Nothing to do if hash table already exists */
 	if (RelationSyncCache != NULL)

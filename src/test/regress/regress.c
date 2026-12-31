@@ -17,7 +17,6 @@
 #include "postgres.h"
 
 #include <math.h>
-#include <signal.h>
 
 #include "access/detoast.h"
 #include "access/htup_details.h"
@@ -42,6 +41,7 @@
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/postmaster.h"	/* for MAX_BACKENDS */
+#include "storage/procarray.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
@@ -92,9 +92,15 @@
 
 static void regress_lseg_construct(LSEG *lseg, Point *pt1, Point *pt2);
 
+/*
+ * This is an in-tree regression-test helper, not a third-party extension
+ * compatibility claim. Keep process-affecting helpers covered by pg_regress
+ * schedules so any threaded-mode assumption fails as test output.
+ */
 PG_MODULE_MAGIC_EXT(
 					.name = "regress",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
 
@@ -603,14 +609,17 @@ wait_pid(PG_FUNCTION_ARGS)
 	if (!superuser())
 		elog(ERROR, "must be superuser to check PID liveness");
 
-	while (kill(pid, 0) == 0)
+	/*
+	 * pid is normally a threaded backend's id rather than a process id, so
+	 * kill() would probe whatever process happens to have that number.  Wait
+	 * for the backend's PGPROC instead, which for the occasional process
+	 * backend goes away just before its process does.
+	 */
+	while (BackendSignalPidIsActive(pid))
 	{
 		CHECK_FOR_INTERRUPTS();
 		pg_usleep(50000);
 	}
-
-	if (errno != ESRCH)
-		elog(ERROR, "could not check PID %d liveness: %m", pid);
 
 	PG_RETURN_VOID();
 }

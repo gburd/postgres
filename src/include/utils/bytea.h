@@ -22,7 +22,10 @@ typedef enum
 	BYTEA_OUTPUT_HEX,
 }			ByteaOutputType;
 
-extern PGDLLIMPORT int bytea_output;	/* ByteaOutputType, but int for GUC
-										 * enum */
+#ifndef PgCurrentByteaOutputRef
+extern int *PgCurrentByteaOutputRef(void);
+#endif
+#define bytea_output (*PgCurrentByteaOutputRef())	/* ByteaOutputType,
+													 * but int for GUC enum */
 
 #endif							/* BYTEA_H */

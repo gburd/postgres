@@ -115,9 +115,38 @@ typedef struct instr_time
  * reading/converting it will lead to incorrect results. This is technically
  * possible because the GUC can be changed at runtime, but unlikely, and we
  * allow changing this at runtime to simplify testing of different sources.
+ *
+ * In the server, timing_clock_source is a per-session setting, so the clock
+ * source and conversion factors live in the session's PgTimingState and the
+ * names below refer to the current session's copy.  The field names differ
+ * from the macro names, since those macros would also expand after "->".
  */
+#ifndef FRONTEND
+#include "utils/backend_runtime_current.h"
+
+struct PgTimingState
+{
+	int			source;			/* timing_clock_source */
+	bool		use_tsc;		/* timing_tsc_enabled */
+	uint64		ns_scale;		/* ticks_per_ns_scaled */
+	uint64		ns_scale_max_ticks; /* max_ticks_no_overflow */
+};
+
+extern PgTimingState *PgCurrentTimingStateRef(void);
+extern int *PgCurrentTimingClockSourceRef(void);
+
+#define PgCurrentTimingState() \
+	PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentTimingStateHotRef, \
+									 CurrentPgSession, \
+									 PgCurrentTimingStateRef)
+#define ticks_per_ns_scaled (PgCurrentTimingState()->ns_scale)
+#define max_ticks_no_overflow (PgCurrentTimingState()->ns_scale_max_ticks)
+#define timing_clock_source (PgCurrentTimingState()->source)
+#define timing_tsc_enabled (PgCurrentTimingState()->use_tsc)
+#else
 extern PGDLLIMPORT uint64 ticks_per_ns_scaled;
 extern PGDLLIMPORT uint64 max_ticks_no_overflow;
+#endif
 extern PGDLLIMPORT bool timing_initialized;
 
 typedef enum
@@ -129,7 +158,9 @@ typedef enum
 #endif
 } TimingClockSourceType;
 
+#ifdef FRONTEND
 extern PGDLLIMPORT int timing_clock_source;
+#endif
 
 /*
  * Initialize timing infrastructure
@@ -152,7 +183,9 @@ extern void pg_initialize_timing(void);
 extern bool pg_set_timing_clock_source(TimingClockSourceType source);
 
 /* Whether to actually use TSC based on availability and GUC settings. */
+#ifdef FRONTEND
 extern PGDLLIMPORT bool timing_tsc_enabled;
+#endif
 
 /*
  * TSC frequency in kHz, set during initialization.

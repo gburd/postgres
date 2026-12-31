@@ -83,6 +83,7 @@
 #include "replication/walsender_private.h"
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc_hooks.h"
 #include "utils/ps_status.h"
 #include "utils/wait_event.h"
@@ -96,7 +97,31 @@ char	   *SyncRepStandbyNames;
 static bool announce_next_takeover = true;
 
 SyncRepConfigData *SyncRepConfig = NULL;
-static int	SyncRepWaitMode = SYNC_REP_NO_WAIT;
+
+/*
+ * Return the wait mode for a value of synchronous_commit.
+ *
+ * This is computed where it is needed instead of being cached when the
+ * setting changes, because a backend does not inherit a value that the
+ * postmaster cached.
+ */
+static int
+SyncRepWaitModeFor(int sync_commit)
+{
+	switch (sync_commit)
+	{
+		case SYNCHRONOUS_COMMIT_REMOTE_WRITE:
+			return SYNC_REP_WAIT_WRITE;
+		case SYNCHRONOUS_COMMIT_REMOTE_FLUSH:
+			return SYNC_REP_WAIT_FLUSH;
+		case SYNCHRONOUS_COMMIT_REMOTE_APPLY:
+			return SYNC_REP_WAIT_APPLY;
+		default:
+			return SYNC_REP_NO_WAIT;
+	}
+}
+
+#define SyncRepWaitMode SyncRepWaitModeFor(synchronous_commit)
 
 static void SyncRepQueueInsert(int mode);
 static void SyncRepCancelWait(void);
@@ -347,6 +372,7 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 		 */
 		if (rc & WL_POSTMASTER_DEATH)
 		{
+			PgCurrentBackendRaiseProcDieInterrupt(0, 0);
 			ProcDiePending = true;
 			whereToSendOutput = DestNone;
 			SyncRepCancelWait();
@@ -1129,19 +1155,5 @@ assign_synchronous_standby_names(const char *newval, void *extra)
 void
 assign_synchronous_commit(int newval, void *extra)
 {
-	switch (newval)
-	{
-		case SYNCHRONOUS_COMMIT_REMOTE_WRITE:
-			SyncRepWaitMode = SYNC_REP_WAIT_WRITE;
-			break;
-		case SYNCHRONOUS_COMMIT_REMOTE_FLUSH:
-			SyncRepWaitMode = SYNC_REP_WAIT_FLUSH;
-			break;
-		case SYNCHRONOUS_COMMIT_REMOTE_APPLY:
-			SyncRepWaitMode = SYNC_REP_WAIT_APPLY;
-			break;
-		default:
-			SyncRepWaitMode = SYNC_REP_NO_WAIT;
-			break;
-	}
+	/* SyncRepWaitMode is derived from synchronous_commit when used. */
 }

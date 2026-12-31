@@ -19,10 +19,19 @@
 #include "utils/snapshot.h"
 
 
-extern PGDLLIMPORT bool FirstSnapshotSet;
+#ifndef PgCurrentFirstSnapshotSetRef
+extern bool *PgCurrentFirstSnapshotSetRef(void);
+#endif
+#ifndef PgCurrentTransactionXminRef
+extern TransactionId *PgCurrentTransactionXminRef(void);
+#endif
+#ifndef PgCurrentRecentXminRef
+extern TransactionId *PgCurrentRecentXminRef(void);
+#endif
 
-extern PGDLLIMPORT TransactionId TransactionXmin;
-extern PGDLLIMPORT TransactionId RecentXmin;
+#define FirstSnapshotSet (*PgCurrentFirstSnapshotSetRef())
+#define TransactionXmin (*PgCurrentTransactionXminRef())
+#define RecentXmin (*PgCurrentRecentXminRef())
 
 /* Variables representing various special snapshot semantics */
 extern PGDLLIMPORT SnapshotData SnapshotSelfData;

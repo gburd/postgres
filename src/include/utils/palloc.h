@@ -28,6 +28,8 @@
 #ifndef PALLOC_H
 #define PALLOC_H
 
+#include "utils/backend_runtime_current.h"
+
 /*
  * Type MemoryContextData is declared in nodes/memnodes.h.  Most users
  * of memory allocation should just treat it as an abstract type, so we
@@ -56,7 +58,16 @@ typedef struct MemoryContextCallback
  * Avoid accessing it directly!  Instead, use MemoryContextSwitchTo()
  * to change the setting.
  */
-extern PGDLLIMPORT MemoryContext CurrentMemoryContext;
+extern MemoryContext *PgCurrentMemoryContextRef(void);
+extern void PgSetCurrentMemoryContextObject(MemoryContext context);
+#ifndef FRONTEND
+#define CurrentMemoryContext \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentMemoryContextHotRef, \
+									   CurrentPgExecution, \
+									   PgCurrentMemoryContextRef))
+#else
+#define CurrentMemoryContext (*PgCurrentMemoryContextRef())
+#endif
 
 /*
  * Flags for MemoryContextAllocExtended.

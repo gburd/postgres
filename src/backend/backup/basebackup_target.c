@@ -15,6 +15,10 @@
  */
 #include "postgres.h"
 
+#ifndef WIN32
+#include <pthread.h>
+#endif
+
 #include "backup/basebackup_target.h"
 #include "utils/memutils.h"
 
@@ -53,6 +57,23 @@ static BaseBackupTargetType builtin_backup_targets[] =
 static List *BaseBackupTargetTypeList = NIL;
 
 /*
+ * The target list is shared by every backend of the server process.  Each
+ * backend's TopMemoryContext is its own and is deleted when that backend
+ * exits, so the list and the target types it holds go in a process-lifetime
+ * context instead, and changes to it are serialized.  The lock is held only
+ * around list operations that never wait or park, so a plain mutex is
+ * enough.
+ */
+static MemoryContext ThreadedBackupTargetContext = NULL;
+#ifndef WIN32
+static pthread_mutex_t ThreadedBackupTargetMutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void backup_target_lock(void);
+static void backup_target_unlock(void);
+static MemoryContext backup_target_context(void);
+
+/*
  * Add a new base backup target type.
  *
  * This is intended for use by server extensions.
@@ -65,6 +86,8 @@ BaseBackupAddTarget(char *name,
 	BaseBackupTargetType *newtype;
 	MemoryContext oldcontext;
 	ListCell   *lc;
+
+	backup_target_lock();
 
 	/* If the target list is not yet initialized, do that first. */
 	if (BaseBackupTargetTypeList == NIL)
@@ -86,22 +109,25 @@ BaseBackupAddTarget(char *name,
 			 */
 			ttype->check_detail = check_detail;
 			ttype->get_sink = get_sink;
+			backup_target_unlock();
 			return;
 		}
 	}
 
 	/*
-	 * We use TopMemoryContext for allocations here to make sure that the data
-	 * we need doesn't vanish under us; that's also why we copy the target
-	 * name into a newly-allocated chunk of memory.
+	 * Allocate in a context that outlives the caller, to make sure that the
+	 * data we need doesn't vanish under us; that's also why we copy the
+	 * target name into a newly-allocated chunk of memory.
 	 */
-	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	oldcontext = MemoryContextSwitchTo(backup_target_context());
 	newtype = palloc_object(BaseBackupTargetType);
 	newtype->name = pstrdup(name);
 	newtype->check_detail = check_detail;
 	newtype->get_sink = get_sink;
 	BaseBackupTargetTypeList = lappend(BaseBackupTargetTypeList, newtype);
 	MemoryContextSwitchTo(oldcontext);
+
+	backup_target_unlock();
 }
 
 /*
@@ -117,6 +143,10 @@ BaseBackupTargetHandle *
 BaseBackupGetTargetHandle(char *target, char *target_detail)
 {
 	ListCell   *lc;
+	BaseBackupTargetType *found = NULL;
+	BaseBackupTargetHandle *handle;
+
+	backup_target_lock();
 
 	/* If the target list is not yet initialized, do that first. */
 	if (BaseBackupTargetTypeList == NIL)
@@ -129,24 +159,27 @@ BaseBackupGetTargetHandle(char *target, char *target_detail)
 
 		if (strcmp(ttype->name, target) == 0)
 		{
-			BaseBackupTargetHandle *handle;
-
-			/* Found the target. */
-			handle = palloc_object(BaseBackupTargetHandle);
-			handle->type = ttype;
-			handle->detail_arg = ttype->check_detail(target, target_detail);
-
-			return handle;
+			found = ttype;
+			break;
 		}
 	}
 
-	/* Did not find the target. */
-	ereport(ERROR,
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("unrecognized target: \"%s\"", target)));
+	backup_target_unlock();
 
-	/* keep compiler quiet */
-	return NULL;
+	if (found == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unrecognized target: \"%s\"", target)));
+
+	/*
+	 * Call check_detail outside the lock: it can raise an error, and a target
+	 * type is never removed once added, so found stays valid.
+	 */
+	handle = palloc_object(BaseBackupTargetHandle);
+	handle->type = found;
+	handle->detail_arg = found->check_detail(target, target_detail);
+
+	return handle;
 }
 
 /*
@@ -174,13 +207,48 @@ initialize_target_list(void)
 	BaseBackupTargetType *ttype = builtin_backup_targets;
 	MemoryContext oldcontext;
 
-	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	oldcontext = MemoryContextSwitchTo(backup_target_context());
 	while (ttype->name != NULL)
 	{
 		BaseBackupTargetTypeList = lappend(BaseBackupTargetTypeList, ttype);
 		++ttype;
 	}
 	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Serialize access to the target list.
+ */
+static void
+backup_target_lock(void)
+{
+#ifndef WIN32
+	int			rc = pthread_mutex_lock(&ThreadedBackupTargetMutex);
+
+	if (rc != 0)
+		elog(FATAL, "could not lock backup target list: %s", strerror(rc));
+#endif
+}
+
+static void
+backup_target_unlock(void)
+{
+#ifndef WIN32
+	(void) pthread_mutex_unlock(&ThreadedBackupTargetMutex);
+#endif
+}
+
+/*
+ * Process-lifetime context for the target list.  Called with the lock held.
+ */
+static MemoryContext
+backup_target_context(void)
+{
+	if (ThreadedBackupTargetContext == NULL)
+		ThreadedBackupTargetContext = AllocSetContextCreate(NULL,
+															"ThreadedBackupTargets",
+															ALLOCSET_SMALL_SIZES);
+	return ThreadedBackupTargetContext;
 }
 
 /*

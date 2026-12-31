@@ -124,7 +124,7 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
-List	   *table_states_not_ready = NIL;
+#define copybuf (PgCurrentLogicalReplicationState()->copybuf)
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -370,7 +370,8 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 		Oid			relid;
 		TimestampTz last_start_time;
 	};
-	static HTAB *last_start_times = NULL;
+#define last_start_times \
+	(PgCurrentLogicalReplicationState()->tablesync_last_start_times)
 	ListCell   *lc;
 	bool		started_tx;
 	bool		should_exit = false;
@@ -613,8 +614,9 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 		 */
 		ApplyLauncherForgetWorkerStartTime(MySubscription->oid);
 
-		proc_exit(0);
+		PgBackendExit(0);
 	}
+#undef last_start_times
 }
 
 /*
@@ -647,7 +649,6 @@ make_copy_attnamelist(LogicalRepRelMapEntry *rel)
 static int
 copy_read_data(void *outbuf, int minread, int maxread)
 {
-	static StringInfoData copybuf = {0};
 	int			bytesread = 0;
 	int			avail;
 

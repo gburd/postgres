@@ -20,6 +20,7 @@
 #include "storage/buf.h"
 #include "storage/bufpage.h"
 #include "storage/relfilelocator.h"
+#include "utils/backend_runtime.h"
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
 
@@ -161,25 +162,49 @@ typedef struct WritebackContext WritebackContext;
 /* in globals.c ... this duplicates miscadmin.h */
 extern PGDLLIMPORT int NBuffers;
 
+/* in backend_runtime.c */
+#ifndef PgCurrentZeroDamagedPagesRef
+extern bool *PgCurrentZeroDamagedPagesRef(void);
+#endif
+#ifndef PgCurrentTrackIOTimingRef
+extern bool *PgCurrentTrackIOTimingRef(void);
+#endif
+#ifndef PgCurrentEffectiveIOConcurrencyRef
+extern int *PgCurrentEffectiveIOConcurrencyRef(void);
+#endif
+#ifndef PgCurrentMaintenanceIOConcurrencyRef
+extern int *PgCurrentMaintenanceIOConcurrencyRef(void);
+#endif
+#ifndef PgCurrentIOCombineLimitRef
+extern int *PgCurrentIOCombineLimitRef(void);
+#endif
+#ifndef PgCurrentIOCombineLimitGUCRef
+extern int *PgCurrentIOCombineLimitGUCRef(void);
+#endif
+#ifndef PgCurrentBackendFlushAfterRef
+extern int *PgCurrentBackendFlushAfterRef(void);
+#endif
+
+#define zero_damaged_pages (*PgCurrentZeroDamagedPagesRef())
+#define track_io_timing (*PgCurrentTrackIOTimingRef())
+#define effective_io_concurrency (*PgCurrentEffectiveIOConcurrencyRef())
+#define maintenance_io_concurrency (*PgCurrentMaintenanceIOConcurrencyRef())
+#define io_combine_limit (*PgCurrentIOCombineLimitRef())
+#define io_combine_limit_guc (*PgCurrentIOCombineLimitGUCRef())
+#define backend_flush_after (*PgCurrentBackendFlushAfterRef())
+
 /* in bufmgr.c */
-extern PGDLLIMPORT bool zero_damaged_pages;
 extern PGDLLIMPORT int bgwriter_lru_maxpages;
 extern PGDLLIMPORT double bgwriter_lru_multiplier;
-extern PGDLLIMPORT bool track_io_timing;
 
 #define DEFAULT_EFFECTIVE_IO_CONCURRENCY 16
 #define DEFAULT_MAINTENANCE_IO_CONCURRENCY 16
-extern PGDLLIMPORT int effective_io_concurrency;
-extern PGDLLIMPORT int maintenance_io_concurrency;
 
 #define MAX_IO_COMBINE_LIMIT PG_IOV_MAX
 #define DEFAULT_IO_COMBINE_LIMIT Min(MAX_IO_COMBINE_LIMIT, (128 * 1024) / BLCKSZ)
-extern PGDLLIMPORT int io_combine_limit;	/* min of the two GUCs below */
-extern PGDLLIMPORT int io_combine_limit_guc;
 extern PGDLLIMPORT int io_max_combine_limit;
 
 extern PGDLLIMPORT int checkpoint_flush_after;
-extern PGDLLIMPORT int backend_flush_after;
 extern PGDLLIMPORT int bgwriter_flush_after;
 
 extern PGDLLIMPORT const PgAioHandleCallbacks aio_shared_buffer_readv_cb;
@@ -189,9 +214,9 @@ extern PGDLLIMPORT const PgAioHandleCallbacks aio_local_buffer_readv_cb;
 extern PGDLLIMPORT char *BufferBlocks;
 
 /* in localbuf.c */
-extern PGDLLIMPORT int NLocBuffer;
-extern PGDLLIMPORT Block *LocalBufferBlockPointers;
-extern PGDLLIMPORT int32 *LocalRefCount;
+#define NLocBuffer (*PgCurrentNLocBufferRef())
+#define LocalBufferBlockPointers (*(Block **) PgCurrentLocalBufferBlockPointersRef())
+#define LocalRefCount (*PgCurrentLocalRefCountRef())
 
 /* upper limit for effective_io_concurrency */
 #define MAX_IO_CONCURRENCY 1000

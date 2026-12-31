@@ -16,6 +16,7 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "replication/walreceiver.h"
+#include "utils/backend_runtime.h"
 
 /* directory to store replication slot data in */
 #define PG_REPLSLOT_DIR     "pg_replslot"
@@ -320,7 +321,7 @@ ReplicationSlotSetInactiveSince(ReplicationSlot *s, TimestampTz ts,
  * Pointers to shared memory
  */
 extern PGDLLIMPORT ReplicationSlotCtlData *ReplicationSlotCtl;
-extern PGDLLIMPORT ReplicationSlot *MyReplicationSlot;
+#define MyReplicationSlot (PgCurrentReplicationState()->my_replication_slot)
 
 /* GUCs */
 extern PGDLLIMPORT int max_replication_slots;

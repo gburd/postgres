@@ -29,6 +29,7 @@
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/backend_runtime.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 
@@ -90,8 +91,8 @@ typedef struct InjectionPointsCtl
 NON_EXEC_STATIC InjectionPointsCtl *ActiveInjectionPoints;
 
 /*
- * Backend local cache of injection callbacks already loaded, stored in
- * TopMemoryContext.
+ * Backend local cache of injection callbacks already loaded, stored in the
+ * current backend's utility cache context.
  */
 typedef struct InjectionPointCacheEntry
 {
@@ -108,7 +109,17 @@ typedef struct InjectionPointCacheEntry
 	uint64		generation;
 } InjectionPointCacheEntry;
 
-static HTAB *InjectionPointCache = NULL;
+#define InjectionPointCache (*PgCurrentInjectionPointCacheRef())
+
+/*
+ * The cache of the postmaster, which loads injection points from a preloaded
+ * library's shmem init callback so that backends can run them inside a
+ * critical section.  A forked backend inherits that cache, but a threaded
+ * backend has one of its own, so on a miss it uses the postmaster's entry
+ * rather than load the library.  The postmaster fills this table before any
+ * backend starts; backends only read it.
+ */
+static HTAB *postmaster_injection_point_cache = NULL;
 
 static void InjectionPointShmemRequest(void *arg);
 static void InjectionPointShmemInit(void *arg);
@@ -135,12 +146,14 @@ injection_point_cache_add(const char *name,
 
 		hash_ctl.keysize = sizeof(char[INJ_NAME_MAXLEN]);
 		hash_ctl.entrysize = sizeof(InjectionPointCacheEntry);
-		hash_ctl.hcxt = TopMemoryContext;
+		hash_ctl.hcxt = PgCurrentUtilityCacheMemoryContext();
 
 		InjectionPointCache = hash_create("InjectionPoint cache hash",
 										  MAX_INJECTION_POINTS,
 										  &hash_ctl,
 										  HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+		if (!IsUnderPostmaster)
+			postmaster_injection_point_cache = InjectionPointCache;
 	}
 
 	entry = (InjectionPointCacheEntry *)
@@ -423,6 +436,8 @@ InjectionPointCacheRefresh(const char *name)
 	{
 		if (InjectionPointCache)
 		{
+			if (InjectionPointCache == postmaster_injection_point_cache)
+				postmaster_injection_point_cache = NULL;
 			hash_destroy(InjectionPointCache);
 			InjectionPointCache = NULL;
 		}
@@ -445,6 +460,17 @@ InjectionPointCacheRefresh(const char *name)
 			return cached;
 		}
 		injection_point_cache_remove(name);
+		cached = NULL;
+	}
+	else if (postmaster_injection_point_cache != NULL &&
+			 postmaster_injection_point_cache != InjectionPointCache)
+	{
+		cached = (InjectionPointCacheEntry *)
+			hash_search(postmaster_injection_point_cache, name, HASH_FIND, NULL);
+		if (cached != NULL &&
+			pg_atomic_read_u64(&ActiveInjectionPoints->entries[cached->slot_idx].generation) ==
+			cached->generation)
+			return cached;
 		cached = NULL;
 	}
 

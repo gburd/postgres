@@ -18,6 +18,9 @@
 #include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
 
+#ifndef FRONTEND
+#include "utils/backend_runtime.h"
+#endif
 
 /* Sync methods */
 enum WalSyncMethod
@@ -30,9 +33,11 @@ enum WalSyncMethod
 };
 extern PGDLLIMPORT int wal_sync_method;
 
-extern PGDLLIMPORT XLogRecPtr ProcLastRecPtr;
-extern PGDLLIMPORT XLogRecPtr XactLastRecEnd;
-extern PGDLLIMPORT XLogRecPtr XactLastCommitEnd;
+#ifndef FRONTEND
+#define ProcLastRecPtr (PgCurrentXLogState()->proc_last_rec_ptr)
+#define XactLastRecEnd (PgCurrentXLogState()->xact_last_rec_end)
+#define XactLastCommitEnd (PgCurrentXLogState()->xact_last_commit_end)
+#endif
 
 /* these variables are GUC parameters related to XLOG */
 extern PGDLLIMPORT int wal_segment_size;
@@ -47,15 +52,43 @@ extern PGDLLIMPORT char *XLogArchiveCommand;
 extern PGDLLIMPORT bool EnableHotStandby;
 extern PGDLLIMPORT bool fullPageWrites;
 extern PGDLLIMPORT bool wal_log_hints;
-extern PGDLLIMPORT int wal_compression;
-extern PGDLLIMPORT bool wal_init_zero;
-extern PGDLLIMPORT bool wal_recycle;
-extern PGDLLIMPORT bool *wal_consistency_checking;
-extern PGDLLIMPORT char *wal_consistency_checking_string;
+#ifndef FRONTEND
+#ifndef PgCurrentWalCompressionRef
+extern int *PgCurrentWalCompressionRef(void);
+#endif
+#ifndef PgCurrentWalInitZeroRef
+extern bool *PgCurrentWalInitZeroRef(void);
+#endif
+#ifndef PgCurrentWalRecycleRef
+extern bool *PgCurrentWalRecycleRef(void);
+#endif
+#ifndef PgCurrentWalConsistencyCheckingRef
+extern bool **PgCurrentWalConsistencyCheckingRef(void);
+#endif
+#ifndef PgCurrentWalConsistencyCheckingStringRef
+extern char **PgCurrentWalConsistencyCheckingStringRef(void);
+#endif
+#define wal_compression (*PgCurrentWalCompressionRef())
+#define wal_init_zero (*PgCurrentWalInitZeroRef())
+#define wal_recycle (*PgCurrentWalRecycleRef())
+#define wal_consistency_checking (*PgCurrentWalConsistencyCheckingRef())
+#define wal_consistency_checking_string (*PgCurrentWalConsistencyCheckingStringRef())
+#endif
 extern PGDLLIMPORT bool log_checkpoints;
-extern PGDLLIMPORT int CommitDelay;
-extern PGDLLIMPORT int CommitSiblings;
-extern PGDLLIMPORT bool track_wal_io_timing;
+#ifndef FRONTEND
+#ifndef PgCurrentCommitDelayRef
+extern int *PgCurrentCommitDelayRef(void);
+#endif
+#ifndef PgCurrentCommitSiblingsRef
+extern int *PgCurrentCommitSiblingsRef(void);
+#endif
+#ifndef PgCurrentTrackWalIoTimingRef
+extern bool *PgCurrentTrackWalIoTimingRef(void);
+#endif
+#define CommitDelay (*PgCurrentCommitDelayRef())
+#define CommitSiblings (*PgCurrentCommitSiblingsRef())
+#define track_wal_io_timing (*PgCurrentTrackWalIoTimingRef())
+#endif
 extern PGDLLIMPORT int wal_decode_buffer_size;
 extern PGDLLIMPORT int data_checksums;
 
@@ -109,7 +142,10 @@ typedef enum RecoveryState
 } RecoveryState;
 
 extern PGDLLIMPORT int wal_level;
-extern PGDLLIMPORT bool XLogLogicalInfo;
+#ifndef FRONTEND
+#define XLogLogicalInfo \
+	(PgCurrentLogicalReplicationState()->xlog_logical_info)
+#endif
 
 /* Is WAL archiving enabled (always or only while server is running normally)? */
 #define XLogArchivingActive() \
@@ -151,7 +187,10 @@ extern PGDLLIMPORT bool XLogLogicalInfo;
 	 (wal_level >= WAL_LEVEL_LOGICAL || XLogLogicalInfo)
 
 #ifdef WAL_DEBUG
-extern PGDLLIMPORT bool XLOG_DEBUG;
+#ifndef PgCurrentXLogDebugRef
+extern bool *PgCurrentXLogDebugRef(void);
+#endif
+#define XLOG_DEBUG (*PgCurrentXLogDebugRef())
 #endif
 
 /*
@@ -276,6 +315,7 @@ extern const char *show_data_checksums(void);
 extern const char *get_checksum_state_string(uint32 state);
 extern void InitLocalDataChecksumState(void);
 extern void SetLocalDataChecksumState(uint32 data_checksum_version);
+extern uint32 GetLocalDataChecksumState(void);
 extern bool GetDefaultCharSignedness(void);
 extern XLogRecPtr GetFakeLSNForUnloggedRel(void);
 extern void BootStrapXLOG(uint32 data_checksum_version);

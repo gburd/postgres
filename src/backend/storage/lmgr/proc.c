@@ -52,22 +52,11 @@
 #include "storage/spin.h"
 #include "storage/standby.h"
 #include "storage/subsystems.h"
+#include "utils/backend_runtime.h"
 #include "utils/injection_point.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
-
-/* GUC variables */
-int			DeadlockTimeout = 1000;
-int			StatementTimeout = 0;
-int			LockTimeout = 0;
-int			IdleInTransactionSessionTimeout = 0;
-int			TransactionTimeout = 0;
-int			IdleSessionTimeout = 0;
-bool		log_lock_waits = true;
-
-/* Pointer to this process's PGPROC struct, if any */
-PGPROC	   *MyProc = NULL;
 
 /* Pointers to shared-memory structures */
 PROC_HDR   *ProcGlobal = NULL;
@@ -89,7 +78,7 @@ static size_t ProcGlobalAllProcsShmemSize;
 static size_t FastPathLockArrayShmemSize;
 
 /* Is a deadlock check pending? */
-static volatile sig_atomic_t got_deadlock_timeout;
+#define got_deadlock_timeout (*PgCurrentDeadlockTimeoutPendingRef())
 
 static void RemoveProcFromArray(int code, Datum arg);
 static void ProcKill(int code, Datum arg);
@@ -1052,6 +1041,7 @@ ProcKill(int code, Datum arg)
 
 	/* Mark the proc no longer in use */
 	proc->pid = 0;
+	proc->backendId = 0;
 	proc->vxid.procNumber = INVALID_PROC_NUMBER;
 	proc->vxid.lxid = InvalidTransactionId;
 
@@ -1132,6 +1122,7 @@ AuxiliaryProcKill(int code, Datum arg)
 
 	/* Mark auxiliary proc no longer in use */
 	proc->pid = 0;
+	proc->backendId = 0;
 	proc->vxid.procNumber = INVALID_PROC_NUMBER;
 	proc->vxid.lxid = InvalidTransactionId;
 
@@ -1161,6 +1152,51 @@ AuxiliaryPidGetProc(int pid)
 		PGPROC	   *proc = &AuxiliaryProcs[index];
 
 		if (proc->pid == pid)
+		{
+			result = proc;
+			break;
+		}
+	}
+	return result;
+}
+
+/*
+ * GetPGProcSignalPid -- get the pid that SQL functions and views show for the
+ * backend that owns proc.
+ *
+ * For a process, that is proc->pid.  Backends that are fibers share one OS
+ * pid, so each is known by its backend ID instead.
+ */
+int
+GetPGProcSignalPid(PGPROC *proc)
+{
+	if (proc->pid == PostmasterPid && proc->backendId != 0)
+		return (int) proc->backendId;
+
+	return proc->pid;
+}
+
+/*
+ * AuxiliarySignalPidGetProc -- get PGPROC for an auxiliary process given the
+ * pid that SQL functions and views show for it.  See
+ * BackendSignalPidGetProc().
+ */
+PGPROC *
+AuxiliarySignalPidGetProc(int pid)
+{
+	PGPROC	   *result = NULL;
+	int			index;
+
+	if (pid == 0)				/* never match dummy PGPROCs */
+		return NULL;
+
+	for (index = 0; index < NUM_AUXILIARY_PROCS; index++)
+	{
+		PGPROC	   *proc = &AuxiliaryProcs[index];
+
+		if (proc->pid == pid ||
+			(proc->pid == PostmasterPid &&
+			 proc->backendId == (PgBackendId) pid))
 		{
 			result = proc;
 			break;
@@ -1887,6 +1923,13 @@ CheckDeadLock(void)
 	DeadLockState result;
 
 	/*
+	 * DeadLockCheck() relies on MaxBackends-sized private workspace.  Allocate
+	 * it before taking every lock-manager partition lock; palloc while those
+	 * locks are held would lengthen the most sensitive part of this path.
+	 */
+	EnsureDeadLockCheckingWorkspace();
+
+	/*
 	 * Acquire exclusive lock on the entire shared lock data structures. Must
 	 * grab LWLocks in partition-number order to avoid LWLock deadlock.
 	 *
@@ -2079,6 +2122,30 @@ ProcWaitForSignal(uint32 wait_event_info)
 					 wait_event_info);
 	ResetLatch(MyLatch);
 	CHECK_FOR_INTERRUPTS();
+}
+
+/*
+ * Wait on, and wake, the semaphore that a backend sleeps on for LWLocks,
+ * buffer content locks, and group updates.
+ */
+void
+ProcWaitOnSemaphore(PGPROC *proc, uint32 wait_event_info)
+{
+	PGSemaphoreLock(proc->sem);
+}
+
+void
+ProcWakeSemaphore(PGPROC *proc)
+{
+	PGSemaphoreUnlock(proc->sem);
+}
+
+/* Give back the wakeups a wait loop absorbed that were not meant for it. */
+void
+ProcSemaphoreAbsorbExtraWaits(PGPROC *proc, int extraWaits)
+{
+	while (extraWaits-- > 0)
+		PGSemaphoreUnlock(proc->sem);
 }
 
 /*

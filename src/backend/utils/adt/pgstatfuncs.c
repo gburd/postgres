@@ -29,6 +29,7 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -513,7 +514,7 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 			/* leader_pid */
 			nulls[29] = true;
 
-			proc = BackendPidGetProc(beentry->st_procpid);
+			proc = BackendSignalPidGetProc(beentry->st_procpid);
 
 			if (proc == NULL && (beentry->st_backendType != B_BACKEND))
 			{
@@ -521,7 +522,7 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 				 * For an auxiliary process, retrieve process info from
 				 * AuxiliaryProcs stored in shared-memory.
 				 */
-				proc = AuxiliaryPidGetProc(beentry->st_procpid);
+				proc = AuxiliarySignalPidGetProc(beentry->st_procpid);
 			}
 
 			/*
@@ -546,9 +547,9 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 				 * leaves the field as NULL for the leader of a parallel group
 				 * or the leader of parallel apply workers.
 				 */
-				if (leader && leader->pid != beentry->st_procpid)
+				if (leader && GetPGProcSignalPid(leader) != beentry->st_procpid)
 				{
-					values[29] = Int32GetDatum(leader->pid);
+					values[29] = Int32GetDatum(GetPGProcSignalPid(leader));
 					nulls[29] = false;
 				}
 				else if (beentry->st_backendType == B_BG_WORKER)
@@ -776,7 +777,7 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 Datum
 pg_backend_pid(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(MyProcPid);
+	PG_RETURN_INT32(PgCurrentBackendSignalPid());
 }
 
 
@@ -893,9 +894,9 @@ pg_stat_get_backend_wait_event_type(PG_FUNCTION_ARGS)
 		wait_event_type = "<insufficient privilege>";
 	else
 	{
-		proc = BackendPidGetProc(beentry->st_procpid);
+		proc = BackendSignalPidGetProc(beentry->st_procpid);
 		if (!proc)
-			proc = AuxiliaryPidGetProc(beentry->st_procpid);
+			proc = AuxiliarySignalPidGetProc(beentry->st_procpid);
 		if (proc)
 			wait_event_type = pgstat_get_wait_event_type(proc->wait_event_info);
 	}
@@ -920,9 +921,9 @@ pg_stat_get_backend_wait_event(PG_FUNCTION_ARGS)
 		wait_event = "<insufficient privilege>";
 	else
 	{
-		proc = BackendPidGetProc(beentry->st_procpid);
+		proc = BackendSignalPidGetProc(beentry->st_procpid);
 		if (!proc)
-			proc = AuxiliaryPidGetProc(beentry->st_procpid);
+			proc = AuxiliarySignalPidGetProc(beentry->st_procpid);
 		if (proc)
 			wait_event = pgstat_get_wait_event(proc->wait_event_info);
 	}
@@ -2177,11 +2178,11 @@ pg_stat_reset_backend_stats(PG_FUNCTION_ARGS)
 	ProcNumber	procNumber;
 	int			backend_pid = PG_GETARG_INT32(0);
 
-	proc = BackendPidGetProc(backend_pid);
+	proc = BackendSignalPidGetProc(backend_pid);
 
 	/* This could be an auxiliary process */
 	if (!proc)
-		proc = AuxiliaryPidGetProc(backend_pid);
+		proc = AuxiliarySignalPidGetProc(backend_pid);
 
 	if (!proc)
 		PG_RETURN_VOID();

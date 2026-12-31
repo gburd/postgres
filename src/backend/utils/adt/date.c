@@ -313,29 +313,13 @@ GetSQLCurrentDate(void)
 {
 	struct pg_tm tm;
 
-	static int	cache_year = 0;
-	static int	cache_mon = 0;
-	static int	cache_mday = 0;
-	static DateADT cache_date;
-
+	/*
+	 * There is no cache of the result: every backend thread calls this, and
+	 * sessions in different time zones would share it.
+	 */
 	GetCurrentDateTime(&tm);
 
-	/*
-	 * date2j involves several integer divisions; moreover, unless our session
-	 * lives across local midnight, we don't really have to do it more than
-	 * once.  So it seems worth having a separate cache here.
-	 */
-	if (tm.tm_year != cache_year ||
-		tm.tm_mon != cache_mon ||
-		tm.tm_mday != cache_mday)
-	{
-		cache_date = date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE;
-		cache_year = tm.tm_year;
-		cache_mon = tm.tm_mon;
-		cache_mday = tm.tm_mday;
-	}
-
-	return cache_date;
+	return date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE;
 }
 
 /*

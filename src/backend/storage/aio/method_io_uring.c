@@ -42,6 +42,7 @@
 #include "storage/shmem.h"
 #include "storage/lwlock.h"
 #include "storage/procnumber.h"
+#include "utils/backend_runtime.h"
 #include "utils/wait_event.h"
 
 
@@ -121,7 +122,8 @@ typedef struct PgAioUringCaps
 static PgAioUringContext *pgaio_uring_contexts;
 
 /* the current backend's context */
-static PgAioUringContext *pgaio_my_uring_context;
+#define pgaio_my_uring_context \
+	(PgCurrentAioState()->my_uring_context)
 
 static PgAioUringCaps pgaio_uring_caps =
 {

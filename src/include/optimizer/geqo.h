@@ -98,4 +98,23 @@ extern RelOptInfo *geqo(PlannerInfo *root,
 extern Fitness geqo_eval(PlannerInfo *root, Gene *tour, int num_gene);
 extern RelOptInfo *gimme_tree(PlannerInfo *root, Gene *tour, int num_gene);
 
+#ifndef PgCurrentGeqoEffortRef
+extern int *PgCurrentGeqoEffortRef(void);
+#endif
+#ifndef PgCurrentGeqoPoolSizeRef
+extern int *PgCurrentGeqoPoolSizeRef(void);
+#endif
+#ifndef PgCurrentGeqoGenerationsRef
+extern int *PgCurrentGeqoGenerationsRef(void);
+#endif
+#ifndef PgCurrentGeqoSelectionBiasRef
+extern double *PgCurrentGeqoSelectionBiasRef(void);
+#endif
+#ifndef PgCurrentGeqoPlannerExtensionIdRef
+extern int *PgCurrentGeqoPlannerExtensionIdRef(void);
+#endif
+#ifndef PgCurrentGeqoSeedRef
+extern double *PgCurrentGeqoSeedRef(void);
+#endif
+
 #endif							/* GEQO_H */

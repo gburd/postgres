@@ -15,11 +15,13 @@
 #include <signal.h>
 
 #include "replication/walreceiver.h"
+#include "utils/backend_runtime.h"
 
 extern PGDLLIMPORT bool sync_replication_slots;
 
 /* Interrupt flag set by HandleSlotSyncMessageInterrupt() */
-extern PGDLLIMPORT volatile sig_atomic_t SlotSyncShutdownPending;
+#define SlotSyncShutdownPending \
+	(PgCurrentLogicalReplicationState()->slotsync_shutdown_pending)
 
 /*
  * GUCs needed by slot sync worker to connect to the primary

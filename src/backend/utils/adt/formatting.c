@@ -74,6 +74,7 @@
 #include "mb/pg_wchar.h"
 #include "nodes/miscnodes.h"
 #include "parser/scansup.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/datetime.h"
@@ -371,8 +372,8 @@ typedef struct
 #define NUM_CACHE_SIZE \
 	((1024 - NUM_CACHE_OVERHEAD) / (sizeof(FormatNode) + sizeof(char)) - 1)
 
-#define DCH_CACHE_ENTRIES	20
-#define NUM_CACHE_ENTRIES	20
+#define DCH_CACHE_ENTRIES	PG_BACKEND_FORMAT_CACHE_ENTRIES
+#define NUM_CACHE_ENTRIES	PG_BACKEND_FORMAT_CACHE_ENTRIES
 
 typedef struct
 {
@@ -393,14 +394,19 @@ typedef struct
 } NUMCacheEntry;
 
 /* global cache for date/time format pictures */
-static DCHCacheEntry *DCHCache[DCH_CACHE_ENTRIES];
-static int	n_DCHCache = 0;		/* current number of entries */
-static int	DCHCounter = 0;		/* aging-event counter */
+StaticAssertDecl(DCH_CACHE_ENTRIES == PG_BACKEND_FORMAT_CACHE_ENTRIES,
+				 "backend runtime DCH format cache size mismatch");
+StaticAssertDecl(NUM_CACHE_ENTRIES == PG_BACKEND_FORMAT_CACHE_ENTRIES,
+				 "backend runtime NUM format cache size mismatch");
+
+#define DCHCache ((DCHCacheEntry **) PgCurrentDCHCache())
+#define n_DCHCache (*PgCurrentNumDCHCacheRef()) /* current number of entries */
+#define DCHCounter (*PgCurrentDCHCounterRef())	/* aging-event counter */
 
 /* global cache for number format pictures */
-static NUMCacheEntry *NUMCache[NUM_CACHE_ENTRIES];
-static int	n_NUMCache = 0;		/* current number of entries */
-static int	NUMCounter = 0;		/* aging-event counter */
+#define NUMCache ((NUMCacheEntry **) PgCurrentNUMCache())
+#define n_NUMCache (*PgCurrentNumNUMCacheRef()) /* current number of entries */
+#define NUMCounter (*PgCurrentNUMCounterRef())	/* aging-event counter */
 
 /*
  * For char->date/time conversion
@@ -3801,7 +3807,8 @@ DCH_cache_getnew(const char *str, bool std)
 #endif
 		Assert(DCHCache[n_DCHCache] == NULL);
 		DCHCache[n_DCHCache] = ent = (DCHCacheEntry *)
-			MemoryContextAllocZero(TopMemoryContext, sizeof(DCHCacheEntry));
+			MemoryContextAllocZero(PgCurrentFormatCacheMemoryContext(),
+								   sizeof(DCHCacheEntry));
 		ent->valid = false;
 		strlcpy(ent->str, str, DCH_CACHE_SIZE + 1);
 		ent->std = std;
@@ -4861,7 +4868,8 @@ NUM_cache_getnew(const char *str)
 #endif
 		Assert(NUMCache[n_NUMCache] == NULL);
 		NUMCache[n_NUMCache] = ent = (NUMCacheEntry *)
-			MemoryContextAllocZero(TopMemoryContext, sizeof(NUMCacheEntry));
+			MemoryContextAllocZero(PgCurrentFormatCacheMemoryContext(),
+								   sizeof(NUMCacheEntry));
 		ent->valid = false;
 		strlcpy(ent->str, str, NUM_CACHE_SIZE + 1);
 		ent->age = (++NUMCounter);

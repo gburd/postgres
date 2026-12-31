@@ -544,7 +544,7 @@ TransactionGroupUpdateXidStatus(TransactionId xid, XidStatus status,
 		for (;;)
 		{
 			/* acts as a read barrier */
-			PGSemaphoreLock(proc->sem);
+			ProcWaitOnSemaphore(proc, WAIT_EVENT_XACT_GROUP_UPDATE);
 			if (!proc->clogGroupMember)
 				break;
 			extraWaits++;
@@ -554,8 +554,7 @@ TransactionGroupUpdateXidStatus(TransactionId xid, XidStatus status,
 		Assert(pg_atomic_read_u32(&proc->clogGroupNext) == INVALID_PROC_NUMBER);
 
 		/* Fix semaphore count for any absorbed wakeups */
-		while (extraWaits-- > 0)
-			PGSemaphoreUnlock(proc->sem);
+		ProcSemaphoreAbsorbExtraWaits(proc, extraWaits);
 		return true;
 	}
 
@@ -654,7 +653,7 @@ TransactionGroupUpdateXidStatus(TransactionId xid, XidStatus status,
 		wakeproc->clogGroupMember = false;
 
 		if (wakeproc != MyProc)
-			PGSemaphoreUnlock(wakeproc->sem);
+			ProcWakeSemaphore(wakeproc);
 	}
 
 	return true;

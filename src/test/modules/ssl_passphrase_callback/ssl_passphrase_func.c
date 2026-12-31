@@ -18,8 +18,13 @@
 #include "libpq/libpq-be.h"
 #include "utils/guc.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "ssl_passphrase_func",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
+/* PGC_SIGHUP, so one server-wide value; the server reads it at SSL setup. */
 static char *ssl_passphrase = NULL;
 
 /* callback function */

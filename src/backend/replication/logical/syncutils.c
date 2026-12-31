@@ -19,6 +19,7 @@
 #include "replication/logicallauncher.h"
 #include "replication/worker_internal.h"
 #include "storage/ipc.h"
+#include "utils/backend_runtime.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
@@ -41,7 +42,7 @@ typedef enum
 	SYNC_RELATIONS_STATE_VALID,
 } SyncingRelationsState;
 
-static SyncingRelationsState relation_states_validity = SYNC_RELATIONS_STATE_NEEDS_REBUILD;
+#define relation_states_validity (*PgCurrentLogicalRepSyncingRelationsStateRef())
 
 /*
  * Exit routine for synchronization worker.
@@ -91,7 +92,7 @@ FinishSyncWorker(void)
 	}
 
 	/* Stop gracefully */
-	proc_exit(0);
+	PgBackendExit(0);
 }
 
 /*
@@ -205,11 +206,13 @@ FetchRelationStates(bool *has_pending_subtables,
 					bool *started_tx)
 {
 	/*
-	 * has_subtables and has_subsequences_non_ready are declared as static,
+	 * has_subtables and has_subsequences_non_ready persist across calls,
 	 * since the same value can be used until the system table is invalidated.
 	 */
-	static bool has_subtables = false;
-	static bool has_subsequences_non_ready = false;
+#define has_subtables \
+	(PgCurrentLogicalReplicationState()->sync_has_subtables)
+#define has_subsequences_non_ready \
+	(PgCurrentLogicalReplicationState()->sync_has_subsequences_non_ready)
 
 	*started_tx = false;
 
@@ -278,4 +281,6 @@ FetchRelationStates(bool *has_pending_subtables,
 
 	if (has_pending_subsequences)
 		*has_pending_subsequences = has_subsequences_non_ready;
+#undef has_subtables
+#undef has_subsequences_non_ready
 }

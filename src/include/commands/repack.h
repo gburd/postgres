@@ -35,7 +35,10 @@ typedef struct ClusterParams
 	uint32		options;		/* bitmask of CLUOPT_* */
 } ClusterParams;
 
-extern PGDLLIMPORT volatile sig_atomic_t RepackMessagePending;
+#ifndef PgCurrentRepackMessagePendingRef
+extern volatile sig_atomic_t *PgCurrentRepackMessagePendingRef(void);
+#endif
+#define RepackMessagePending (*PgCurrentRepackMessagePendingRef())
 
 
 extern void ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel);

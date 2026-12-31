@@ -28,6 +28,7 @@
 #include "replication/walreceiver.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "storage/procsignal.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/timestamp.h"
@@ -194,6 +195,8 @@ ShutdownWalRcv(void)
 {
 	WalRcvData *walrcv = WalRcv;
 	pid_t		walrcvpid = 0;
+	ProcNumber	walrcv_proc = INVALID_PROC_NUMBER;
+	bool		walrcv_threaded = false;
 	bool		stopped = false;
 
 	/*
@@ -219,6 +222,8 @@ ShutdownWalRcv(void)
 			pg_fallthrough;
 		case WALRCV_STOPPING:
 			walrcvpid = walrcv->pid;
+			walrcv_proc = walrcv->procno;
+			walrcv_threaded = walrcv->threaded;
 			break;
 	}
 	SpinLockRelease(&walrcv->mutex);
@@ -228,9 +233,16 @@ ShutdownWalRcv(void)
 		ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
 
 	/*
-	 * Signal walreceiver process if it was still running.
+	 * Signal walreceiver process if it was still running.  A thread-backed WAL
+	 * receiver shares the server's pid, so raise PROC_DIE in its mailbox, which
+	 * ends it exactly as SIGTERM ends a process one.
 	 */
-	if (walrcvpid != 0)
+	if (walrcv_threaded)
+	{
+		if (walrcv_proc != INVALID_PROC_NUMBER)
+			TerminateBackendByProc(GetPGProcByNumber(walrcv_proc));
+	}
+	else if (walrcvpid != 0)
 		kill(walrcvpid, SIGTERM);
 
 	/*

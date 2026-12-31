@@ -15,6 +15,7 @@
 #include "postgres.h"
 
 #include <signal.h>
+#include <unistd.h>
 
 #include "catalog/pg_authid.h"
 #include "miscadmin.h"
@@ -23,6 +24,7 @@
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/procsignal.h"
 #include "utils/acl.h"
 #include "utils/fmgrprotos.h"
 #include "utils/wait_event.h"
@@ -51,15 +53,17 @@
 static int
 pg_signal_backend(int pid, int sig)
 {
-	PGPROC	   *proc = BackendPidGetProc(pid);
+	PGPROC	   *proc = BackendSignalPidGetProc(pid);
+	bool		threaded_backend;
 
 	/*
-	 * BackendPidGetProc returns NULL if the pid isn't valid; but by the time
-	 * we reach kill(), a process for which we get a valid proc here might
-	 * have terminated on its own.  There's no way to acquire a lock on an
-	 * arbitrary process to prevent that. But since so far all the callers of
-	 * this mechanism involve some request for ending the process anyway, that
-	 * it might end on its own first is not a problem.
+	 * BackendSignalPidGetProc returns NULL if the pid isn't valid; but by the
+	 * time we reach kill() or the logical interrupt mailbox, a backend for
+	 * which we get a valid proc here might have terminated on its own.  There's
+	 * no way to acquire a lock on an arbitrary process or backend to prevent
+	 * that. But since so far all the callers of this mechanism involve some
+	 * request for ending the process/backend anyway, that it might end on its
+	 * own first is not a problem.
 	 *
 	 * Note that proc will also be NULL if the pid refers to an auxiliary
 	 * process or the postmaster (neither of which can be signaled via
@@ -108,6 +112,30 @@ pg_signal_backend(int pid, int sig)
 	else if (!has_privs_of_role(GetUserId(), proc->roleId) &&
 			 !has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_BACKEND))
 		return SIGNAL_BACKEND_NOPERMISSION;
+
+	threaded_backend = (proc->pid == PostmasterPid &&
+						proc->backendId == (PgBackendId) pid);
+
+	if (threaded_backend)
+	{
+		PgBackendInterruptType interrupt_type;
+
+		if (sig == SIGINT)
+			interrupt_type = PG_BACKEND_INTERRUPT_QUERY_CANCEL;
+		else if (sig == SIGTERM)
+			interrupt_type = PG_BACKEND_INTERRUPT_PROC_DIE;
+		else
+			return SIGNAL_BACKEND_ERROR;
+
+		if (SendBackendInterrupt(pid, interrupt_type, MyProcPid, PgInterruptSenderUid()) < 0)
+		{
+			ereport(WARNING,
+					(errmsg("could not send interrupt to backend %d: %m", pid)));
+			return SIGNAL_BACKEND_ERROR;
+		}
+
+		return SIGNAL_BACKEND_SUCCESS;
+	}
 
 	/*
 	 * Can the process we just validated above end, followed by the pid being
@@ -171,9 +199,12 @@ pg_cancel_backend(PG_FUNCTION_ARGS)
 /*
  * Wait until there is no backend process with the given PID and return true.
  * On timeout, a warning is emitted and false is returned.
+ *
+ * threaded_backend says whether pid names a threaded backend; the caller must
+ * decide that before signalling, since the backend may be gone by now.
  */
 static bool
-pg_wait_until_termination(int pid, int64 timeout)
+pg_wait_until_termination(int pid, int64 timeout, bool threaded_backend)
 {
 	/*
 	 * Wait in steps of waittime milliseconds until this function exits or
@@ -197,7 +228,12 @@ pg_wait_until_termination(int pid, int64 timeout)
 		if (remainingtime < waittime)
 			waittime = remainingtime;
 
-		if (kill(pid, 0) == -1)
+		if (threaded_backend)
+		{
+			if (!BackendSignalPidIsActive(pid))
+				return true;
+		}
+		else if (kill(pid, 0) == -1)
 		{
 			if (errno == ESRCH)
 				return true;
@@ -246,6 +282,8 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 	int			pid;
 	int			r;
 	int64		timeout;		/* milliseconds */
+	PGPROC	   *proc;
+	bool		threaded_backend;
 
 	pid = PG_GETARG_INT32(0);
 	timeout = PG_GETARG_INT64(1);
@@ -254,6 +292,19 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("\"timeout\" must not be negative")));
+
+	/*
+	 * A threaded backend's pid is a backend id, not a process, and the
+	 * backend is gone once its PGPROC is.  A process backend detaches its
+	 * PGPROC before it exits and closes its sockets, so for it wait on the
+	 * process itself, as callers such as postgres_fdw's connection check
+	 * expect.  Decide which before signalling: once the backend has exited
+	 * its PGPROC is gone, and a threaded backend id would then be mistaken
+	 * for a process id.
+	 */
+	proc = BackendSignalPidGetProc(pid);
+	threaded_backend = proc != NULL && proc->pid == PostmasterPid &&
+		proc->backendId == (PgBackendId) pid;
 
 	r = pg_signal_backend(pid, SIGTERM);
 
@@ -280,7 +331,8 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 
 	/* Wait only on success and if actually requested */
 	if (r == SIGNAL_BACKEND_SUCCESS && timeout > 0)
-		PG_RETURN_BOOL(pg_wait_until_termination(pid, timeout));
+		PG_RETURN_BOOL(pg_wait_until_termination(pid, timeout,
+												 threaded_backend));
 	else
 		PG_RETURN_BOOL(r == SIGNAL_BACKEND_SUCCESS);
 }

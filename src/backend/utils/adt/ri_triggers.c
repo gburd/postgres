@@ -48,6 +48,7 @@
 #include "parser/parse_relation.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
@@ -218,10 +219,10 @@ typedef struct RI_CompareHashEntry
 /*
  * Local data
  */
-static HTAB *ri_constraint_cache = NULL;
-static HTAB *ri_query_cache = NULL;
-static HTAB *ri_compare_cache = NULL;
-static dclist_head ri_constraint_cache_valid_list;
+#define ri_constraint_cache (*PgCurrentRIConstraintCacheRef())
+#define ri_query_cache (*PgCurrentRIQueryCacheRef())
+#define ri_compare_cache (*PgCurrentRICompareCacheRef())
+#define ri_constraint_cache_valid_list (*PgCurrentRIConstraintCacheValidListRef())
 
 /*
  * FastPathMeta objects detached from their cache entry by invalidation, but
@@ -229,7 +230,7 @@ static dclist_head ri_constraint_cache_valid_list;
  * by AtEOXact_RI(), where no such reference can exist.  See
  * InvalidateConstraintCacheCallBack().
  */
-static FastPathMeta *ri_fpmeta_dead_list = NULL;
+#define ri_fpmeta_dead_list (*PgCurrentRIFastPathMetaDeadListRef())
 
 /*
  * Stack of the plans being executed by ri_PerformCheck() calls currently
@@ -245,11 +246,15 @@ static FastPathMeta *ri_fpmeta_dead_list = NULL;
  * is thrown, by restoring the depth it saw at push time, so the stack is
  * exact at all times.  A plan on the stack is never freed until the stack
  * is cut back past it, so no entry can dangle.
+ *
+ * In threaded mode these, like ri_fpmeta_dead_list, belong to the current
+ * PgExecution: AtEOXact_RI() runs at every transaction end, and must see only
+ * the stack and dead lists of the transaction that is ending.
  */
-static SPIPlanPtr *ri_executing_plans = NULL;
-static int	ri_executing_depth = 0;
-static int	ri_executing_maxdepth = 0;
-static List *ri_plan_dead_list = NIL;
+#define ri_executing_plans (*PgCurrentRIExecutingPlansRef())
+#define ri_executing_depth (*PgCurrentRIExecutingDepthRef())
+#define ri_executing_maxdepth (*PgCurrentRIExecutingMaxDepthRef())
+#define ri_plan_dead_list (*PgCurrentRIPlanDeadListRef())
 
 /*
  * Local function prototypes
@@ -3697,6 +3702,45 @@ ri_InitHashTables(void)
 								   &ctl, HASH_ELEM | HASH_BLOBS);
 }
 
+/*
+ * RIResetSessionCachedPlans -
+ *
+ * Free every SPI plan this module SPI_keepplan()s into the per-session RI
+ * query cache (foreign-key enforcement queries such as the FK cascade/check
+ * DELETE/UPDATE/SELECT).  Like the ruleutils cached plans, these are
+ * SPI_keepplan()'d onto the session's saved_plan_list but are neither prepared
+ * statements nor PL/pgSQL/SQL-function plans, so no earlier reset bucket drains
+ * them; under the threaded/session-reset runtime that trips the
+ * saved_plan_list-empty assert in PgSessionResetPlanCacheClosedState at
+ * session close.  Free the plans here, ordered before the plan-cache bucket.
+ * We only free the plans (and clear each entry's pointer); the query_cache
+ * HTAB itself is destroyed later by PgSessionResetRIGlobalsClosedState, which
+ * owns that hash -- so plan ownership lives here, hash ownership stays there.
+ * (The constraint and compare caches hold no SPI plans.)
+ */
+void
+RIResetSessionCachedPlans(PgSession *session)
+{
+	HTAB	   *query_cache;
+	HASH_SEQ_STATUS status;
+	RI_QueryHashEntry *entry;
+
+	Assert(session != NULL);
+
+	query_cache = session->ri_globals.query_cache;
+	if (query_cache == NULL)
+		return;
+
+	hash_seq_init(&status, query_cache);
+	while ((entry = (RI_QueryHashEntry *) hash_seq_search(&status)) != NULL)
+	{
+		if (entry->plan != NULL)
+		{
+			SPI_freeplan(entry->plan);
+			entry->plan = NULL;
+		}
+	}
+}
 
 /*
  * ri_FetchPreparedPlan -

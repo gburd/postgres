@@ -15,17 +15,21 @@
 
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
+
+struct Latch;
+struct PgBackend;
 
 /*
- * A struct representing an active postmaster child process.  This is used
- * mainly to keep track of how many children we have and send them appropriate
- * signals when necessary.  All postmaster child processes are assigned a
- * PMChild entry.  That includes "normal" client sessions, but also autovacuum
- * workers, walsenders, background workers, and aux processes.  (Note that at
- * the time of launch, walsenders are labeled B_BACKEND; we relabel them to
- * B_WAL_SENDER upon noticing they've changed their PMChildFlags entry.  Hence
- * that check must be done before any operation that needs to distinguish
- * walsenders from normal backends.)
+ * A struct representing an active postmaster child.  This is used mainly to
+ * keep track of how many children we have and signal process-backed children
+ * when necessary.  All postmaster children are assigned a PMChild entry.  That
+ * includes "normal" client sessions, but also autovacuum workers, walsenders,
+ * background workers, and aux processes.  (Note that at the time of launch,
+ * walsenders are labeled B_BACKEND; we relabel them to B_WAL_SENDER upon
+ * noticing they've changed their PMChildFlags entry.  Hence that check must be
+ * done before any operation that needs to distinguish walsenders from normal
+ * backends.)
  *
  * "dead-end" children are also allocated a PMChild entry: these are children
  * launched just for the purpose of sending a friendly rejection message to a
@@ -37,13 +41,29 @@
  * children are not assigned a child_slot and have child_slot == 0 (valid
  * child_slot ids start from 1).
  */
+typedef enum PMChildCarrierKind
+{
+	PM_CHILD_CARRIER_PROCESS,
+	PM_CHILD_CARRIER_FIBER
+} PMChildCarrierKind;
+
 typedef struct
 {
-	pid_t		pid;			/* process id of backend */
+	PMChildCarrierKind carrier_kind;	/* process or fiber */
+	pid_t		pid;			/* process id, if process-backed */
+	pid_t		logical_signal_pid;	/* visible signal/stat id, if published */
+	struct PgBackend *logical_backend;	/* protected by PMChild APIs */
+	int			thread_exitstatus;	/* waitpid-style status for fibers */
+	pid_t		thread_exit_logical_signal_pid;	/* id captured at exit */
+	Size		thread_exit_top_memory_allocated;	/* retained top memory */
+	Size		thread_exit_top_memory_reclaimed;	/* freed top memory */
+	pg_atomic_uint32 thread_startup_complete; /* set when startup completes */
+	pg_atomic_uint32 thread_exited;	/* set when a fiber exits */
 	int			child_slot;		/* PMChildSlot for this backend, if any */
 	BackendType bkend_type;		/* child process flavor, see above */
 	struct RegisteredBgWorker *rw;	/* bgworker info, if this is a bgworker */
 	bool		bgworker_notify;	/* gets bgworker start/stop notifications */
+	void	   *carrier_orphan_start;	/* for ReapOrphanedThreadedWorker() */
 	dlist_node	elem;			/* list link in ActiveChildList */
 } PMChild;
 
@@ -60,7 +80,10 @@ extern PGDLLIMPORT int Unix_socket_permissions;
 extern PGDLLIMPORT char *Unix_socket_group;
 extern PGDLLIMPORT char *Unix_socket_directories;
 extern PGDLLIMPORT char *ListenAddresses;
-extern PGDLLIMPORT bool ClientAuthInProgress;
+#ifndef PgCurrentClientAuthInProgressRef
+extern bool *PgCurrentClientAuthInProgressRef(void);
+#endif
+#define ClientAuthInProgress (*PgCurrentClientAuthInProgressRef())
 extern PGDLLIMPORT int PreAuthDelay;
 extern PGDLLIMPORT int AuthenticationTimeout;
 extern PGDLLIMPORT bool log_hostname;
@@ -97,15 +120,31 @@ extern void InitProcessGlobals(void);
 extern int	MaxLivePostmasterChildren(void);
 
 extern bool PostmasterMarkPIDForWorkerNotify(int);
+extern bool PostmasterNotifyPIDForWorker(int);
+extern bool PostmasterSignalPIDForWorker(int pid, int signal);
+extern void PostmasterSignalPMSignal(void);
+extern bool PostmasterSignalAutoVacLauncher(void);
 
 #ifdef WIN32
 extern void pgwin32_register_deadchild_callback(HANDLE procHandle, DWORD procId);
 #endif
 
-/* defined in globals.c */
-extern PGDLLIMPORT struct ClientSocket *MyClientSocket;
+#ifndef PgCurrentClientSocketRef
+extern struct ClientSocket **PgCurrentClientSocketRef(void);
+#endif
+#define MyClientSocket (*PgCurrentClientSocketRef())
 
 /* prototypes for functions in launch_backend.c */
+extern bool postmaster_child_launch_carrier(PMChild *pmchild,
+											BackendType child_type,
+											int child_slot,
+											void *startup_data,
+											size_t startup_data_len,
+											const struct ClientSocket *client_sock);
+extern bool PostmasterThreadCarriersStarted(void);
+extern void PostmasterSetThreadCarriersStarted(void);
+extern void ThreadedBackendStartupComplete(void);
+extern bool ReapOrphanedThreadedWorker(BackendType child_type, int min_age_ms);
 extern pid_t postmaster_child_launch(BackendType child_type,
 									 int child_slot,
 									 void *startup_data,
@@ -122,6 +161,35 @@ extern PGDLLIMPORT dlist_head ActiveChildList;
 extern void InitPostmasterChildSlots(void);
 extern PMChild *AssignPostmasterChildSlot(BackendType btype);
 extern PMChild *AllocDeadEndChild(void);
+extern bool PostmasterChildIsProcess(const PMChild *pmchild);
+extern bool PostmasterChildIsFiber(const PMChild *pmchild);
+extern bool PostmasterChildHasLogicalBackendPublication(const PMChild *pmchild);
+extern pid_t PostmasterChildSignalPid(const PMChild *pmchild);
+extern void PostmasterChildSetProcess(PMChild *pmchild, pid_t pid);
+extern void PostmasterChildSetFiber(PMChild *pmchild);
+extern void PostmasterChildPublishLogicalBackend(PMChild *pmchild,
+												 struct PgBackend *backend);
+extern void PostmasterChildUnpublishLogicalBackend(PMChild *pmchild);
+extern bool PostmasterChildRaiseThreadInterrupt(PMChild *pmchild,
+												int interrupt);
+extern bool PostmasterChildWakeThreadBackend(PMChild *pmchild);
+extern bool PostmasterChildSigtermRequestsShutdown(PMChild *pmchild);
+extern void PostmasterChildPublishLogicalStartupComplete(PMChild *pmchild,
+														 struct Latch *postmaster_latch);
+extern bool PostmasterChildHasStartupComplete(PMChild *pmchild);
+extern void PostmasterChildPublishFiberExit(PMChild *pmchild,
+											int exitstatus,
+											pid_t exit_signal_pid,
+											Size top_memory_allocated,
+											Size top_memory_reclaimed,
+											struct Latch *postmaster_latch);
+extern bool PostmasterChildHasExitedFiber(PMChild *pmchild,
+										  int *exitstatus,
+										  Size *top_memory_allocated,
+										  Size *top_memory_reclaimed,
+										  pid_t *signal_pid);
+extern void PostmasterChildLockPublication(void);
+extern void PostmasterChildUnlockPublication(void);
 extern bool ReleasePostmasterChildSlot(PMChild *pmchild);
 extern PMChild *FindPostmasterChildByPid(int pid);
 

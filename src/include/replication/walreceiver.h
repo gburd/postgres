@@ -26,8 +26,12 @@
 
 /* user-settable parameters */
 extern PGDLLIMPORT int wal_receiver_status_interval;
-extern PGDLLIMPORT int wal_receiver_timeout;
+#ifndef PgCurrentWalReceiverTimeoutRef
+extern int *PgCurrentWalReceiverTimeoutRef(void);
+#endif
 extern PGDLLIMPORT bool hot_standby_feedback;
+
+#define wal_receiver_timeout (*PgCurrentWalReceiverTimeoutRef())
 
 /*
  * MAXCONNINFO: maximum size of a connection string.
@@ -67,6 +71,7 @@ typedef struct
 	 */
 	ProcNumber	procno;
 	pid_t		pid;
+	bool		threaded;
 
 	/* Its current state */
 	WalRcvState walRcvState;

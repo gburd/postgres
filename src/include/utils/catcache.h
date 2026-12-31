@@ -190,8 +190,12 @@ typedef struct catcacheheader
 } CatCacheHeader;
 
 
-/* this extern duplicates utils/memutils.h... */
-extern PGDLLIMPORT MemoryContext CacheMemoryContext;
+
+/* this compatibility macro duplicates utils/memutils.h... */
+#ifndef CacheMemoryContext
+extern MemoryContext *PgCacheMemoryContextRef(void);
+#define CacheMemoryContext (*PgCacheMemoryContextRef())
+#endif
 
 extern void CreateCacheMemoryContext(void);
 
@@ -215,6 +219,10 @@ extern void ReleaseCatCache(HeapTuple tuple);
 extern uint32 GetCatCacheHashValue(CatCache *cache,
 								   Datum v1, Datum v2,
 								   Datum v3, Datum v4);
+extern uint32 CatalogCacheComputeTupleHashValueForKeys(TupleDesc tupdesc,
+													   int nkeys,
+													   const int *keyno,
+													   HeapTuple tuple);
 
 extern CatCList *SearchCatCacheList(CatCache *cache, int nkeys,
 									Datum v1, Datum v2,

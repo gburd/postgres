@@ -66,6 +66,20 @@ extern void pg_xml_init_library(void);
 extern PgXmlErrorContext *pg_xml_init(PgXmlStrictness strictness);
 extern void pg_xml_done(PgXmlErrorContext *errcxt, bool isError);
 extern bool pg_xml_error_occurred(PgXmlErrorContext *errcxt);
+
+/*
+ * Per-context error-handler installers.  Declared only when the includer has
+ * already pulled in libxml2 (contrib/xml2 and xml.c itself do; most TUs that
+ * include this header do not, and must not be forced to), which is why these
+ * are guarded rather than unconditional: xml.h is deliberately free of libxml
+ * types.
+ */
+#ifdef LIBXML_VERSION
+extern void pg_xml_ctxt_seterror(PgXmlErrorContext *errcxt,
+								 xmlParserCtxtPtr ctxt);
+extern void pg_xml_xpath_seterror(PgXmlErrorContext *errcxt,
+								  xmlXPathContextPtr xpathctx);
+#endif
 extern void xml_ereport(PgXmlErrorContext *errcxt, int level, int sqlcode,
 						const char *msg);
 
@@ -85,9 +99,16 @@ extern char *map_sql_identifier_to_xml_name(const char *ident, bool fully_escape
 extern char *map_xml_name_to_sql_identifier(const char *name);
 extern char *map_sql_value_to_xml_value(Datum value, Oid type, bool xml_escape_strings);
 
-extern PGDLLIMPORT int xmlbinary;	/* XmlBinaryType, but int for guc enum */
+#ifndef PgCurrentXmlBinaryRef
+extern int *PgCurrentXmlBinaryRef(void);
+#endif
+#define xmlbinary (*PgCurrentXmlBinaryRef())	/* XmlBinaryType,
+												 * but int for GUC enum */
 
-extern PGDLLIMPORT int xmloption;	/* XmlOptionType, but int for guc enum */
+#ifndef PgCurrentXmlOptionRef
+extern int *PgCurrentXmlOptionRef(void);	/* XmlOptionType, but int for
+											 * GUC enum */
+#endif
 
 extern PGDLLIMPORT const TableFuncRoutine XmlTableRoutine;
 

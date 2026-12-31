@@ -48,6 +48,7 @@
 #include "storage/procsignal.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
@@ -126,7 +127,8 @@ const ShmemCallbacks WalSummarizerShmemCallbacks = {
  * the multiplier. It should vary between 1 and MAX_SLEEP_QUANTA, depending
  * on system activity. See summarizer_wait_for_wal() for how we adjust this.
  */
-static long sleep_quanta = 1;
+#define sleep_quanta \
+	(PgCurrentMaintenanceWorkerState()->walsummarizer_sleep_quanta)
 
 /*
  * The sleep time will always be a multiple of 200ms and will not exceed
@@ -143,12 +145,17 @@ static long sleep_quanta = 1;
  * This is a count of the number of pages of WAL that we've read since the
  * last time we waited for more WAL to appear.
  */
-static long pages_read_since_last_sleep = 0;
+#define pages_read_since_last_sleep \
+	(PgCurrentMaintenanceWorkerState()->walsummarizer_pages_read_since_last_sleep)
 
 /*
  * Most recent RedoRecPtr value observed by MaybeRemoveOldWalSummaries.
  */
-static XLogRecPtr redo_pointer_at_last_summary_removal = InvalidXLogRecPtr;
+#define redo_pointer_at_last_summary_removal \
+	(PgCurrentMaintenanceWorkerState()->walsummarizer_redo_pointer_at_last_summary_removal)
+
+#define walsummarizer_context \
+	(PgCurrentMaintenanceWorkerState()->walsummarizer_context)
 
 /*
  * GUC parameters
@@ -223,7 +230,6 @@ void
 WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 {
 	sigjmp_buf	local_sigjmp_buf;
-	MemoryContext context;
 
 	/*
 	 * Within this function, 'current_lsn' and 'current_tli' refer to the
@@ -244,10 +250,12 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 	XLogRecPtr	switch_lsn = InvalidXLogRecPtr;
 	int			num_descendant_tlis = 0;
 	TimeLineID *descendant_tlis = NULL;
+	bool		threaded_worker;
 
 	Assert(startup_data_len == 0);
 
 	AuxiliaryProcessMainCommon();
+	threaded_worker = PgRuntimeIsThreadBacked(CurrentPgRuntime);
 
 	ereport(DEBUG1,
 			(errmsg_internal("WAL summarizer started")));
@@ -255,14 +263,17 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 	/*
 	 * Properly accept or ignore signals the postmaster might send us
 	 */
-	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGINT, PG_SIG_IGN);	/* no query to cancel */
-	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
-	/* SIGQUIT handler was already set up by InitPostmasterChild */
-	pqsignal(SIGALRM, PG_SIG_IGN);
-	pqsignal(SIGPIPE, PG_SIG_IGN);
-	pqsignal(SIGUSR1, procsignal_sigusr1_handler);
-	pqsignal(SIGUSR2, PG_SIG_IGN);	/* not used */
+	if (!threaded_worker)
+	{
+		pqsignal(SIGHUP, SignalHandlerForConfigReload);
+		pqsignal(SIGINT, PG_SIG_IGN);	/* no query to cancel */
+		pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+		/* SIGQUIT handler was already set up by InitPostmasterChild */
+		pqsignal(SIGALRM, PG_SIG_IGN);
+		pqsignal(SIGPIPE, PG_SIG_IGN);
+		pqsignal(SIGUSR1, procsignal_sigusr1_handler);
+		pqsignal(SIGUSR2, PG_SIG_IGN);	/* not used */
+	}
 
 	/* Advertise ourselves. */
 	on_shmem_exit(WalSummarizerShutdown, (Datum) 0);
@@ -271,10 +282,11 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 	LWLockRelease(WALSummarizerLock);
 
 	/* Create and switch to a memory context that we can reset on error. */
-	context = AllocSetContextCreate(TopMemoryContext,
-									"Wal Summarizer",
-									ALLOCSET_DEFAULT_SIZES);
-	MemoryContextSwitchTo(context);
+	walsummarizer_context =
+		PgRuntimeGetOwnedMemoryContextWithSizes(&walsummarizer_context,
+												"Wal Summarizer",
+												ALLOCSET_DEFAULT_SIZES);
+	MemoryContextSwitchTo(walsummarizer_context);
 
 	/*
 	 * If an exception is encountered, processing resumes here.
@@ -303,11 +315,11 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 		 * Now return to normal top-level context and clear ErrorContext for
 		 * next time.
 		 */
-		MemoryContextSwitchTo(context);
+		MemoryContextSwitchTo(walsummarizer_context);
 		FlushErrorState();
 
 		/* Flush any leaked data in the top-level context */
-		MemoryContextReset(context);
+		MemoryContextReset(walsummarizer_context);
 
 		/* Now we can allow interrupts again */
 		RESUME_INTERRUPTS();
@@ -334,7 +346,8 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 	/*
 	 * Unblock signals (they were blocked when the postmaster forked us)
 	 */
-	sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
+	if (!threaded_worker)
+		sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
 
 	/*
 	 * Fetch information about previous progress from shared memory, and ask
@@ -360,7 +373,7 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 		XLogRecPtr	end_of_summary_lsn;
 
 		/* Flush any leaked data in the top-level context */
-		MemoryContextReset(context);
+		MemoryContextReset(walsummarizer_context);
 
 		/* Process any signals received recently. */
 		ProcessWalSummarizerInterrupts();
@@ -398,7 +411,7 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 			switch_lsn = WalSummarizerSwitchPoint(current_tli, tles,
 												  &new_num_descendant_tlis,
 												  &new_descendant_tlis);
-			MemoryContextSwitchTo(context);
+			MemoryContextSwitchTo(walsummarizer_context);
 
 			/*
 			 * Free any old array of descendant TLIs and install the new
@@ -937,8 +950,18 @@ WalSummarizerSwitchPoint(TimeLineID current_tli, List *tles,
 static void
 ProcessWalSummarizerInterrupts(void)
 {
+	PgCurrentBackendApplyInterrupts();
+
 	if (ProcSignalBarrierPending)
 		ProcessProcSignalBarrier();
+
+	/*
+	 * If the summarizer is a fiber, an immediate shutdown reaches it as this
+	 * interrupt, because a signal cannot be sent to a fiber.  This is never
+	 * set in a summarizer that is a process.
+	 */
+	if (ProcDiePending)
+		proc_exit(1);
 
 	if (ConfigReloadPending)
 	{

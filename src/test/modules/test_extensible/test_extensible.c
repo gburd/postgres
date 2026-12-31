@@ -26,11 +26,16 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "test_extensible",
+					.version = PG_VERSION,
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+);
 
 /* Name of the test table that triggers our CustomScan injection */
 #define TEST_TABLE_NAME		"test_extensible_tbl"
@@ -48,8 +53,49 @@ typedef struct TestExtNode
 #define TEST_EXT_NODE_NAME	"TestExtNode"
 #define TEST_CUSTOM_SCAN_NAME	"TestCustomScan"
 
+/*
+ * The node registrations and the planner hook are server-wide, and a threaded
+ * runtime runs _PG_init() again in every session, so they are set up once.
+ */
+typedef struct TestExtensibleRuntimeState
+{
+	bool		registered;
+} TestExtensibleRuntimeState;
+
 /* GUC: how many times the custom scan returns each row */
-static int	test_repeat_count = 2;
+typedef struct TestExtensibleSessionState
+{
+	bool		initialized;
+	int			repeat_count;
+} TestExtensibleSessionState;
+
+static TestExtensibleRuntimeState *
+test_extensible_runtime_state(void)
+{
+	return (TestExtensibleRuntimeState *)
+		PgRuntimeEnsureExtensionPrivateState("test_extensible.runtime",
+											 sizeof(TestExtensibleRuntimeState),
+											 NULL);
+}
+
+static TestExtensibleSessionState *
+test_extensible_session_state(void)
+{
+	TestExtensibleSessionState *state;
+
+	state = (TestExtensibleSessionState *)
+		PgSessionEnsureExtensionPrivateState("test_extensible.session",
+											 sizeof(TestExtensibleSessionState),
+											 NULL);
+	if (!state->initialized)
+	{
+		state->repeat_count = 2;
+		state->initialized = true;
+	}
+	return state;
+}
+
+#define test_repeat_count (test_extensible_session_state()->repeat_count)
 
 static TestExtNode *text_to_test_ext_node(text *txt);
 
@@ -567,9 +613,6 @@ test_ext_node_get_repeat_count(PG_FUNCTION_ARGS)
 void
 _PG_init(void)
 {
-	RegisterCustomScanMethods(&test_custom_scan_methods);
-	RegisterExtensibleNodeMethods(&test_ext_node_methods);
-
 	DefineCustomIntVariable("test_extensible.repeat_count",
 							"Number of times the custom scan returns each row.",
 							NULL,
@@ -583,7 +626,13 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("test_extensible");
 
+	if (test_extensible_runtime_state()->registered)
+		return;
+	RegisterCustomScanMethods(&test_custom_scan_methods);
+	RegisterExtensibleNodeMethods(&test_ext_node_methods);
+
 	/* Install the path-list hook to inject CustomPaths for the test table */
 	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
 	set_rel_pathlist_hook = test_set_rel_pathlist;
+	test_extensible_runtime_state()->registered = true;
 }

@@ -25,7 +25,10 @@
 /* Radians per degree, a.k.a. PI / 180 */
 #define RADIANS_PER_DEGREE 0.0174532925199432957692
 
-extern PGDLLIMPORT int extra_float_digits;
+#ifndef PgCurrentExtraFloatDigitsRef
+extern int *PgCurrentExtraFloatDigitsRef(void);
+#endif
+#define extra_float_digits (*PgCurrentExtraFloatDigitsRef())
 
 /*
  * Utility functions in float.c

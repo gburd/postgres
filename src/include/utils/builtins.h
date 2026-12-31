@@ -77,7 +77,10 @@ extern char *regexp_fixed_prefix(text *text_re, bool case_insensitive,
 								 Oid collation, bool *exact);
 
 /* ruleutils.c */
-extern PGDLLIMPORT bool quote_all_identifiers;
+#ifndef PgCurrentQuoteAllIdentifiersRef
+extern bool *PgCurrentQuoteAllIdentifiersRef(void);
+#endif
+#define quote_all_identifiers (*PgCurrentQuoteAllIdentifiersRef())
 extern const char *quote_identifier(const char *ident);
 extern char *quote_qualified_identifier(const char *qualifier,
 										const char *ident);

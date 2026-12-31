@@ -540,7 +540,12 @@ entryBeginPlaceToPage(GinBtree btree, Buffer buf, GinBtreeStack *stack,
 		return GPTP_SPLIT;
 	}
 
-	/* Else, we're ready to proceed with insertion */
+	/*
+	 * Else, we're ready to proceed with insertion.  The WAL data must survive
+	 * until XLogInsert(), and we can't palloc in the critical section, so
+	 * allocate it now, in ginPlaceToPage()'s temporary context.
+	 */
+	*ptp_workspace = palloc_object(ginxlogInsertEntry);
 	return GPTP_INSERT;
 }
 
@@ -574,18 +579,13 @@ entryExecPlaceToPage(GinBtree btree, Buffer buf, GinBtreeStack *stack,
 
 	if (RelationNeedsWAL(btree->index) && !btree->isBuild)
 	{
-		/*
-		 * This must be static, because it has to survive until XLogInsert,
-		 * and we can't palloc here.  Ugly, but the XLogInsert infrastructure
-		 * isn't reentrant anyway.
-		 */
-		static ginxlogInsertEntry data;
+		ginxlogInsertEntry *data = ptp_workspace;
 
-		data.isDelete = insertData->isDelete;
-		data.offset = off;
+		data->isDelete = insertData->isDelete;
+		data->offset = off;
 
 		XLogRegisterBuffer(0, buf, REGBUF_STANDARD);
-		XLogRegisterBufData(0, &data,
+		XLogRegisterBufData(0, data,
 							offsetof(ginxlogInsertEntry, tuple));
 		XLogRegisterBufData(0, insertData->entry,
 							IndexTupleSize(insertData->entry));

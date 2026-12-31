@@ -113,4 +113,11 @@ IsQueryIdEnabled(void)
 	return query_id_enabled;
 }
 
+#ifndef PgCurrentComputeQueryIdRef
+extern int *(PgCurrentComputeQueryIdRef)(void);
+#endif
+#ifndef PgCurrentQueryIdEnabledRef
+extern bool *(PgCurrentQueryIdEnabledRef)(void);
+#endif
+
 #endif							/* QUERYJUMBLE_H */

@@ -60,6 +60,7 @@
 #include "storage/procarray.h"
 #include "storage/spin.h"
 #include "storage/subsystems.h"
+#include "utils/backend_runtime.h"
 #include "utils/datetime.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
@@ -179,13 +180,15 @@ static TimeLineID RedoStartTLI = 0;
  * Local copy of SharedHotStandbyActive variable. False actually means "not
  * known, need to check the shared state".
  */
-static bool LocalHotStandbyActive = false;
+#define LocalHotStandbyActive \
+	(PgCurrentRecoveryState()->local_hot_standby_active)
 
 /*
  * Local copy of SharedPromoteIsTriggered variable. False actually means "not
  * known, need to check the shared state".
  */
-static bool LocalPromoteIsTriggered = false;
+#define LocalPromoteIsTriggered \
+	(PgCurrentRecoveryState()->local_promote_is_triggered)
 
 /* Has the recovery code requested a walreceiver wakeup? */
 static bool doRequestWalReceiverReply;
@@ -297,10 +300,11 @@ static bool backupEndRequired = false;
  * the WAL has been replayed up to a certain point, and importantly, there
  * is no trace of later actions on disk.
  *
- * This flag is used only by the startup process and postmaster. When
- * minRecoveryPoint is reached, the startup process sets it to true and
- * sends a PMSIGNAL_RECOVERY_CONSISTENT signal to the postmaster,
- * which then sets it to true upon receiving the signal.
+ * This flag is used only by the startup process and postmaster.  The startup
+ * process sets it when minRecoveryPoint is reached and sends a
+ * PMSIGNAL_RECOVERY_CONSISTENT signal to the postmaster.  The postmaster runs
+ * in the same address space, so it reads the startup process's value and
+ * never writes the flag itself.
  */
 bool		reachedConsistency = false;
 
@@ -501,7 +505,18 @@ InitWalRecovery(ControlFileData *ControlFile, bool *wasShutdown_ptr,
 	 * recovery, if required.
 	 */
 	if (ArchiveRecoveryRequested)
+	{
 		OwnLatch(&XLogRecoveryCtl->recoveryWakeupLatch);
+
+		/*
+		 * The startup process waits on this latch, not on MyLatch.  In process
+		 * mode its signal handlers call WakeupRecovery(); a threaded startup
+		 * process gets its interrupts through the backend mailbox, so point
+		 * the mailbox's wakeup at this latch while it is the one waited on.
+		 */
+		PgBackendSetInterruptLatch(CurrentPgBackend,
+								   &XLogRecoveryCtl->recoveryWakeupLatch);
+	}
 
 	/*
 	 * Set the WAL reading processor now, as it will be needed when reading
@@ -1622,7 +1637,10 @@ ShutdownWalRecovery(void)
 	 * it, but let's do it for the sake of tidiness.
 	 */
 	if (ArchiveRecoveryRequested)
+	{
+		PgBackendSetInterruptLatch(CurrentPgBackend, MyLatch);
 		DisownLatch(&XLogRecoveryCtl->recoveryWakeupLatch);
+	}
 }
 
 /*

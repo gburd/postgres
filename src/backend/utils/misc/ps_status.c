@@ -18,17 +18,58 @@
 #if defined(__darwin__)
 #include <crt_externs.h>
 #endif
+#ifndef WIN32
+#include <pthread.h>
+#endif
 
 #include "miscadmin.h"
 #include "utils/guc.h"
 #include "utils/ps_status.h"
 
+/*
+ * The process title lives in a single per-process area (the argv/environ
+ * region on PS_USE_CLOBBER_ARGV platforms, or the setproctitle string), and
+ * the length bookkeeping (ps_buffer_cur_len, ps_buffer_nosuffix_len,
+ * last_status_len) tracks the one shared ps_buffer.  Many backend fibers
+ * share that one process and would otherwise race the read-modify-write of
+ * that shared state (tripping the strlen == cur_len asserts, and corrupting
+ * the visible title).  Serialize every update and readback with a
+ * process-global mutex.
+ *
+ * The guarded critical sections are pure memory operations (snprintf/memcpy/
+ * MemSet plus setproctitle); they never yield, palloc, ereport, or check for
+ * interrupts, so holding this short non-recursive mutex across them is safe on
+ * a cooperative fiber carrier (it is never held across a yield point).
+ */
+#ifndef WIN32
+static pthread_mutex_t ps_status_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static inline bool
+ps_status_lock(void)
+{
+#ifndef WIN32
+	pthread_mutex_lock(&ps_status_mutex);
+	return true;
+#else
+	return false;
+#endif
+}
+
+static inline void
+ps_status_unlock(bool locked)
+{
+#ifndef WIN32
+	if (locked)
+		pthread_mutex_unlock(&ps_status_mutex);
+#else
+	(void) locked;
+#endif
+}
+
 #if !defined(WIN32)
 extern char **environ;
 #endif
-
-/* GUC variable */
-bool		update_process_title = DEFAULT_UPDATE_PROCESS_TITLE;
 
 /*
  * Alternative ways of updating ps display:
@@ -329,18 +370,24 @@ init_ps_display(const char *fixed_part)
 
 	if (*cluster_name == '\0')
 	{
+		bool		locked = ps_status_lock();
+
 		snprintf(ps_buffer, ps_buffer_size,
 				 PROGRAM_NAME_PREFIX "%s ",
 				 fixed_part);
+		ps_buffer_cur_len = ps_buffer_fixed_size = strlen(ps_buffer);
+		ps_status_unlock(locked);
 	}
 	else
 	{
+		bool		locked = ps_status_lock();
+
 		snprintf(ps_buffer, ps_buffer_size,
 				 PROGRAM_NAME_PREFIX "%s: %s ",
 				 cluster_name, fixed_part);
+		ps_buffer_cur_len = ps_buffer_fixed_size = strlen(ps_buffer);
+		ps_status_unlock(locked);
 	}
-
-	ps_buffer_cur_len = ps_buffer_fixed_size = strlen(ps_buffer);
 
 	/*
 	 * On the first run, force the update.
@@ -361,21 +408,19 @@ init_ps_display(const char *fixed_part)
 static bool
 update_ps_display_precheck(void)
 {
-	/* update_process_title=off disables updates */
-	if (!update_process_title)
-		return false;
-
-	/* no ps display for stand-alone backend */
-	if (!IsUnderPostmaster)
-		return false;
-
-#ifdef PS_USE_CLOBBER_ARGV
-	/* If ps_buffer is a pointer, it might still be null */
-	if (!ps_buffer)
-		return false;
-#endif
-
-	return true;
+	/*
+	 * A single OS process hosts many backend fibers but has only one process
+	 * title, so per-command activity updates ("SELECT", "BIND", "idle", ...)
+	 * cannot meaningfully represent N concurrent sessions -- and every
+	 * carrier serializes on the process-global ps_status_mutex to do that
+	 * pointless read-modify-write of the one shared title.  Profiling showed
+	 * this single mutex taken ~4.15M times in 10s under a 16-client
+	 * prepared-SELECT load, serializing the carriers and leaving the machine
+	 * ~79% idle.  So never update it, whatever update_process_title says: the
+	 * title is simply not a useful per-session signal in a threaded server;
+	 * pg_stat_activity is.
+	 */
+	return false;
 }
 #endif							/* not PS_USE_NONE */
 
@@ -389,10 +434,13 @@ set_ps_display_suffix(const char *suffix)
 {
 #ifndef PS_USE_NONE
 	size_t		len;
+	bool		locked;
 
 	/* first, check if we need to update the process title */
 	if (!update_ps_display_precheck())
 		return;
+
+	locked = ps_status_lock();
 
 	/* if there's already a suffix, overwrite it */
 	if (ps_buffer_nosuffix_len > 0)
@@ -429,6 +477,8 @@ set_ps_display_suffix(const char *suffix)
 
 	/* and set the new title */
 	flush_ps_display();
+
+	ps_status_unlock(locked);
 #endif							/* not PS_USE_NONE */
 }
 
@@ -440,13 +490,20 @@ void
 set_ps_display_remove_suffix(void)
 {
 #ifndef PS_USE_NONE
+	bool		locked;
+
 	/* first, check if we need to update the process title */
 	if (!update_ps_display_precheck())
 		return;
 
+	locked = ps_status_lock();
+
 	/* check we added a suffix */
 	if (ps_buffer_nosuffix_len == 0)
+	{
+		ps_status_unlock(locked);
 		return;					/* no suffix */
+	}
 
 	/* remove the suffix from ps_buffer */
 	ps_buffer[ps_buffer_nosuffix_len] = '\0';
@@ -457,6 +514,8 @@ set_ps_display_remove_suffix(void)
 
 	/* and set the new title */
 	flush_ps_display();
+
+	ps_status_unlock(locked);
 #endif							/* not PS_USE_NONE */
 }
 
@@ -472,9 +531,14 @@ set_ps_display_with_len(const char *activity, size_t len)
 	Assert(strlen(activity) == len);
 
 #ifndef PS_USE_NONE
+	{
+	bool		locked;
+
 	/* first, check if we need to update the process title */
 	if (!update_ps_display_precheck())
 		return;
+
+	locked = ps_status_lock();
 
 	/* wipe out any suffix when the title is completely changed */
 	ps_buffer_nosuffix_len = 0;
@@ -497,6 +561,9 @@ set_ps_display_with_len(const char *activity, size_t len)
 
 	/* Transmit new setting to kernel, if necessary */
 	flush_ps_display();
+
+	ps_status_unlock(locked);
+	}
 #endif							/* not PS_USE_NONE */
 }
 
@@ -558,9 +625,15 @@ get_ps_display(int *displen)
 #endif
 
 #ifndef PS_USE_NONE
-	*displen = (int) (ps_buffer_cur_len - ps_buffer_fixed_size);
+	{
+		bool		locked = ps_status_lock();
+		const char *ret;
 
-	return ps_buffer + ps_buffer_fixed_size;
+		*displen = (int) (ps_buffer_cur_len - ps_buffer_fixed_size);
+		ret = ps_buffer + ps_buffer_fixed_size;
+		ps_status_unlock(locked);
+		return ret;
+	}
 #else
 	*displen = 0;
 	return "";

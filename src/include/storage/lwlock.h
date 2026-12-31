@@ -110,7 +110,10 @@ typedef enum LWLockMode
 
 
 #ifdef LOCK_DEBUG
-extern PGDLLIMPORT bool Trace_lwlocks;
+#ifndef PgCurrentTraceLwlocksRef
+extern bool *PgCurrentTraceLwlocksRef(void);
+#endif
+#define Trace_lwlocks (*PgCurrentTraceLwlocksRef())
 #endif
 
 extern bool LWLockAcquire(LWLock *lock, LWLockMode mode);

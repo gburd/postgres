@@ -26,7 +26,14 @@ typedef struct pg_prng_state
  * Callers not needing local PRNG series may use this global state vector,
  * after initializing it with one of the pg_prng_...seed functions.
  */
+#ifdef FRONTEND
 extern PGDLLIMPORT pg_prng_state pg_global_prng_state;
+#else
+#ifndef PgCurrentGlobalPrngStateRef
+extern pg_prng_state *PgCurrentGlobalPrngStateRef(void);
+#endif
+#define pg_global_prng_state (*PgCurrentGlobalPrngStateRef())
+#endif
 
 extern void pg_prng_seed(pg_prng_state *state, uint64 seed);
 extern void pg_prng_fseed(pg_prng_state *state, double fseed);

@@ -647,13 +647,13 @@ static const ObjectPropertyType ObjectProperty[] =
  *
  * To ease maintenance, this follows the order of getObjectTypeDescription.
  */
-static const struct object_type_map
+struct object_type_map
 {
 	const char *tm_name;
 	ObjectType	tm_type;
-}
+};
 
-			ObjectTypeMap[] =
+static const struct object_type_map ObjectTypeMap[] =
 {
 	{
 		"table", OBJECT_TABLE

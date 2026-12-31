@@ -18,6 +18,7 @@
 
 #include "lib/stringinfo.h"
 #include "libpq/libpq-be.h"
+#include "utils/backend_runtime.h"
 
 
 /* avoid including waiteventset.h */
@@ -33,7 +34,7 @@ typedef struct WaitEventSet WaitEventSet;
 #define PQ_SMALL_MESSAGE_LIMIT	10000
 #define PQ_LARGE_MESSAGE_LIMIT	(MaxAllocSize - 1)
 
-typedef struct
+struct PQcommMethods
 {
 	void		(*comm_reset) (void);
 	int			(*flush) (void);
@@ -41,9 +42,12 @@ typedef struct
 	bool		(*is_send_pending) (void);
 	int			(*putmessage) (char msgtype, const char *s, size_t len);
 	void		(*putmessage_noblock) (char msgtype, const char *s, size_t len);
-} PQcommMethods;
+};
 
-extern const PGDLLIMPORT PQcommMethods *PqCommMethods;
+#define PqCommMethods \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentPqCommMethodsHotRef, \
+									   CurrentPgConnection, \
+									   PgCurrentPqCommMethodsRef))
 
 #define pq_comm_reset() (PqCommMethods->comm_reset())
 #define pq_flush() (PqCommMethods->flush())
@@ -61,7 +65,7 @@ extern const PGDLLIMPORT PQcommMethods *PqCommMethods;
 /*
  * prototypes for functions in pqcomm.c
  */
-extern PGDLLIMPORT WaitEventSet *FeBeWaitSet;
+#define FeBeWaitSet (*PgCurrentFeBeWaitSetRef())
 
 #define FeBeWaitSetSocketPos 0
 #define FeBeWaitSetLatchPos 1
@@ -76,6 +80,7 @@ extern void RemoveSocketFiles(void);
 extern Port *pq_init(ClientSocket *client_sock);
 extern int	pq_getbytes(void *b, size_t len);
 extern void pq_startmsgread(void);
+extern int	pq_startmsgread_getbyte(void);
 extern void pq_endmsgread(void);
 extern bool pq_is_reading_msg(void);
 extern int	pq_getmessage(StringInfo s, int maxlen);
@@ -119,7 +124,8 @@ extern PGDLLIMPORT char *SSLCipherList;
 extern PGDLLIMPORT char *SSLNamedGroups;
 extern PGDLLIMPORT bool SSLPreferServerCiphers;
 #ifdef USE_SSL
-extern PGDLLIMPORT bool ssl_loaded_verify_locations;
+#define ssl_loaded_verify_locations \
+	(PgCurrentConnectionSecurityStateRef()->ssl_loaded_verify_locations)
 #endif
 
 #ifdef USE_SSL

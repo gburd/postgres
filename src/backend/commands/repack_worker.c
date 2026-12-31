@@ -30,6 +30,7 @@
 #include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc.h"
+#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 
 #define PGREPACK_PLUGIN   "pgrepack"
@@ -46,10 +47,12 @@ static bool decode_concurrent_changes(LogicalDecodingContext *ctx,
 									  DecodingWorkerShared *shared);
 
 /* Is this process a REPACK worker? */
-static bool am_repack_worker = false;
+#define am_repack_worker \
+	(PgCurrentRepackState()->am_repack_worker)
 
 /* The WAL segment being decoded. */
-static XLogSegNo repack_current_segment = 0;
+#define repack_current_segment \
+	(PgCurrentRepackState()->current_segment)
 
 
 /* REPACK decoding worker entry point */
@@ -114,7 +117,7 @@ RepackWorkerMain(Datum main_arg)
 	SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
 	snprintf(buf, sizeof(buf), "%d", shared->transaction_timeout);
 	SetConfigOption("transaction_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
-	snprintf(buf, sizeof(buf), "%d", shared->temp_file_limit);
+	snprintf(buf, sizeof(buf), "%d", shared->temp_file_limit_setting);
 	SetConfigOption("temp_file_limit", buf, PGC_SUSET, PGC_S_OVERRIDE);
 
 	/*
@@ -503,6 +506,7 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 		if (record == NULL)
 		{
 			int			timeout = 0;
+			XLogRecPtr	wait_lsn = ctx->reader->EndRecPtr + 1;
 			WaitLSNResult res;
 
 			/*
@@ -521,10 +525,19 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 			 * should already have been flushed to disk.
 			 */
 			if (!XLogRecPtrIsValid(lsn_upto))
+			{
 				timeout = 100;
-			res = WaitForLSN(WAIT_LSN_TYPE_PRIMARY_FLUSH,
-							 ctx->reader->EndRecPtr + 1,
-							 timeout);
+
+				/*
+				 * The next record can start below the flush pointer and end
+				 * above it.  Then EndRecPtr + 1 is already flushed, the wait
+				 * returns at once, and we'd spin rereading the same page
+				 * until someone else flushes.  Wait for the flush pointer to
+				 * move instead.
+				 */
+				wait_lsn = Max(wait_lsn, GetFlushRecPtr(NULL) + 1);
+			}
+			res = WaitForLSN(WAIT_LSN_TYPE_PRIMARY_FLUSH, wait_lsn, timeout);
 			if (res != WAIT_LSN_RESULT_SUCCESS &&
 				res != WAIT_LSN_RESULT_TIMEOUT)
 				ereport(ERROR,

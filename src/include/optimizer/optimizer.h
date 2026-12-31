@@ -218,4 +218,41 @@ extern Node *flatten_join_alias_for_parser(Query *query, Node *node,
 										   int sublevels_up);
 extern Node *flatten_group_exprs(PlannerInfo *root, Query *query, Node *node);
 
+#ifndef PgCurrentSeqPageCostRef
+extern double *PgCurrentSeqPageCostRef(void);
+#endif
+#ifndef PgCurrentRandomPageCostRef
+extern double *PgCurrentRandomPageCostRef(void);
+#endif
+#ifndef PgCurrentCpuTupleCostRef
+extern double *PgCurrentCpuTupleCostRef(void);
+#endif
+#ifndef PgCurrentCpuIndexTupleCostRef
+extern double *PgCurrentCpuIndexTupleCostRef(void);
+#endif
+#ifndef PgCurrentCpuOperatorCostRef
+extern double *PgCurrentCpuOperatorCostRef(void);
+#endif
+#ifndef PgCurrentParallelTupleCostRef
+extern double *PgCurrentParallelTupleCostRef(void);
+#endif
+#ifndef PgCurrentParallelSetupCostRef
+extern double *PgCurrentParallelSetupCostRef(void);
+#endif
+#ifndef PgCurrentRecursiveWorktableFactorRef
+extern double *PgCurrentRecursiveWorktableFactorRef(void);
+#endif
+#ifndef PgCurrentEffectiveCacheSizeRef
+extern int *PgCurrentEffectiveCacheSizeRef(void);
+#endif
+#ifndef PgCurrentDebugParallelQueryRef
+extern int *PgCurrentDebugParallelQueryRef(void);
+#endif
+#ifndef PgCurrentParallelLeaderParticipationRef
+extern bool *PgCurrentParallelLeaderParticipationRef(void);
+#endif
+#ifndef PgCurrentEnableDistinctReorderingRef
+extern bool *PgCurrentEnableDistinctReorderingRef(void);
+#endif
+
 #endif							/* OPTIMIZER_H */

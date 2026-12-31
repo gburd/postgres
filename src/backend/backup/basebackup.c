@@ -46,6 +46,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/reinit.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
@@ -136,13 +137,13 @@ static size_t basebackup_read_file(int fd, char *buf, size_t nbytes, off_t offse
 								   const char *filename);
 
 /* Was the backup currently in-progress initiated in recovery mode? */
-static bool backup_started_in_recovery = false;
+#define backup_started_in_recovery (*PgCurrentBaseBackupStartedInRecoveryRef())
 
 /* Total number of checksum failures during base backup. */
-static long long int total_checksum_failures;
+#define total_checksum_failures (*PgCurrentBaseBackupTotalChecksumFailuresRef())
 
 /* Do not verify checksums. */
-static bool noverify_checksums = false;
+#define noverify_checksums (*PgCurrentBaseBackupNoVerifyChecksumsRef())
 
 /*
  * Definition of one element part of an exclusion list, used for paths part

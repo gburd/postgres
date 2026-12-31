@@ -27,7 +27,9 @@
 #endif
 #include <netinet/tcp.h>
 
+#include "datatype/timestamp.h"
 #include "libpq/pg-gssapi.h"
+#include "utils/backend_runtime_current.h"
 
 #ifdef ENABLE_SSPI
 #define SECURITY_WIN32
@@ -77,8 +79,9 @@ typedef struct
 /*
  * ClientConnectionInfo includes the fields describing the client connection
  * that are copied over to parallel workers as nothing from Port does that.
- * The same rules apply for allocations here as for Port (everything must be
- * malloc'd or palloc'd in TopMemoryContext).
+ * Backend connection-owned data follows the Port lifetime; serialized
+ * parallel-worker copies are restored into TopMemoryContext because there is
+ * no Port object in that path.
  *
  * If you add a struct member here, remember to also handle serialization in
  * SerializeClientConnectionInfo() and co.
@@ -108,7 +111,9 @@ typedef struct ClientConnectionInfo
 /*
  * The Port structure holds state information about a client connection in a
  * backend process.  It is available in the global variable MyProcPort.  The
- * struct and all the data it points are kept in TopMemoryContext.
+ * struct and most connection-owned data it points to are kept in a
+ * TopMemoryContext child so thread-backed backends can release the connection
+ * object explicitly at backend exit.
  *
  * remote_hostname is set if we did a successful reverse lookup of the
  * client's IP address during connection setup.
@@ -157,7 +162,7 @@ typedef struct Port
 	 * authorized" log message. We shouldn't use this post-startup, instead
 	 * the GUC should be used as application can change it afterward.
 	 */
-	char	   *application_name;
+	char	   *startup_application_name;
 
 	/*
 	 * Information that needs to be held during the authentication cycle.
@@ -178,7 +183,7 @@ typedef struct Port
 	int			keepalives_idle;
 	int			keepalives_interval;
 	int			keepalives_count;
-	int			tcp_user_timeout;
+	int			socket_tcp_user_timeout;
 
 	/*
 	 * SCRAM structures.
@@ -206,11 +211,19 @@ typedef struct Port
 	 * SSL structures.
 	 */
 	bool		ssl_in_use;
+	/*
+	 * Threaded-mode: the postmaster already answered a client SSLRequest with
+	 * 'N' at accept time (copied from ClientSocket by pq_init).  ProcessStartupPacket
+	 * initializes ssl_done from this so it does not re-answer the negotiation.
+	 */
+	bool		ssl_prenegotiated;
 	char	   *peer_cn;
 	char	   *peer_dn;
 	bool		peer_cert_valid;
 	bool		alpn_used;
 	bool		last_read_was_eof;
+	bool		client_read_deadline_active;
+	TimestampTz client_read_deadline;
 
 	/*
 	 * OpenSSL structures.  As with GSSAPI above, to keep struct offsets
@@ -249,6 +262,12 @@ typedef struct ClientSocket
 {
 	pgsocket	sock;			/* File descriptor */
 	SockAddr	raddr;			/* remote addr (client) */
+	/*
+	 * True if the postmaster has already answered the client's SSLRequest, so
+	 * that ProcessStartupPacket() must not answer it again.  See
+	 * pg_prenegotiate_ssl_request().
+	 */
+	bool		ssl_negotiated;
 } ClientSocket;
 
 #ifdef USE_SSL
@@ -332,8 +351,18 @@ extern ssize_t be_gssapi_read(Port *port, void *ptr, size_t len);
 extern ssize_t be_gssapi_write(Port *port, const void *ptr, size_t len);
 #endif							/* ENABLE_GSS */
 
-extern PGDLLIMPORT ProtocolVersion FrontendProtocol;
-extern PGDLLIMPORT ClientConnectionInfo MyClientConnectionInfo;
+extern uint32 *(PgCurrentFrontendProtocolRef) (void);
+#define FrontendProtocol \
+	(*((ProtocolVersion *) PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentFrontendProtocolHotRef, \
+															CurrentPgConnection, \
+															PgCurrentFrontendProtocolRef)))
+#ifndef PgCurrentClientConnectionInfoRef
+extern void *PgCurrentClientConnectionInfoRef(void);
+#endif
+#ifndef PgCurrentClientConnectionInfoAuthnIdOwnedRef
+extern bool *PgCurrentClientConnectionInfoAuthnIdOwnedRef(void);
+#endif
+#define MyClientConnectionInfo (*((ClientConnectionInfo *) PgCurrentClientConnectionInfoRef()))
 
 /* TCP keepalives configuration. These are no-ops on an AF_UNIX socket. */
 

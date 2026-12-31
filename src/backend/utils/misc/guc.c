@@ -26,6 +26,8 @@
 
 #include <limits.h>
 #include <math.h>
+#ifndef WIN32
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,18 +37,29 @@
 #include "catalog/pg_authid.h"
 #include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_type.h"
+#include "commands/tablespace.h"
+#include "commands/vacuum.h"
 #include "guc_internal.h"
 #include "libpq/pqformat.h"
 #include "libpq/protocol.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "optimizer/cost.h"
+#include "optimizer/geqo.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/paths.h"
+#include "optimizer/planmain.h"
+#include "parser/parser.h"
+#include "parser/parse_expr.h"
 #include "parser/scansup.h"
 #include "port/pg_bitutils.h"
+#include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/conffiles.h"
 #include "utils/guc_tables.h"
@@ -59,10 +72,8 @@
 #define IDENT_FILENAME	"pg_ident.conf"
 #define HOSTS_FILENAME	"pg_hosts.conf"
 
-#ifdef EXEC_BACKEND
 #define CONFIG_EXEC_PARAMS "global/config_exec_params"
 #define CONFIG_EXEC_PARAMS_NEW "global/config_exec_params.new"
-#endif
 
 /*
  * Precision with which REAL type guc values are to be printed for GUC
@@ -76,15 +87,556 @@
  */
 #define GUC_SAFE_SEARCH_PATH "pg_catalog, pg_temp"
 
-static int	GUC_check_errcode_value;
+#define GUC_check_errcode_value (*PgCurrentGUCCheckErrcodeValueRef())
+#define GUCMemoryContext (*PgCurrentGUCMemoryContextRef())
+#define guc_variables (*PgCurrentGUCVariablesRef())
+#define guc_variable_states (*PgCurrentGUCVariableStatesRef())
+#define num_guc_variables (*PgCurrentNumGUCVariablesRef())
+#define guc_hashtab (*PgCurrentGUCHashTableRef())
+#define guc_nondef_list (*PgCurrentGUCNondefListRef())
+#define guc_stack_list (*PgCurrentGUCStackListRef())
+#define guc_report_list (*PgCurrentGUCReportListRef())
+#define reporting_enabled (*PgCurrentGUCReportingEnabledRef())
+#define GUCNestLevel (*PgCurrentGUCNestLevelRef())
 
-static List *reserved_class_prefix = NIL;
+#define reserved_class_prefix (PgCurrentSessionGUCState()->reserved_prefixes)
 
-/* global variables for check hook support */
-char	   *GUC_check_errmsg_string;
-char	   *GUC_check_errdetail_string;
-char	   *GUC_check_errhint_string;
+#ifndef WIN32
+/*
+ * This lock serializes GUC startup, SET, and RESET among all backends.  It is
+ * an xtc_amutex, not a pthread mutex, because its holder can wait for
+ * something else while another backend on the same OS thread wants the lock.
+ * Blocking the thread would then deadlock; an xtc_amutex parks only the fiber.
+ */
+#define THREADED_GUC_AMUTEX_SLOT 0u
+#define ThreadedGUCMutexDepth (*PgCurrentThreadedGUCMutexDepthRef())
+#endif
 
+
+static bool
+ThreadedGUCLock(void)
+{
+#ifndef WIN32
+	int			rc;
+
+	if (ThreadedGUCMutexDepth++ > 0)
+		return false;
+
+	/*
+	 * A die interrupt while this process-wide mutex is held can strand other
+	 * backend threads in GUC startup or SET/RESET.  Match PostgreSQL lock
+	 * primitives by deferring interrupts until the outermost unlock.
+	 */
+	HOLD_INTERRUPTS();
+
+	rc = 0;
+	if (rc != 0)
+	{
+		ThreadedGUCMutexDepth--;
+		RESUME_INTERRUPTS();
+		errno = rc;
+		ereport(FATAL,
+				(errmsg("could not enter threaded GUC critical section: %m")));
+	}
+
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void
+ThreadedGUCUnlock(bool locked)
+{
+#ifndef WIN32
+	int			rc;
+
+	/*
+	 * Drive everything off the per-carrier depth counter.  ThreadedGUCLock
+	 * increments it on every call, and takes the amutex + HOLD_INTERRUPTS
+	 * only on the outermost (0 -> 1) increment.  So: depth == 0 means there
+	 * is nothing to undo; otherwise decrement, and on the outermost release
+	 * (1 -> 0) drop the amutex and RESUME_INTERRUPTS.  `locked` (true iff
+	 * this call took the outermost lock) is cross-checked against that
+	 * transition under assert.
+	 */
+	if (ThreadedGUCMutexDepth == 0)
+	{
+		Assert(!locked);
+		return;
+	}
+
+	if (--ThreadedGUCMutexDepth > 0)
+	{
+		Assert(!locked);
+		return;
+	}
+
+	/* outermost release */
+	Assert(locked);
+	rc = 0;
+
+	/*
+	 * Normally the matching call here would be a plain RESUME_INTERRUPTS(),
+	 * undoing the HOLD_INTERRUPTS() in ThreadedGUCLock().  But the locked
+	 * region (set_config_with_handle_internal() and friends) routinely
+	 * reaches ereport(ERROR) under completely ordinary conditions -- an
+	 * invalid SET value, a permission check, a custom GUC's check hook
+	 * rejecting input -- exactly what src/test/regress/sql/guc.sql and every
+	 * SET statement in the regression suite exercise.  errfinish()
+	 * unconditionally resets InterruptHoldoffCount to 0 while unwinding ANY
+	 * error (elog.c), and that reset can run before this PG_FINALLY block
+	 * does, so by the time we get here the count may legitimately already be
+	 * 0.  A plain RESUME_INTERRUPTS() would then trip its own
+	 * Assert(InterruptHoldoffCount > 0) and crash on an entirely ordinary SQL
+	 * error.  Same hazard, same shape of fix as the dfmgr and reloptions
+	 * critical sections; tolerate a count already reset to 0 by an
+	 * intervening error unwind and only decrement if there is something to
+	 * undo.
+	 */
+	if (InterruptHoldoffCount > 0)
+		InterruptHoldoffCount--;
+
+	if (rc != 0)
+	{
+		errno = rc;
+		elog(FATAL, "could not leave threaded GUC critical section: %m");
+	}
+#else
+	(void) locked;
+#endif
+}
+
+static bool
+GUCRecordIsCurrentSessionBuiltin(const struct config_generic *record)
+{
+	uintptr_t	record_addr;
+	uintptr_t	start_addr;
+	uintptr_t	end_addr;
+	Size		offset;
+
+	if (guc_variables == NULL || num_guc_variables <= 0)
+		return false;
+
+	record_addr = (uintptr_t) record;
+	start_addr = (uintptr_t) guc_variables;
+	end_addr = start_addr + sizeof(struct config_generic) * num_guc_variables;
+
+	if (record_addr < start_addr || record_addr >= end_addr)
+		return false;
+
+	offset = record_addr - start_addr;
+	return (offset % sizeof(struct config_generic)) == 0;
+}
+
+static int
+GUCRecordBuiltinIndex(const struct config_generic *record)
+{
+	uintptr_t	record_addr;
+	uintptr_t	start_addr;
+	Size		offset;
+
+	Assert(GUCRecordIsCurrentSessionBuiltin(record));
+
+	record_addr = (uintptr_t) record;
+	start_addr = (uintptr_t) guc_variables;
+	offset = record_addr - start_addr;
+
+	return offset / sizeof(struct config_generic);
+}
+
+static config_generic_state *
+GUCRecordState(const struct config_generic *record)
+{
+	if (GUCRecordIsCurrentSessionBuiltin(record))
+	{
+		int			index = GUCRecordBuiltinIndex(record);
+
+		Assert(guc_variable_states != NULL);
+		Assert(index >= 0);
+		Assert(index < num_guc_variables);
+
+		return &guc_variable_states[index];
+	}
+
+	Assert(record->state != NULL);
+	return record->state;
+}
+
+static config_generic_cold_state *
+GUCRecordColdStateIfAllocated(const struct config_generic *record)
+{
+	return GUCRecordState(record)->cold;
+}
+
+static config_generic_cold_state *
+GUCRecordColdState(const struct config_generic *record)
+{
+	config_generic_state *state = GUCRecordState(record);
+
+	if (state->cold == NULL)
+	{
+		state->cold = MemoryContextAllocZero(GUCMemoryContext,
+											 sizeof(config_generic_cold_state));
+		state->cold->record = record;
+		state->cold->reset_source = PGC_S_DEFAULT;
+		state->cold->reset_scontext = PGC_INTERNAL;
+		state->cold->reset_srole = BOOTSTRAP_SUPERUSERID;
+	}
+
+	return state->cold;
+}
+
+static GucSource
+GUCRecordResetSource(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->reset_source : PGC_S_DEFAULT;
+}
+
+static GucSource *
+GUCRecordResetSourceRef(const struct config_generic *record)
+{
+	return &GUCRecordColdState(record)->reset_source;
+}
+
+static GucContext
+GUCRecordResetSContext(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->reset_scontext : PGC_INTERNAL;
+}
+
+static GucContext *
+GUCRecordResetSContextRef(const struct config_generic *record)
+{
+	return &GUCRecordColdState(record)->reset_scontext;
+}
+
+static Oid
+GUCRecordResetSRole(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->reset_srole : BOOTSTRAP_SUPERUSERID;
+}
+
+static Oid *
+GUCRecordResetSRoleRef(const struct config_generic *record)
+{
+	return &GUCRecordColdState(record)->reset_srole;
+}
+
+static GucStack *
+GUCRecordStack(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->stack : NULL;
+}
+
+static void
+GUCRecordSetStack(const struct config_generic *record, GucStack *stack)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	if (cold == NULL && stack == NULL)
+		return;
+
+	if (cold == NULL)
+		cold = GUCRecordColdState(record);
+
+	cold->stack = stack;
+}
+
+static void *
+GUCRecordExtra(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->extra : NULL;
+}
+
+static void **
+GUCRecordExtraRef(const struct config_generic *record)
+{
+	return &GUCRecordColdState(record)->extra;
+}
+
+static void
+GUCRecordSetExtra(const struct config_generic *record, void *extra)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	if (cold == NULL && extra == NULL)
+		return;
+
+	if (cold == NULL)
+		cold = GUCRecordColdState(record);
+
+	cold->extra = extra;
+}
+
+static void *
+GUCRecordResetExtra(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->reset_extra : NULL;
+}
+
+static void **
+GUCRecordResetExtraRef(const struct config_generic *record)
+{
+	return &GUCRecordColdState(record)->reset_extra;
+}
+
+static void
+GUCRecordSetResetExtra(const struct config_generic *record, void *reset_extra)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	if (cold == NULL && reset_extra == NULL)
+		return;
+
+	if (cold == NULL)
+		cold = GUCRecordColdState(record);
+
+	cold->reset_extra = reset_extra;
+}
+
+static char *
+GUCRecordLastReported(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->last_reported : NULL;
+}
+
+static char *
+GUCRecordSourceFile(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->sourcefile : NULL;
+}
+
+static int
+GUCRecordSourceLine(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	return cold != NULL ? cold->sourceline : 0;
+}
+
+static void
+GUCRecordResetColdFields(const struct config_generic *record)
+{
+	config_generic_cold_state *cold = GUCRecordColdStateIfAllocated(record);
+
+	if (cold == NULL)
+		return;
+
+	cold->stack = NULL;
+	cold->extra = NULL;
+	cold->reset_extra = NULL;
+	cold->reset_source = PGC_S_DEFAULT;
+	cold->reset_scontext = PGC_INTERNAL;
+	cold->reset_srole = BOOTSTRAP_SUPERUSERID;
+	cold->last_reported = NULL;
+	cold->sourcefile = NULL;
+	cold->sourceline = 0;
+}
+
+#define GUC_STATE(record)			(GUCRecordState(record))
+#define GUC_COLD(record)			(GUCRecordColdState(record))
+#define GUC_NONDEF_LINK(record)		(&GUC_COLD(record)->nondef_link)
+#define GUC_STACK_LINK(record)		(&GUC_COLD(record)->stack_link)
+#define GUC_REPORT_LINK(record)		(&GUC_COLD(record)->report_link)
+#define GUC_STATUS(record)			(GUC_STATE(record)->status)
+#define GUC_SOURCE(record)			(GUC_STATE(record)->source)
+#define GUC_RESET_SOURCE(record)	(GUCRecordResetSource(record))
+#define GUC_RESET_SOURCE_REF(record) \
+	GUCRecordResetSourceRef(record)
+#define GUC_SCONTEXT(record)		(GUC_STATE(record)->scontext)
+#define GUC_RESET_SCONTEXT(record)	(GUCRecordResetSContext(record))
+#define GUC_RESET_SCONTEXT_REF(record) \
+	GUCRecordResetSContextRef(record)
+#define GUC_SROLE(record)			(GUC_STATE(record)->srole)
+#define GUC_RESET_SROLE(record)		(GUCRecordResetSRole(record))
+#define GUC_RESET_SROLE_REF(record) \
+	GUCRecordResetSRoleRef(record)
+#define GUC_STACK(record)			(GUCRecordStack(record))
+#define GUC_SET_STACK(record, value) \
+	GUCRecordSetStack((record), (value))
+#define GUC_EXTRA(record)			(GUCRecordExtra(record))
+#define GUC_EXTRA_REF(record)		(GUCRecordExtraRef(record))
+#define GUC_SET_EXTRA(record, value) \
+	GUCRecordSetExtra((record), (value))
+#define GUC_RESET_EXTRA(record)		(GUCRecordResetExtra(record))
+#define GUC_RESET_EXTRA_REF(record)	(GUCRecordResetExtraRef(record))
+#define GUC_SET_RESET_EXTRA(record, value) \
+	GUCRecordSetResetExtra((record), (value))
+#define GUC_LAST_REPORTED(record)	(GUCRecordLastReported(record))
+#define GUC_SET_LAST_REPORTED(record, value) \
+	(GUC_COLD(record)->last_reported = (value))
+#define GUC_SOURCEFILE(record)		(GUCRecordSourceFile(record))
+#define GUC_SET_SOURCEFILE(record, value) \
+	(GUC_COLD(record)->sourcefile = (value))
+#define GUC_SOURCELINE(record)		(GUCRecordSourceLine(record))
+#define GUC_SET_SOURCELINE(record, value) \
+	(GUC_COLD(record)->sourceline = (value))
+#define GUC_VARIABLE_BOOL(record)	(GUC_STATE(record)->variable.boolvar)
+#define GUC_VARIABLE_INT(record)	(GUC_STATE(record)->variable.intvar)
+#define GUC_VARIABLE_REAL(record)	(GUC_STATE(record)->variable.realvar)
+#define GUC_VARIABLE_STRING(record)	(GUC_STATE(record)->variable.stringvar)
+#define GUC_VARIABLE_ENUM(record)	(GUC_STATE(record)->variable.enumvar)
+#define GUC_RESET_BOOL(record)		(GUC_STATE(record)->reset_val.boolval)
+#define GUC_RESET_INT(record)		(GUC_STATE(record)->reset_val.intval)
+#define GUC_RESET_REAL(record)		(GUC_STATE(record)->reset_val.realval)
+#define GUC_RESET_STRING(record)	(GUC_STATE(record)->reset_val.stringval)
+#define GUC_RESET_ENUM(record)		(GUC_STATE(record)->reset_val.enumval)
+#define GUC_COLD_STATE_RECORD(cold) \
+	(unconstify(struct config_generic *, (cold)->record))
+
+static bool
+GUCRecordVariableIsCurrentSessionOwned(const struct config_generic *record)
+{
+	const void *variable;
+
+	switch (record->vartype)
+	{
+		case PGC_BOOL:
+			variable = GUC_VARIABLE_BOOL(record);
+			break;
+		case PGC_INT:
+			variable = GUC_VARIABLE_INT(record);
+			break;
+		case PGC_REAL:
+			variable = GUC_VARIABLE_REAL(record);
+			break;
+		case PGC_STRING:
+			variable = GUC_VARIABLE_STRING(record);
+			break;
+		case PGC_ENUM:
+			variable = GUC_VARIABLE_ENUM(record);
+			break;
+		default:
+			pg_unreachable();
+	}
+
+	return PgCurrentSessionOwnsPointer(variable);
+}
+
+static bool
+GUCThreadedBackendReplayActive(bool is_reload)
+{
+	return is_reload &&
+		IsUnderPostmaster &&
+		CurrentPgCarrier != NULL &&
+		CurrentPgCarrier->kind == PG_CARRIER_THREAD;
+}
+
+/*
+ * Is a threaded backend applying the config file?  That covers a value read
+ * from the file and the reset to the default of a value removed from it.
+ */
+static bool
+GUCThreadedBackendFileReload(GucSource source)
+{
+	return (source == PGC_S_FILE || *PgCurrentThreadedGUCFileReloadRef()) &&
+		IsUnderPostmaster &&
+		CurrentPgCarrier != NULL &&
+		CurrentPgCarrier->kind == PG_CARRIER_THREAD;
+}
+
+static bool
+GUCRecordHasAssignHook(const struct config_generic *record)
+{
+	switch (record->vartype)
+	{
+		case PGC_BOOL:
+			return record->_bool.assign_hook != NULL;
+		case PGC_INT:
+			return record->_int.assign_hook != NULL;
+		case PGC_REAL:
+			return record->_real.assign_hook != NULL;
+		case PGC_STRING:
+			return record->_string.assign_hook != NULL;
+		case PGC_ENUM:
+			return record->_enum.assign_hook != NULL;
+	}
+
+	pg_unreachable();
+}
+
+static bool
+GUCRecordHasShowHook(const struct config_generic *record)
+{
+	switch (record->vartype)
+	{
+		case PGC_BOOL:
+			return record->_bool.show_hook != NULL;
+		case PGC_INT:
+			return record->_int.show_hook != NULL;
+		case PGC_REAL:
+			return record->_real.show_hook != NULL;
+		case PGC_STRING:
+			return record->_string.show_hook != NULL;
+		case PGC_ENUM:
+			return record->_enum.show_hook != NULL;
+	}
+
+	pg_unreachable();
+}
+
+static bool
+GUCSetOptionNeedsThreadedLock(const struct config_generic *record)
+{
+	/*
+	 * Built-in GUC descriptors are immutable, while the current value,
+	 * reset/source metadata, and list membership live in PgSession-owned state.
+	 * A simple built-in GUC whose direct variable also lives in PgSession and
+	 * has no assign hook mutates only this logical backend's GUC state, so it
+	 * does not need the temporary process-wide GUC mutex.  Check hooks must not
+	 * be guarded merely because they are hooks: some validate against catalogs
+	 * and can wait on heavyweight locks, so holding the process-wide GUC mutex
+	 * across them can deadlock threaded sessions.
+	 *
+	 * Keep all ambiguous paths serialized: custom/extension records,
+	 * placeholders, assign-hook-backed records, execution-owned active
+	 * transaction GUCs, and records whose direct variable still points at
+	 * process-global storage.
+	 */
+	if (GUCRecordIsCurrentSessionBuiltin(record) &&
+		GUCRecordVariableIsCurrentSessionOwned(record) &&
+		!GUCRecordHasAssignHook(record))
+		return false;
+
+	return true;
+}
+
+static bool
+GUCShowOptionNeedsThreadedLock(const struct config_generic *record)
+{
+	/*
+	 * Ordinary built-in GUC records share immutable descriptors, with their
+	 * direct-variable slots rebound through per-session state. Showing such a
+	 * record reads only this logical backend's state, so it need not serialize
+	 * with other threaded sessions.
+	 *
+	 * Keep hook-backed and custom/extension records under the runtime GUC
+	 * mutex. Show hooks can inspect subsystem state, and custom records may
+	 * still depend on extension code or shared module lifecycle.
+	 */
+	if (GUCRecordIsCurrentSessionBuiltin(record) &&
+		!GUCRecordHasShowHook(record))
+		return false;
+
+	return true;
+}
 
 /*
  * Unit conversion tables.
@@ -198,13 +750,14 @@ static const char *const map_old_guc_names[] = {
 };
 
 
-/* Memory context holding all GUC-related data */
-static MemoryContext GUCMemoryContext;
-
 /*
- * We use a dynahash table to look up GUCs by name, or to iterate through
- * all the GUCs.  The gucname field is redundant with gucvar->name, but
- * dynahash makes it too painful to not store the hash key separately.
+ * Per-session lookup state for custom GUCs and placeholders.  Built-in GUCs
+ * use the immutable ConfigureNames[] descriptor table plus per-session
+ * config_generic_state overlays, so only truly dynamic records need hash
+ * storage here.
+ *
+ * The gucname field is redundant with gucvar->name, but dynahash makes it too
+ * painful to not store the hash key separately.
  */
 typedef struct
 {
@@ -212,7 +765,18 @@ typedef struct
 	struct config_generic *gucvar;	/* -> GUC's defining structure */
 } GUCHashEntry;
 
-static HTAB *guc_hashtab;		/* entries are GUCHashEntrys */
+/*
+ * Built-in GUC names are immutable after guc_parameters.dat generation, so the
+ * name-to-index lookup table can be shared by all logical backends.  Custom
+ * GUCs and placeholders remain per-session in guc_hashtab.
+ */
+typedef struct
+{
+	const char *gucname;		/* hash key */
+	int			index;			/* index in ConfigureNames/guc_variables */
+} GUCBuiltinHashEntry;
+
+static HTAB *guc_builtin_hashtab = NULL;
 
 /*
  * In addition to the hash table, variables having certain properties are
@@ -222,25 +786,44 @@ static HTAB *guc_hashtab;		/* entries are GUCHashEntrys */
  * and report lists is stylized enough that they can be slists, but the
  * nondef list has to be a dlist to avoid O(N) deletes in common cases.
  */
-static dlist_head guc_nondef_list;	/* list of variables that have source
-									 * different from PGC_S_DEFAULT */
-static slist_head guc_stack_list;	/* list of variables that have non-NULL
-									 * stack */
-static slist_head guc_report_list;	/* list of variables that have the
-									 * GUC_NEEDS_REPORT bit set in status */
 
-static bool reporting_enabled;	/* true to enable GUC_REPORT */
+/* true to enable GUC_REPORT */
 
-static int	GUCNestLevel = 0;	/* 1 when in main transaction */
+/* 1 when in main transaction */
 
 
 static int	guc_var_compare(const void *a, const void *b);
 static uint32 guc_name_hash(const void *key, Size keysize);
 static int	guc_name_match(const void *key1, const void *key2, Size keysize);
+static void ensure_builtin_guc_name_index(void);
+static struct config_generic *find_builtin_option(const char *name);
+static int	guc_custom_variable_count(void);
+static HTAB *ensure_guc_custom_hashtab(int nelem);
+static void InitializeGUCVariableStatePointers(void);
 static void InitializeGUCOptionsFromEnvironment(void);
+static bool GUCStringVariableIsProcessGlobal(const struct config_generic *record);
+static bool GUCVariableIsProcessGlobal(struct config_generic *record);
 static void InitializeOneGUCOption(struct config_generic *gconf);
+static void InitializeOneGUCOptionResetMetadata(struct config_generic *gconf);
+static const void *GUCOptionVariablePointer(struct config_generic *gconf);
+static void InitializeThreadedSessionReboundGUCOptions(void);
+static void InitializeThreadedSessionCompatibilityGUCOptions(void);
+static bool ThreadedGUCLock(void);
+static void ThreadedGUCUnlock(bool locked);
+static bool GUCSetOptionNeedsThreadedLock(const struct config_generic *record);
+static bool GUCShowOptionNeedsThreadedLock(const struct config_generic *record);
+static int	set_config_with_handle_internal(const char *name,
+											config_handle *handle,
+											const char *value,
+											GucContext context,
+											GucSource source, Oid srole,
+											GucAction action, bool changeVal,
+											int elevel, bool is_reload);
+static char *ShowGUCOptionInternal(const struct config_generic *record,
+								   bool use_units);
 static void RemoveGUCFromLists(struct config_generic *gconf);
 static void set_guc_source(struct config_generic *gconf, GucSource newsource);
+static void reset_guc_record_at_backend_exit(struct config_generic *gconf);
 static void pg_timezone_abbrev_initialize(void);
 static void push_old_value(struct config_generic *gconf, GucAction action);
 static void ReportGUCOption(struct config_generic *record);
@@ -366,12 +949,17 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 	 * need this so that we can tell below which ones have been removed from
 	 * the file since we last processed it.
 	 */
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	for (int i = 0; i < num_guc_variables; i++)
+		GUC_STATUS(&guc_variables[i]) &= ~GUC_IS_IN_FILE;
+	if (guc_hashtab != NULL)
 	{
-		struct config_generic *gconf = hentry->gucvar;
+		hash_seq_init(&status, guc_hashtab);
+		while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+		{
+			struct config_generic *gconf = hentry->gucvar;
 
-		gconf->status &= ~GUC_IS_IN_FILE;
+			GUC_STATUS(gconf) &= ~GUC_IS_IN_FILE;
+		}
 	}
 
 	/*
@@ -404,7 +992,7 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 		if (record)
 		{
 			/* If it's already marked, then this is a duplicate entry */
-			if (record->status & GUC_IS_IN_FILE)
+			if (GUC_STATUS(record) & GUC_IS_IN_FILE)
 			{
 				/*
 				 * Mark the earlier occurrence(s) as dead/ignorable.  We could
@@ -419,7 +1007,7 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 				}
 			}
 			/* Now mark it as present in file */
-			record->status |= GUC_IS_IN_FILE;
+			GUC_STATUS(record) |= GUC_IS_IN_FILE;
 		}
 		else if (!valid_custom_variable_name(item->name))
 		{
@@ -451,18 +1039,17 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 	 * boot-time defaults.  If such a variable can't be changed after startup,
 	 * report that and continue.
 	 */
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	for (int i = 0; i < num_guc_variables; i++)
 	{
-		struct config_generic *gconf = hentry->gucvar;
+		struct config_generic *gconf = &guc_variables[i];
 
-		if (gconf->reset_source != PGC_S_FILE ||
-			(gconf->status & GUC_IS_IN_FILE))
+		if (GUC_RESET_SOURCE(gconf) != PGC_S_FILE ||
+			(GUC_STATUS(gconf) & GUC_IS_IN_FILE))
 			continue;
 		if (gconf->context < PGC_SIGHUP)
 		{
 			/* The removal can't be effective without a restart */
-			gconf->status |= GUC_PENDING_RESTART;
+			GUC_STATUS(gconf) |= GUC_PENDING_RESTART;
 			ereport(elevel,
 					(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 					 errmsg("parameter \"%s\" cannot be changed without restarting the server",
@@ -483,26 +1070,105 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 		 * Reset any "file" sources to "default", else set_config_option will
 		 * not override those settings.
 		 */
-		if (gconf->reset_source == PGC_S_FILE)
-			gconf->reset_source = PGC_S_DEFAULT;
-		if (gconf->source == PGC_S_FILE)
+		if (GUC_RESET_SOURCE(gconf) == PGC_S_FILE)
+			*GUC_RESET_SOURCE_REF(gconf) = PGC_S_DEFAULT;
+		if (GUC_SOURCE(gconf) == PGC_S_FILE)
 			set_guc_source(gconf, PGC_S_DEFAULT);
-		for (GucStack *stack = gconf->stack; stack; stack = stack->prev)
+		for (GucStack *stack = GUC_STACK(gconf); stack; stack = stack->prev)
 		{
 			if (stack->source == PGC_S_FILE)
 				stack->source = PGC_S_DEFAULT;
 		}
 
-		/* Now we can re-apply the wired-in default (i.e., the boot_val) */
-		if (set_config_option(gconf->name, NULL,
-							  context, PGC_S_DEFAULT,
-							  GUC_ACTION_SET, true, 0, false) > 0)
+		/*
+		 * Now we can re-apply the wired-in default (i.e., the boot_val).  In
+		 * a threaded backend this is part of the reload, which the
+		 * postmaster applies to process-global values itself.
+		 */
+		*PgCurrentThreadedGUCFileReloadRef() = true;
+		PG_TRY();
 		{
-			/* Log the change if appropriate */
-			if (context == PGC_SIGHUP)
+			if (set_config_option(gconf->name, NULL,
+								  context, PGC_S_DEFAULT,
+								  GUC_ACTION_SET, true, 0, false) > 0)
+			{
+				/* Log the change if appropriate */
+				if (context == PGC_SIGHUP)
+					ereport(elevel,
+							(errmsg("parameter \"%s\" removed from configuration file, reset to default",
+									gconf->name)));
+			}
+		}
+		PG_FINALLY();
+		{
+			*PgCurrentThreadedGUCFileReloadRef() = false;
+		}
+		PG_END_TRY();
+	}
+	if (guc_hashtab != NULL)
+	{
+		hash_seq_init(&status, guc_hashtab);
+		while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+		{
+			struct config_generic *gconf = hentry->gucvar;
+
+			if (GUC_RESET_SOURCE(gconf) != PGC_S_FILE ||
+				(GUC_STATUS(gconf) & GUC_IS_IN_FILE))
+				continue;
+			if (gconf->context < PGC_SIGHUP)
+			{
+				/* The removal can't be effective without a restart */
+				GUC_STATUS(gconf) |= GUC_PENDING_RESTART;
 				ereport(elevel,
-						(errmsg("parameter \"%s\" removed from configuration file, reset to default",
+						(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
+						 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 								gconf->name)));
+				record_config_file_error(psprintf("parameter \"%s\" cannot be changed without restarting the server",
+												  gconf->name),
+										 NULL, 0,
+										 &head, &tail);
+				error = true;
+				continue;
+			}
+
+			/* No more to do if we're just doing show_all_file_settings() */
+			if (!applySettings)
+				continue;
+
+			/*
+			 * Reset any "file" sources to "default", else set_config_option
+			 * will not override those settings.
+			 */
+			if (GUC_RESET_SOURCE(gconf) == PGC_S_FILE)
+				*GUC_RESET_SOURCE_REF(gconf) = PGC_S_DEFAULT;
+			if (GUC_SOURCE(gconf) == PGC_S_FILE)
+				set_guc_source(gconf, PGC_S_DEFAULT);
+			for (GucStack *stack = GUC_STACK(gconf); stack; stack = stack->prev)
+			{
+				if (stack->source == PGC_S_FILE)
+					stack->source = PGC_S_DEFAULT;
+			}
+
+			/* Now we can re-apply the wired-in default (i.e., the boot_val) */
+			*PgCurrentThreadedGUCFileReloadRef() = true;
+			PG_TRY();
+			{
+				if (set_config_option(gconf->name, NULL,
+									  context, PGC_S_DEFAULT,
+									  GUC_ACTION_SET, true, 0, false) > 0)
+				{
+					/* Log the change if appropriate */
+					if (context == PGC_SIGHUP)
+						ereport(elevel,
+								(errmsg("parameter \"%s\" removed from configuration file, reset to default",
+										gconf->name)));
+				}
+			}
+			PG_FINALLY();
+			{
+				*PgCurrentThreadedGUCFileReloadRef() = false;
+			}
+			PG_END_TRY();
 		}
 	}
 
@@ -700,6 +1366,28 @@ guc_free(void *ptr)
 	}
 }
 
+/*
+ * guc_free_if_current_context --- free a GUC allocation only if it belongs to
+ * the CURRENT GUCMemoryContext; otherwise leave it alone.
+ *
+ * The threaded runtime gives each session its own GUCMemoryContext, but GUC
+ * records are shared metadata (guc_variables[]) whose string/extra allocations
+ * for PGC_POSTMASTER options (e.g. config_file, data_directory) were made once
+ * by the postmaster into the PROCESS GUC context, not any session's.  A
+ * session's backend-exit reset (ResetGUCStateAtBackendExit) walks ALL records,
+ * so it must not guc_free() a pointer owned by a different (process) GUC
+ * context -- guc_free()'s own assert (GetMemoryChunkContext == GUCMemoryContext)
+ * catches exactly that, and in a release build pfree() on the wrong context
+ * would corrupt it.  Reclaim only what this session's context owns; the process
+ * context's allocations are released when the process itself exits.
+ */
+static void
+guc_free_if_current_context(void *ptr)
+{
+	if (ptr != NULL && GetMemoryChunkContext(ptr) == GUCMemoryContext)
+		pfree(ptr);
+}
+
 
 /*
  * Detect whether strval is referenced anywhere in a GUC string item
@@ -707,17 +1395,59 @@ guc_free(void *ptr)
 static bool
 string_field_used(struct config_generic *conf, char *strval)
 {
-	if (strval == *(conf->_string.variable) ||
-		strval == conf->_string.reset_val ||
-		strval == conf->_string.boot_val)
+	if (strval == *GUC_VARIABLE_STRING(conf) ||
+		strval == GUC_RESET_STRING(conf) ||
+		strval == conf->_string.boot_val ||
+		strval == GUC_LAST_REPORTED(conf))
 		return true;
-	for (GucStack *stack = conf->stack; stack; stack = stack->prev)
+	for (GucStack *stack = GUC_STACK(conf); stack; stack = stack->prev)
 	{
 		if (strval == stack->prior.val.stringval ||
 			strval == stack->masked.val.stringval)
 			return true;
 	}
 	return false;
+}
+
+/*
+ * Forget the last value reported to the frontend.  In threaded builds, copied
+ * session GUC records can transiently have last_reported sharing storage with
+ * another string field.  Avoid freeing such storage until the owning field is
+ * replaced or discarded.
+ */
+static void
+clear_last_reported(struct config_generic *conf)
+{
+	char	   *last_reported = GUC_LAST_REPORTED(conf);
+
+	if (last_reported == NULL)
+		return;
+
+	GUC_SET_LAST_REPORTED(conf, NULL);
+	if (conf->vartype != PGC_STRING ||
+		!string_field_used(conf, last_reported))
+		guc_free(last_reported);
+}
+
+static char *
+canonicalize_default_string_value(struct config_generic *conf, char *newval)
+{
+	const char *boot_val = conf->_string.boot_val;
+
+	if (boot_val == NULL || newval == NULL || newval == boot_val)
+		return newval;
+	if (strcmp(newval, boot_val) != 0)
+		return newval;
+
+	guc_free(newval);
+	return unconstify(char *, boot_val);
+}
+
+static void
+guc_free_string_value(struct config_generic *conf, char *strval)
+{
+	if (strval != NULL && strval != conf->_string.boot_val)
+		guc_free(strval);
 }
 
 /*
@@ -733,9 +1463,14 @@ set_string_field(struct config_generic *conf, char **field, char *newval)
 	/* Do the assignment */
 	*field = newval;
 
-	/* Free old value if it's not NULL and isn't referenced anymore */
+	/*
+	 * Free old value if it's not NULL and isn't referenced anymore.
+	 *
+	 * The value may have been allocated by the postmaster, before this
+	 * session existed.  Free only what this session allocated.
+	 */
 	if (oldval && !string_field_used(conf, oldval))
-		guc_free(oldval);
+		guc_free_if_current_context(oldval);
 }
 
 /*
@@ -744,11 +1479,11 @@ set_string_field(struct config_generic *conf, char **field, char *newval)
 static bool
 extra_field_used(struct config_generic *gconf, void *extra)
 {
-	if (extra == gconf->extra)
+	if (extra == GUC_EXTRA(gconf))
 		return true;
-	if (extra == gconf->reset_extra)
+	if (extra == GUC_RESET_EXTRA(gconf))
 		return true;
-	for (GucStack *stack = gconf->stack; stack; stack = stack->prev)
+	for (GucStack *stack = GUC_STACK(gconf); stack; stack = stack->prev)
 	{
 		if (extra == stack->prior.extra ||
 			extra == stack->masked.extra)
@@ -771,9 +1506,110 @@ set_extra_field(struct config_generic *gconf, void **field, void *newval)
 	/* Do the assignment */
 	*field = newval;
 
-	/* Free old value if it's not NULL and isn't referenced anymore */
+	/*
+	 * Free old value if it's not NULL and isn't referenced anymore.  As in
+	 * set_string_field(), the prior "extra" struct may be owned by the shared
+	 * process/early-fallback GUC context (a boot/reset extra computed before
+	 * any session existed), so a session must only reclaim what its own
+	 * GUCMemoryContext owns -- see the ownership note there.
+	 */
 	if (oldval && !extra_field_used(gconf, oldval))
-		guc_free(oldval);
+		guc_free_if_current_context(oldval);
+}
+
+static void
+clear_guc_stack(struct config_generic *gconf)
+{
+	GucStack   *stack;
+
+	while ((stack = GUC_STACK(gconf)) != NULL)
+	{
+		GUC_SET_STACK(gconf, stack->prev);
+
+		if (gconf->vartype == PGC_STRING)
+		{
+			set_string_field(gconf, &stack->prior.val.stringval, NULL);
+			set_string_field(gconf, &stack->masked.val.stringval, NULL);
+		}
+		set_extra_field(gconf, &stack->prior.extra, NULL);
+		set_extra_field(gconf, &stack->masked.extra, NULL);
+		guc_free(stack);
+	}
+}
+
+static void
+reset_guc_record_at_backend_exit(struct config_generic *gconf)
+{
+	void	   *extra = GUC_EXTRA(gconf);
+	void	   *reset_extra = GUC_RESET_EXTRA(gconf);
+
+	RemoveGUCFromLists(gconf);
+	clear_guc_stack(gconf);
+	clear_last_reported(gconf);
+	guc_free_if_current_context(GUC_SOURCEFILE(gconf));
+	GUC_SET_SOURCEFILE(gconf, NULL);
+
+	if (gconf->vartype == PGC_STRING)
+	{
+		/*
+		 * Free string values only if they belong to THIS session's GUC
+		 * context.  A PGC_POSTMASTER option's strings (e.g. config_file) were
+		 * allocated once by the postmaster into the process GUC context; a
+		 * session's exit reset must not free those (see
+		 * guc_free_if_current_context).  Clear the fields regardless so the
+		 * record is left in a clean state.  The !string_field_used guard mirrors
+		 * set_string_field(): a string shared by the variable and reset fields
+		 * must be freed once, not twice.
+		 */
+		if (GUCRecordVariableIsCurrentSessionOwned(gconf))
+		{
+			char	   *varval = *GUC_VARIABLE_STRING(gconf);
+
+			*GUC_VARIABLE_STRING(gconf) = NULL;
+			if (varval != NULL && !string_field_used(gconf, varval))
+				guc_free_if_current_context(varval);
+		}
+		{
+			char	   *resetval = GUC_RESET_STRING(gconf);
+
+			GUC_RESET_STRING(gconf) = NULL;
+			if (resetval != NULL && !string_field_used(gconf, resetval))
+				guc_free_if_current_context(resetval);
+		}
+	}
+
+	GUC_SET_EXTRA(gconf, NULL);
+	if (extra != NULL && !extra_field_used(gconf, extra))
+		guc_free_if_current_context(extra);
+
+	GUC_SET_RESET_EXTRA(gconf, NULL);
+	if (reset_extra != NULL && !extra_field_used(gconf, reset_extra))
+		guc_free_if_current_context(reset_extra);
+
+	GUC_STATUS(gconf) = 0;
+	GUC_SOURCE(gconf) = PGC_S_DEFAULT;
+	GUC_SCONTEXT(gconf) = PGC_INTERNAL;
+	GUC_SROLE(gconf) = BOOTSTRAP_SUPERUSERID;
+}
+
+void
+ResetGUCStateAtBackendExit(void)
+{
+	if (guc_variables == NULL)
+		return;
+
+	for (int i = 0; i < num_guc_variables; i++)
+		reset_guc_record_at_backend_exit(&guc_variables[i]);
+
+	if (guc_hashtab != NULL)
+	{
+		HASH_SEQ_STATUS status;
+		GUCHashEntry *hentry;
+
+		hash_seq_init(&status, guc_hashtab);
+		while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+			reset_guc_record_at_backend_exit(hentry->gucvar);
+	}
 }
 
 /*
@@ -789,22 +1625,22 @@ set_stack_value(struct config_generic *gconf, config_var_value *val)
 	switch (gconf->vartype)
 	{
 		case PGC_BOOL:
-			val->val.boolval = *gconf->_bool.variable;
+			val->val.boolval = *GUC_VARIABLE_BOOL(gconf);
 			break;
 		case PGC_INT:
-			val->val.intval = *gconf->_int.variable;
+			val->val.intval = *GUC_VARIABLE_INT(gconf);
 			break;
 		case PGC_REAL:
-			val->val.realval = *gconf->_real.variable;
+			val->val.realval = *GUC_VARIABLE_REAL(gconf);
 			break;
 		case PGC_STRING:
-			set_string_field(gconf, &(val->val.stringval), *gconf->_string.variable);
+			set_string_field(gconf, &(val->val.stringval), *GUC_VARIABLE_STRING(gconf));
 			break;
 		case PGC_ENUM:
-			val->val.enumval = *gconf->_enum.variable;
+			val->val.enumval = *GUC_VARIABLE_ENUM(gconf);
 			break;
 	}
-	set_extra_field(gconf, &(val->extra), gconf->extra);
+	set_extra_field(gconf, &(val->extra), GUC_EXTRA(gconf));
 }
 
 /*
@@ -845,14 +1681,19 @@ get_guc_variables(int *num_vars)
 	GUCHashEntry *hentry;
 	int			i;
 
-	*num_vars = hash_get_num_entries(guc_hashtab);
+	*num_vars = num_guc_variables + guc_custom_variable_count();
 	result = palloc_array(struct config_generic *, *num_vars);
 
-	/* Extract pointers from the hash table */
+	/* Extract pointers from the built-in array and custom hash table. */
 	i = 0;
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
-		result[i++] = hentry->gucvar;
+	for (int j = 0; j < num_guc_variables; j++)
+		result[i++] = &guc_variables[j];
+	if (guc_hashtab != NULL)
+	{
+		hash_seq_init(&status, guc_hashtab);
+		while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+			result[i++] = hentry->gucvar;
+	}
 	Assert(i == *num_vars);
 
 	/* Sort by name */
@@ -871,54 +1712,87 @@ get_guc_variables(int *num_vars)
 void
 build_guc_variables(void)
 {
-	int			size_vars;
 	int			num_vars = 0;
-	HASHCTL		hash_ctl;
-	GUCHashEntry *hentry;
-	bool		found;
 
 	/*
 	 * Create the memory context that will hold all GUC-related data.
+	 *
+	 * Peek the cell without the allocating accessor: reading GUCMemoryContext
+	 * (== *PgCurrentGUCMemoryContextRef()) here would, before any session is
+	 * installed, lazily create the early-fallback context and make this Assert
+	 * trip on the value the read itself produced.  See
+	 * PgCurrentGUCMemoryContextPeek().
 	 */
-	Assert(GUCMemoryContext == NULL);
-	GUCMemoryContext = AllocSetContextCreate(TopMemoryContext,
-											 "GUCMemoryContext",
-											 ALLOCSET_DEFAULT_SIZES);
+	Assert(PgCurrentGUCMemoryContextPeek() == NULL);
+	GUCMemoryContext =
+		PgRuntimeGetOwnedMemoryContextWithSizes(PgCurrentGUCMemoryContextRef(),
+												"GUCMemoryContext",
+												ALLOCSET_START_SMALL_SIZES);
 
 	/*
 	 * Count all the built-in variables.
 	 */
 	for (int i = 0; ConfigureNames[i].name; i++)
 		num_vars++;
+	ensure_builtin_guc_name_index();
+	num_guc_variables = num_vars;
+	guc_variables = ConfigureNames;
+	guc_variable_states = MemoryContextAllocZero(GUCMemoryContext,
+												 sizeof(config_generic_state) *
+												 (num_vars + 1));
+	InitializeGUCVariableStatePointers();
+
+	dlist_init(&guc_nondef_list);
+	slist_init(&guc_stack_list);
+	slist_init(&guc_report_list);
+}
+
+static void
+InitializeGUCVariableStatePointers(void)
+{
+	struct config_generic *variables;
+
+	Assert(guc_variables == ConfigureNames);
+	Assert(guc_variable_states != NULL);
 
 	/*
-	 * Create hash table with 20% slack
+	 * The generated binder writes through config_generic._type.variable
+	 * fields.  Keep that generated API as a compatibility bridge, but do it
+	 * against a short-lived copy and retain only the per-session live backing
+	 * addresses in config_generic_state.
 	 */
-	size_vars = num_vars + num_vars / 4;
+	variables = MemoryContextAlloc(TopMemoryContext,
+								   sizeof(struct config_generic) *
+								   (num_guc_variables + 1));
+	memcpy(variables, ConfigureNames,
+		   sizeof(struct config_generic) * (num_guc_variables + 1));
+	InitializeGUCVariablePointers(variables);
 
-	hash_ctl.keysize = sizeof(char *);
-	hash_ctl.entrysize = sizeof(GUCHashEntry);
-	hash_ctl.hash = guc_name_hash;
-	hash_ctl.match = guc_name_match;
-	hash_ctl.hcxt = GUCMemoryContext;
-	guc_hashtab = hash_create("GUC hash table",
-							  size_vars,
-							  &hash_ctl,
-							  HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
-
-	for (int i = 0; ConfigureNames[i].name; i++)
+	for (int i = 0; i < num_guc_variables; i++)
 	{
-		struct config_generic *gucvar = &ConfigureNames[i];
+		config_generic_state *state = &guc_variable_states[i];
 
-		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
-											  &gucvar->name,
-											  HASH_ENTER,
-											  &found);
-		Assert(!found);
-		hentry->gucvar = gucvar;
+		switch (guc_variables[i].vartype)
+		{
+			case PGC_BOOL:
+				state->variable.boolvar = variables[i]._bool.variable;
+				break;
+			case PGC_INT:
+				state->variable.intvar = variables[i]._int.variable;
+				break;
+			case PGC_REAL:
+				state->variable.realvar = variables[i]._real.variable;
+				break;
+			case PGC_STRING:
+				state->variable.stringvar = variables[i]._string.variable;
+				break;
+			case PGC_ENUM:
+				state->variable.enumvar = variables[i]._enum.variable;
+				break;
+		}
 	}
 
-	Assert(num_vars == hash_get_num_entries(guc_hashtab));
+	pfree(variables);
 }
 
 /*
@@ -928,10 +1802,12 @@ build_guc_variables(void)
 static bool
 add_guc_variable(struct config_generic *var, int elevel)
 {
+	HTAB	   *custom_hashtab;
 	GUCHashEntry *hentry;
 	bool		found;
 
-	hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+	custom_hashtab = ensure_guc_custom_hashtab(guc_custom_variable_count() + 1);
+	hentry = (GUCHashEntry *) hash_search(custom_hashtab,
 										  &var->name,
 										  HASH_ENTER_NULL,
 										  &found);
@@ -1058,17 +1934,30 @@ assignable_custom_variable_name(const char *name, bool skip_errors, int elevel)
 static struct config_generic *
 add_placeholder_variable(const char *name, int elevel)
 {
-	size_t		sz = sizeof(struct config_generic) + sizeof(char *);
 	struct config_generic *var;
+	config_generic_state *state;
 
-	var = (struct config_generic *) guc_malloc(elevel, sz);
+	var = (struct config_generic *) guc_malloc(elevel,
+											   sizeof(struct config_generic));
 	if (var == NULL)
 		return NULL;
-	memset(var, 0, sz);
+	memset(var, 0, sizeof(struct config_generic));
+
+	state = (config_generic_state *) guc_malloc(elevel,
+												sizeof(config_generic_state) +
+												sizeof(char *));
+	if (state == NULL)
+	{
+		guc_free(var);
+		return NULL;
+	}
+	memset(state, 0, sizeof(config_generic_state) + sizeof(char *));
+	var->state = state;
 
 	var->name = guc_strdup(elevel, name);
 	if (var->name == NULL)
 	{
+		guc_free(state);
 		guc_free(var);
 		return NULL;
 	}
@@ -1084,11 +1973,13 @@ add_placeholder_variable(const char *name, int elevel)
 	 * 'static' place to point to.  Note that the current value, as well as
 	 * the boot and reset values, start out NULL.
 	 */
-	var->_string.variable = (char **) (var + 1);
+	GUC_VARIABLE_STRING(var) = (char **) (state + 1);
+	state->variable.stringvar = GUC_VARIABLE_STRING(var);
 
 	if (!add_guc_variable(var, elevel))
 	{
 		guc_free(unconstify(char *, var->name));
+		guc_free(state);
 		guc_free(var);
 		return NULL;
 	}
@@ -1116,16 +2007,23 @@ find_option(const char *name, bool create_placeholders, bool skip_errors,
 			int elevel)
 {
 	GUCHashEntry *hentry;
+	struct config_generic *record;
 
 	Assert(name);
 
-	/* Look it up using the hash table. */
-	hentry = (GUCHashEntry *) hash_search(guc_hashtab,
-										  &name,
-										  HASH_FIND,
-										  NULL);
-	if (hentry)
-		return hentry->gucvar;
+	/* Look it up using the shared built-in index, then custom variables. */
+	record = find_builtin_option(name);
+	if (record != NULL)
+		return record;
+	if (guc_hashtab != NULL)
+	{
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &name,
+											  HASH_FIND,
+											  NULL);
+		if (hentry)
+			return hentry->gucvar;
+	}
 
 	/*
 	 * See if the name is an obsolete name for a variable.  We assume that the
@@ -1238,6 +2136,366 @@ guc_name_match(const void *key1, const void *key2, Size keysize)
 	return guc_name_compare(name1, name2);
 }
 
+/*
+ * Build the shared lookup table for immutable built-in GUC names.  The table
+ * points at ConfigureNames[] indexes rather than per-session records, so
+ * logical backend sessions can avoid rebuilding hundreds of identical hash
+ * entries.
+ */
+static void
+ensure_builtin_guc_name_index(void)
+{
+	int			num_vars = 0;
+	int			size_vars;
+	HASHCTL		hash_ctl;
+	HTAB	   *builtin_hashtab;
+	bool		found;
+
+	if (guc_builtin_hashtab != NULL)
+		return;
+
+	Assert(TopMemoryContext != NULL);
+
+	for (int i = 0; ConfigureNames[i].name; i++)
+		num_vars++;
+
+	size_vars = num_vars + num_vars / 4;
+
+	hash_ctl.keysize = sizeof(char *);
+	hash_ctl.entrysize = sizeof(GUCBuiltinHashEntry);
+	hash_ctl.hash = guc_name_hash;
+	hash_ctl.match = guc_name_match;
+	hash_ctl.hcxt = TopMemoryContext;
+	builtin_hashtab = hash_create("GUC builtin lookup table",
+								  size_vars,
+								  &hash_ctl,
+								  HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+
+	for (int i = 0; i < num_vars; i++)
+	{
+		const char *name = ConfigureNames[i].name;
+		GUCBuiltinHashEntry *hentry;
+
+		hentry = (GUCBuiltinHashEntry *) hash_search(builtin_hashtab,
+													 &name,
+													 HASH_ENTER,
+													 &found);
+		Assert(!found);
+		hentry->index = i;
+	}
+
+	guc_builtin_hashtab = builtin_hashtab;
+}
+
+static struct config_generic *
+find_builtin_option(const char *name)
+{
+	GUCBuiltinHashEntry *hentry;
+
+	if (guc_variables == NULL)
+		return NULL;
+
+	ensure_builtin_guc_name_index();
+	hentry = (GUCBuiltinHashEntry *) hash_search(guc_builtin_hashtab,
+												 &name,
+												 HASH_FIND,
+												 NULL);
+	if (hentry == NULL)
+		return NULL;
+
+	Assert(hentry->index >= 0);
+	Assert(hentry->index < num_guc_variables);
+	return &guc_variables[hentry->index];
+}
+
+static int
+guc_custom_variable_count(void)
+{
+	if (guc_hashtab == NULL)
+		return 0;
+
+	return hash_get_num_entries(guc_hashtab);
+}
+
+/*
+ * Shared registry of custom GUC descriptors registered by
+ * shared_preload_libraries.  Snapshotted once in the postmaster at the end of
+ * process_shared_preload_libraries() (SnapshotPreloadCustomGUCs), then seeded
+ * into each threaded session's per-session guc_hashtab (SeedPreloadCustomGUCs)
+ * -- because a threaded session rebuilds guc_variables from ConfigureNames[]
+ * only and does not re-run the preload modules' _PG_init.  Immutable after the
+ * postmaster populates it single-threaded, before any carrier exists (trivial
+ * happens-before for the reader carriers).
+ */
+static struct config_generic **preload_custom_gucs = NULL;
+static int num_preload_custom_gucs = 0;
+static List *preload_reserved_prefixes = NIL;
+
+/*
+ * Does a string GUC's variable live in process-global storage that the
+ * postmaster's own GUC state maintains?  That holds for a built-in GUC whose
+ * variable has not been moved into the session, and for a custom GUC of a
+ * shared_preload_libraries module without a session accessor, whose
+ * SeedPreloadCustomGUCs() copy shares the postmaster's variable.
+ *
+ * Any other custom GUC, a placeholder included, was defined in this backend,
+ * whose definition already stored a boot value allocated in this session's
+ * GUC context.  NB: a module that is not preloaded may still back such a GUC
+ * with storage every session shares (a static, or runtime extension state);
+ * define_custom_variable() does not yet give those strings a lifetime beyond
+ * the defining session.
+ */
+static bool
+GUCStringVariableIsProcessGlobal(const struct config_generic *record)
+{
+	char	  **variable = GUC_VARIABLE_STRING(record);
+
+	if (PgCurrentOrEarlySessionOwnsPointer(variable))
+		return false;
+	if (GUCRecordIsCurrentSessionBuiltin(record))
+		return true;
+
+	for (int i = 0; i < num_preload_custom_gucs; i++)
+	{
+		const struct config_generic *tmpl = preload_custom_gucs[i];
+
+		if (tmpl->vartype == PGC_STRING && GUC_VARIABLE_STRING(tmpl) == variable)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Like GUCStringVariableIsProcessGlobal(), but for a GUC of any type: does
+ * its variable live in storage every session in the process shares?
+ */
+static bool
+GUCVariableIsProcessGlobal(struct config_generic *record)
+{
+	const void *variable = GUCOptionVariablePointer(record);
+
+	if (PgCurrentOrEarlySessionOwnsPointer(variable))
+		return false;
+	if (GUCRecordIsCurrentSessionBuiltin(record))
+		return true;
+
+	for (int i = 0; i < num_preload_custom_gucs; i++)
+	{
+		struct config_generic *tmpl = preload_custom_gucs[i];
+
+		if (tmpl->vartype == record->vartype &&
+			GUCOptionVariablePointer(tmpl) == variable)
+			return true;
+	}
+
+	return false;
+}
+
+/* Copy both list storage and strings; neither may borrow a session's lifetime. */
+static List *
+CopyGUCPrefixes(List *prefixes, MemoryContext context)
+{
+	List	   *result = NIL;
+	ListCell   *lc;
+	MemoryContext oldcontext;
+
+	oldcontext = MemoryContextSwitchTo(context);
+	foreach(lc, prefixes)
+		result = lappend(result, pstrdup(lfirst(lc)));
+	MemoryContextSwitchTo(oldcontext);
+
+	return result;
+}
+
+/*
+ * SnapshotPreloadCustomGUCs --- capture startup custom descriptors and prefixes.
+ *
+ * Called once, in the postmaster, at the end of process_shared_preload_libraries.
+ * Each captured descriptor already carries its session_accessor (attached by
+ * RegisterCustomGUCSessionAccessor*), so nothing extra is needed here.
+ *
+ * Fail-closed: a session-scoped (PGC_USERSET/PGC_SUSET) custom GUC with no
+ * session accessor cannot be made per-session-safe (its value cell is a single
+ * process-global word shared across all sessions), so refuse startup with a
+ * clear message.  Runtime-scoped customs (PGC_POSTMASTER/PGC_SIGHUP) are
+ * process-wide by nature and need no accessor.
+ */
+void
+SnapshotPreloadCustomGUCs(void)
+{
+	HASH_SEQ_STATUS status;
+	GUCHashEntry *hentry;
+	int			n = 0;
+	int			idx;
+
+	if (!IsPostmasterEnvironment || IsUnderPostmaster)
+		return;
+
+	/*
+	 * Publish once, before carriers start.  Exec children also run shared
+	 * preload, but reconstruct only their own effective list.  Capture prefixes
+	 * even when a preload module defines no custom GUCs.
+	 */
+	Assert(preload_reserved_prefixes == NIL);
+	preload_reserved_prefixes =
+		CopyGUCPrefixes(reserved_class_prefix,
+					   PgCurrentRuntimeExtensionModuleMemoryContext());
+
+	if (guc_hashtab == NULL)
+		return;
+
+	/* Count non-placeholder custom GUCs. */
+	hash_seq_init(&status, guc_hashtab);
+	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	{
+		struct config_generic *gconf = hentry->gucvar;
+
+		if (gconf->flags & GUC_CUSTOM_PLACEHOLDER)
+			continue;
+		if (gconf->group != CUSTOM_OPTIONS)
+			continue;
+		n++;
+	}
+
+	if (n == 0)
+		return;
+
+	preload_custom_gucs = (struct config_generic **)
+		MemoryContextAlloc(TopMemoryContext,
+						   sizeof(struct config_generic *) * n);
+	idx = 0;
+	hash_seq_init(&status, guc_hashtab);
+	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	{
+		struct config_generic *gconf = hentry->gucvar;
+
+		if (gconf->flags & GUC_CUSTOM_PLACEHOLDER)
+			continue;
+		if (gconf->group != CUSTOM_OPTIONS)
+			continue;
+
+		Assert(idx < n);
+		preload_custom_gucs[idx++] = gconf;
+	}
+	num_preload_custom_gucs = idx;
+}
+
+/*
+ * SeedPreloadCustomGUCs --- populate a threaded session's guc_hashtab with the
+ * preload custom GUCs, rebinding each session-scoped one's live value pointer at
+ * this session's own cell via the registered accessor (the identical mechanism
+ * as the built-in RebindSessionGUCVariablePointer).  Called from
+ * InitializeThreadedSessionGUCOptions after the built-in rebind pass.
+ */
+static void
+SeedPreloadCustomGUCs(void)
+{
+	for (int i = 0; i < num_preload_custom_gucs; i++)
+	{
+		struct config_generic *tmpl = preload_custom_gucs[i];
+		struct config_generic *var;
+		config_generic_state *state;
+
+		/* Already present this session (e.g. re-entry)?  Skip. */
+		if (find_option(tmpl->name, false, true, DEBUG5) != NULL)
+			continue;
+
+		/* Fresh per-session descriptor + state in this session's GUCMemoryContext. */
+		var = (struct config_generic *) guc_malloc(ERROR, sizeof(*var));
+		*var = *tmpl;			/* immutable body incl. hooks, boot_val, enum
+								 * table, session_accessor */
+		state = (config_generic_state *) guc_malloc(ERROR, sizeof(*state));
+		memset(state, 0, sizeof(*state));
+		var->state = state;
+
+		/*
+		 * Re-derive the live value pointer for this session.
+		 *
+		 * The fresh state above zeroed state->variable, discarding the frozen
+		 * postmaster pointer that rode in tmpl->state->variable.  Two cases:
+		 *
+		 *  - has_session_accessor (session-scoped custom): rebind to THIS
+		 *    session's cell via the extension accessor -- the missing half the
+		 *    adversarial review identified, the identical mechanism as the
+		 *    built-in RebindSessionGUCVariablePointer.
+		 *
+		 *  - no accessor (runtime-scoped custom, e.g. pg_stat_statements.max/
+		 *    .save): carry the frozen process-wide pointer forward from the
+		 *    template.  Its value IS process-wide and correct; NOT bridging it
+		 *    would leave state->variable NULL and crash any read of the cell
+		 *    (SHOW / pg_settings) -- a whole-process fail-stop under mt=on
+		 *    (review finding F1).
+		 */
+		if (var->has_session_accessor)
+		{
+			switch (var->vartype)
+			{
+				case PGC_BOOL:
+					GUC_VARIABLE_BOOL(var) = var->session_accessor.bool_ref();
+					break;
+				case PGC_INT:
+					GUC_VARIABLE_INT(var) = var->session_accessor.int_ref();
+					break;
+				case PGC_REAL:
+					GUC_VARIABLE_REAL(var) = var->session_accessor.real_ref();
+					break;
+				case PGC_STRING:
+					GUC_VARIABLE_STRING(var) = var->session_accessor.string_ref();
+					break;
+				case PGC_ENUM:
+					GUC_VARIABLE_ENUM(var) = var->session_accessor.enum_ref();
+					break;
+			}
+
+			/*
+			 * Boot the rebound session cell fully -- write boot_val and fire the
+			 * assign_hook -- matching built-in rebound-GUC semantics.  We cannot
+			 * rely on the ownership guard here: the extension cell is a
+			 * PgSessionEnsureExtensionPrivateState heap block OUTSIDE the
+			 * PgSession struct, so PgCurrentOrEarlySessionOwnsPointer() returns
+			 * false for it; the reset-metadata-only arm would never initialize
+			 * the cell or call the hook (review finding F3).
+			 */
+			InitializeOneGUCOption(var);
+		}
+		else
+		{
+			/* Carry the frozen process-wide pointer forward (F1). */
+			var->state->variable = tmpl->state->variable;
+
+			/*
+			 * Not session-owned (it is the shared runtime cell); only re-init
+			 * reset metadata so we never clobber the process-wide value.
+			 */
+			InitializeOneGUCOptionResetMetadata(var);
+		}
+
+		add_guc_variable(var, ERROR);
+	}
+}
+
+static HTAB *
+ensure_guc_custom_hashtab(int nelem)
+{
+	HASHCTL		hash_ctl;
+
+	if (guc_hashtab != NULL)
+		return guc_hashtab;
+
+	hash_ctl.keysize = sizeof(char *);
+	hash_ctl.entrysize = sizeof(GUCHashEntry);
+	hash_ctl.hash = guc_name_hash;
+	hash_ctl.match = guc_name_match;
+	hash_ctl.hcxt = GUCMemoryContext;
+	guc_hashtab = hash_create("custom GUC hash table",
+							  Max(nelem, 8),
+							  &hash_ctl,
+							  HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+
+	return guc_hashtab;
+}
+
 
 /*
  * Convert a GUC name to the form that should be used in pg_parameter_acl.
@@ -1320,11 +2578,12 @@ check_GUC_init(const struct config_generic *gconf)
 		case PGC_BOOL:
 			{
 				const struct config_bool *conf = &gconf->_bool;
+				bool	   *variable = GUC_VARIABLE_BOOL(gconf);
 
-				if (*conf->variable && !conf->boot_val)
+				if (*variable && !conf->boot_val)
 				{
 					elog(LOG, "GUC (PGC_BOOL) %s, boot_val=%d, C-var=%d",
-						 gconf->name, conf->boot_val, *conf->variable);
+						 gconf->name, conf->boot_val, *variable);
 					return false;
 				}
 				break;
@@ -1332,11 +2591,12 @@ check_GUC_init(const struct config_generic *gconf)
 		case PGC_INT:
 			{
 				const struct config_int *conf = &gconf->_int;
+				int		   *variable = GUC_VARIABLE_INT(gconf);
 
-				if (*conf->variable != 0 && *conf->variable != conf->boot_val)
+				if (*variable != 0 && *variable != conf->boot_val)
 				{
 					elog(LOG, "GUC (PGC_INT) %s, boot_val=%d, C-var=%d",
-						 gconf->name, conf->boot_val, *conf->variable);
+						 gconf->name, conf->boot_val, *variable);
 					return false;
 				}
 				break;
@@ -1344,11 +2604,12 @@ check_GUC_init(const struct config_generic *gconf)
 		case PGC_REAL:
 			{
 				const struct config_real *conf = &gconf->_real;
+				double	   *variable = GUC_VARIABLE_REAL(gconf);
 
-				if (*conf->variable != 0.0 && *conf->variable != conf->boot_val)
+				if (*variable != 0.0 && *variable != conf->boot_val)
 				{
 					elog(LOG, "GUC (PGC_REAL) %s, boot_val=%g, C-var=%g",
-						 gconf->name, conf->boot_val, *conf->variable);
+						 gconf->name, conf->boot_val, *variable);
 					return false;
 				}
 				break;
@@ -1356,13 +2617,14 @@ check_GUC_init(const struct config_generic *gconf)
 		case PGC_STRING:
 			{
 				const struct config_string *conf = &gconf->_string;
+				char	  **variable = GUC_VARIABLE_STRING(gconf);
 
-				if (*conf->variable != NULL &&
+				if (*variable != NULL &&
 					(conf->boot_val == NULL ||
-					 strcmp(*conf->variable, conf->boot_val) != 0))
+					 strcmp(*variable, conf->boot_val) != 0))
 				{
 					elog(LOG, "GUC (PGC_STRING) %s, boot_val=%s, C-var=%s",
-						 gconf->name, conf->boot_val ? conf->boot_val : "<null>", *conf->variable);
+						 gconf->name, conf->boot_val ? conf->boot_val : "<null>", *variable);
 					return false;
 				}
 				break;
@@ -1370,11 +2632,12 @@ check_GUC_init(const struct config_generic *gconf)
 		case PGC_ENUM:
 			{
 				const struct config_enum *conf = &gconf->_enum;
+				int		   *variable = GUC_VARIABLE_ENUM(gconf);
 
-				if (*conf->variable != conf->boot_val)
+				if (*variable != conf->boot_val)
 				{
 					elog(LOG, "GUC (PGC_ENUM) %s, boot_val=%d, C-var=%d",
-						 gconf->name, conf->boot_val, *conf->variable);
+						 gconf->name, conf->boot_val, *variable);
 					return false;
 				}
 				break;
@@ -1408,9 +2671,6 @@ check_GUC_init(const struct config_generic *gconf)
 void
 InitializeGUCOptions(void)
 {
-	HASH_SEQ_STATUS status;
-	GUCHashEntry *hentry;
-
 	/*
 	 * Before log_line_prefix could possibly receive a nonempty setting, make
 	 * sure that timezone processing is minimally alive (see elog.c).
@@ -1426,13 +2686,12 @@ InitializeGUCOptions(void)
 	 * Load all variables with their compiled-in defaults, and initialize
 	 * status fields as needed.
 	 */
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	for (int i = 0; i < num_guc_variables; i++)
 	{
 		/* Check mapping between initial and default value */
-		Assert(check_GUC_init(hentry->gucvar));
+		Assert(check_GUC_init(&guc_variables[i]));
 
-		InitializeOneGUCOption(hentry->gucvar);
+		InitializeOneGUCOption(&guc_variables[i]);
 	}
 
 	reporting_enabled = false;
@@ -1453,6 +2712,222 @@ InitializeGUCOptions(void)
 	 * environment variables.  Process those settings.
 	 */
 	InitializeGUCOptionsFromEnvironment();
+}
+
+/*
+ * Initialize the early session GUC state needed by threaded backend startup.
+ *
+ * Process backends run InitializeGUCOptions() before shared-memory and catalog
+ * initialization, then replay the postmaster's non-default configuration.
+ * Threaded backend carriers share the postmaster address space, so they must
+ * not reset every GUC variable to its boot default against process-global
+ * storage while bootstrapping a session.  Build this carrier's GUC table,
+ * rebind records whose backing variables now live in PgSession/PgExecution
+ * state, and initialize exactly those rebound records.  That keeps the
+ * per-session direct-variable state internally consistent without reapplying
+ * boot defaults to the postmaster's shared process-global variables.
+ */
+void
+InitializeThreadedSessionGUCOptions(void)
+{
+	bool		locked;
+
+	/*
+	 * Thread entry initializes GUC state before runtime installation so early
+	 * fallback state can be adopted into PgSession.  InitPostgres() can reach
+	 * this path again for normal client backends.
+	 */
+	if (guc_variables != NULL)
+		return;
+
+	locked = ThreadedGUCLock();
+	PG_TRY();
+	{
+		if (guc_variables != NULL)
+			goto done;
+
+		build_guc_variables();
+
+		RebindSessionGUCVariablePointers();
+		InitializeThreadedSessionReboundGUCOptions();
+
+		SeedPreloadCustomGUCs();
+
+		/* Install descriptors before reserving names or replaying settings. */
+		Assert(reserved_class_prefix == NIL);
+		reserved_class_prefix =
+			CopyGUCPrefixes(preload_reserved_prefixes, GUCMemoryContext);
+
+		InitializeThreadedSessionCompatibilityGUCOptions();
+done:
+		;
+	}
+	PG_FINALLY();
+	{
+		ThreadedGUCUnlock(locked);
+	}
+	PG_END_TRY();
+}
+
+void
+InitializeThreadedSessionRequiredGUCOptions(void)
+{
+	static const char *const compatibility_options[] = {
+		"client_encoding",
+	};
+	bool		locked;
+
+	if (guc_variables == NULL)
+		return;
+
+	locked = ThreadedGUCLock();
+	PG_TRY();
+	{
+	/*
+	 * RebindSessionGUCVariablePointers() can be called before the final
+	 * PgSession is installed, so the pointer-change pass used during early GUC
+	 * setup can miss string GUCs that already point at fallback session
+	 * accessors.  After PgSetCurrentSession(), initialize any built-in string
+	 * GUC whose backing pointer now lives inside the current PgSession and
+	 * still lacks string storage.  That avoids writing boot defaults into
+	 * process/runtime globals while keeping future PgSession-owned string GUCs
+	 * out of a hand-maintained required list.
+	 */
+	for (int i = 0; i < num_guc_variables; i++)
+	{
+		struct config_generic *gconf = &guc_variables[i];
+
+		if (gconf->vartype != PGC_STRING)
+			continue;
+		if (!PgCurrentSessionOwnsPointer(GUC_VARIABLE_STRING(gconf)))
+			continue;
+		if (*GUC_VARIABLE_STRING(gconf) == NULL)
+			InitializeOneGUCOption(gconf);
+	}
+
+	/*
+	 * client_encoding exposes a string GUC, but its authoritative state is the
+	 * session encoding object rather than a direct char * field in PgSession.
+	 * Keep this narrow compatibility exception until encoding GUC storage is
+	 * represented as an ordinary session-owned string pointer.
+	 */
+	for (int i = 0; i < lengthof(compatibility_options); i++)
+	{
+		struct config_generic *gconf;
+
+		gconf = find_option(compatibility_options[i], false, false, PANIC);
+		Assert(gconf->vartype == PGC_STRING);
+		if (*GUC_VARIABLE_STRING(gconf) == NULL)
+			InitializeOneGUCOption(gconf);
+	}
+	}
+	PG_FINALLY();
+	{
+		ThreadedGUCUnlock(locked);
+	}
+	PG_END_TRY();
+}
+
+static const void *
+GUCOptionVariablePointer(struct config_generic *gconf)
+{
+	switch (gconf->vartype)
+	{
+		case PGC_BOOL:
+			return GUC_VARIABLE_BOOL(gconf);
+		case PGC_INT:
+			return GUC_VARIABLE_INT(gconf);
+		case PGC_REAL:
+			return GUC_VARIABLE_REAL(gconf);
+		case PGC_STRING:
+			return GUC_VARIABLE_STRING(gconf);
+		case PGC_ENUM:
+			return GUC_VARIABLE_ENUM(gconf);
+	}
+
+	pg_unreachable();
+}
+
+static void
+InitializeThreadedSessionReboundGUCOptions(void)
+{
+	for (int i = 0; i < num_guc_variables; i++)
+	{
+		struct config_generic *gconf = &guc_variables[i];
+		const void *variable = GUCOptionVariablePointer(gconf);
+
+		if (!PgCurrentOrEarlySessionOwnsPointer(variable))
+		{
+			InitializeOneGUCOptionResetMetadata(gconf);
+			continue;
+		}
+
+		InitializeOneGUCOption(gconf);
+	}
+}
+
+static void
+InitializeThreadedSessionCompatibilityGUCOptions(void)
+{
+	static const char *const compatibility_options[] = {
+		"session_authorization",
+		"server_encoding",
+		"client_encoding",
+	};
+
+	for (int i = 0; i < lengthof(compatibility_options); i++)
+	{
+		struct config_generic *gconf;
+
+		gconf = find_option(compatibility_options[i], false, false, PANIC);
+		InitializeOneGUCOption(gconf);
+	}
+}
+
+/*
+ * Refresh direct GUC variable pointers that now live behind the current
+ * PgSession.  build_guc_variables() copies static GUC metadata and stores raw
+ * C-variable addresses, so a later logical session switch must update any
+ * records whose backing storage moved from TLS globals into PgSession.  The
+ * built-in rebind registry is generated from threaded_accessor entries in
+ * guc_parameters.dat, keeping ownership next to each GUC definition.
+ */
+static void
+RebindSessionGUCVariablePointer(const ThreadedSessionGUCRebind *rebind)
+{
+	struct config_generic *gconf;
+
+	gconf = find_option(rebind->name, false, false, PANIC);
+	Assert(gconf->vartype == rebind->vartype);
+
+	switch (rebind->vartype)
+	{
+		case PGC_BOOL:
+			GUC_VARIABLE_BOOL(gconf) = rebind->accessor.bool_ref();
+			break;
+		case PGC_INT:
+			GUC_VARIABLE_INT(gconf) = rebind->accessor.int_ref();
+			break;
+		case PGC_REAL:
+			GUC_VARIABLE_REAL(gconf) = rebind->accessor.real_ref();
+			break;
+		case PGC_STRING:
+			GUC_VARIABLE_STRING(gconf) = rebind->accessor.string_ref();
+			break;
+		case PGC_ENUM:
+			GUC_VARIABLE_ENUM(gconf) = rebind->accessor.enum_ref();
+			break;
+	}
+}
+
+void
+RebindSessionGUCVariablePointers(void)
+{
+	if (guc_variables == NULL)
+		return;
+
+	for (int i = 0; i < NumThreadedSessionGUCRebinds; i++)
+		RebindSessionGUCVariablePointer(&ThreadedSessionGUCRebinds[i]);
 }
 
 /*
@@ -1524,18 +2999,13 @@ InitializeOneGUCOption(struct config_generic *gconf)
 {
 	void	   *extra = NULL;
 
-	gconf->status = 0;
-	gconf->source = PGC_S_DEFAULT;
-	gconf->reset_source = PGC_S_DEFAULT;
-	gconf->scontext = PGC_INTERNAL;
-	gconf->reset_scontext = PGC_INTERNAL;
-	gconf->srole = BOOTSTRAP_SUPERUSERID;
-	gconf->reset_srole = BOOTSTRAP_SUPERUSERID;
-	gconf->stack = NULL;
-	gconf->extra = NULL;
-	gconf->last_reported = NULL;
-	gconf->sourcefile = NULL;
-	gconf->sourceline = 0;
+	GUC_STATUS(gconf) = 0;
+	GUC_SOURCE(gconf) = PGC_S_DEFAULT;
+	GUC_SCONTEXT(gconf) = PGC_INTERNAL;
+	GUC_SROLE(gconf) = BOOTSTRAP_SUPERUSERID;
+	GUC_SET_STACK(gconf, NULL);
+	GUC_SET_EXTRA(gconf, NULL);
+	GUCRecordResetColdFields(gconf);
 
 	switch (gconf->vartype)
 	{
@@ -1550,7 +3020,7 @@ InitializeOneGUCOption(struct config_generic *gconf)
 						 gconf->name, (int) newval);
 				if (conf->assign_hook)
 					conf->assign_hook(newval, extra);
-				*conf->variable = conf->reset_val = newval;
+				*GUC_VARIABLE_BOOL(gconf) = GUC_RESET_BOOL(gconf) = newval;
 				break;
 			}
 		case PGC_INT:
@@ -1566,7 +3036,7 @@ InitializeOneGUCOption(struct config_generic *gconf)
 						 gconf->name, newval);
 				if (conf->assign_hook)
 					conf->assign_hook(newval, extra);
-				*conf->variable = conf->reset_val = newval;
+				*GUC_VARIABLE_INT(gconf) = GUC_RESET_INT(gconf) = newval;
 				break;
 			}
 		case PGC_REAL:
@@ -1582,7 +3052,7 @@ InitializeOneGUCOption(struct config_generic *gconf)
 						 gconf->name, newval);
 				if (conf->assign_hook)
 					conf->assign_hook(newval, extra);
-				*conf->variable = conf->reset_val = newval;
+				*GUC_VARIABLE_REAL(gconf) = GUC_RESET_REAL(gconf) = newval;
 				break;
 			}
 		case PGC_STRING:
@@ -1600,9 +3070,10 @@ InitializeOneGUCOption(struct config_generic *gconf)
 											PGC_S_DEFAULT, LOG))
 					elog(FATAL, "failed to initialize %s to \"%s\"",
 						 gconf->name, newval ? newval : "");
+				newval = canonicalize_default_string_value(gconf, newval);
 				if (conf->assign_hook)
 					conf->assign_hook(newval, extra);
-				*conf->variable = conf->reset_val = newval;
+				*GUC_VARIABLE_STRING(gconf) = GUC_RESET_STRING(gconf) = newval;
 				break;
 			}
 		case PGC_ENUM:
@@ -1616,12 +3087,117 @@ InitializeOneGUCOption(struct config_generic *gconf)
 						 gconf->name, newval);
 				if (conf->assign_hook)
 					conf->assign_hook(newval, extra);
-				*conf->variable = conf->reset_val = newval;
+				*GUC_VARIABLE_ENUM(gconf) = GUC_RESET_ENUM(gconf) = newval;
 				break;
 			}
 	}
 
-	gconf->extra = gconf->reset_extra = extra;
+	GUC_SET_EXTRA(gconf, extra);
+	GUC_SET_RESET_EXTRA(gconf, extra);
+}
+
+/*
+ * Initialize reset/default metadata for a GUC record without writing the live
+ * backing variable.  Threaded backend sessions build a private GUC registry in
+ * a process that already has postmaster/runtime GUC variables.  Records whose
+ * variables are not session-owned still need valid reset values for RESET and
+ * pg_settings, but initializing them with InitializeOneGUCOption() would
+ * overwrite shared process/runtime state.
+ */
+static void
+InitializeOneGUCOptionResetMetadata(struct config_generic *gconf)
+{
+	void	   *extra = NULL;
+
+	GUC_STATUS(gconf) = 0;
+	GUC_SOURCE(gconf) = PGC_S_DEFAULT;
+	GUC_SCONTEXT(gconf) = PGC_INTERNAL;
+	GUC_SROLE(gconf) = BOOTSTRAP_SUPERUSERID;
+	GUC_SET_STACK(gconf, NULL);
+	GUC_SET_EXTRA(gconf, NULL);
+	GUCRecordResetColdFields(gconf);
+
+	switch (gconf->vartype)
+	{
+		case PGC_BOOL:
+			{
+				struct config_bool *conf = &gconf->_bool;
+				bool		newval = conf->boot_val;
+
+				if (!call_bool_check_hook(gconf, &newval, &extra,
+										  PGC_S_DEFAULT, LOG))
+					elog(FATAL, "failed to initialize %s reset value to %d",
+						 gconf->name, (int) newval);
+				GUC_RESET_BOOL(gconf) = newval;
+				break;
+			}
+		case PGC_INT:
+			{
+				struct config_int *conf = &gconf->_int;
+				int			newval = conf->boot_val;
+
+				Assert(newval >= conf->min);
+				Assert(newval <= conf->max);
+				if (!call_int_check_hook(gconf, &newval, &extra,
+										 PGC_S_DEFAULT, LOG))
+					elog(FATAL, "failed to initialize %s reset value to %d",
+						 gconf->name, newval);
+				GUC_RESET_INT(gconf) = newval;
+				break;
+			}
+		case PGC_REAL:
+			{
+				struct config_real *conf = &gconf->_real;
+				double		newval = conf->boot_val;
+
+				Assert(newval >= conf->min);
+				Assert(newval <= conf->max);
+				if (!call_real_check_hook(gconf, &newval, &extra,
+										  PGC_S_DEFAULT, LOG))
+					elog(FATAL, "failed to initialize %s reset value to %g",
+						 gconf->name, newval);
+				GUC_RESET_REAL(gconf) = newval;
+				break;
+			}
+		case PGC_STRING:
+			{
+				struct config_string *conf = &gconf->_string;
+				char	   *newval;
+
+				if (!PgCurrentOrEarlySessionOwnsPointer(GUC_VARIABLE_STRING(gconf)))
+				{
+					GUC_RESET_STRING(gconf) = *GUC_VARIABLE_STRING(gconf);
+					break;
+				}
+
+				if (conf->boot_val != NULL)
+					newval = guc_strdup(FATAL, conf->boot_val);
+				else
+					newval = NULL;
+
+				if (!call_string_check_hook(gconf, &newval, &extra,
+											PGC_S_DEFAULT, LOG))
+					elog(FATAL, "failed to initialize %s reset value to \"%s\"",
+						 gconf->name, newval ? newval : "");
+				newval = canonicalize_default_string_value(gconf, newval);
+				GUC_RESET_STRING(gconf) = newval;
+				break;
+			}
+		case PGC_ENUM:
+			{
+				struct config_enum *conf = &gconf->_enum;
+				int			newval = conf->boot_val;
+
+				if (!call_enum_check_hook(gconf, &newval, &extra,
+										  PGC_S_DEFAULT, LOG))
+					elog(FATAL, "failed to initialize %s reset value to %d",
+						 gconf->name, newval);
+				GUC_RESET_ENUM(gconf) = newval;
+				break;
+			}
+	}
+
+	GUC_SET_RESET_EXTRA(gconf, extra);
 }
 
 /*
@@ -1633,12 +3209,12 @@ InitializeOneGUCOption(struct config_generic *gconf)
 static void
 RemoveGUCFromLists(struct config_generic *gconf)
 {
-	if (gconf->source != PGC_S_DEFAULT)
-		dlist_delete(&gconf->nondef_link);
-	if (gconf->stack != NULL)
-		slist_delete(&guc_stack_list, &gconf->stack_link);
-	if (gconf->status & GUC_NEEDS_REPORT)
-		slist_delete(&guc_report_list, &gconf->report_link);
+	if (GUC_SOURCE(gconf) != PGC_S_DEFAULT)
+		dlist_delete(GUC_NONDEF_LINK(gconf));
+	if (GUC_STACK(gconf) != NULL)
+		slist_delete(&guc_stack_list, GUC_STACK_LINK(gconf));
+	if (GUC_STATUS(gconf) & GUC_NEEDS_REPORT)
+		slist_delete(&guc_report_list, GUC_REPORT_LINK(gconf));
 }
 
 
@@ -1742,8 +3318,8 @@ SelectConfigFiles(const char *userDoption, const char *progname)
 	 */
 	data_directory_rec =
 		find_option("data_directory", false, false, PANIC);
-	if (*data_directory_rec->_string.variable)
-		SetDataDir(*data_directory_rec->_string.variable);
+	if (*GUC_VARIABLE_STRING(data_directory_rec))
+		SetDataDir(*GUC_VARIABLE_STRING(data_directory_rec));
 	else if (configdir)
 		SetDataDir(configdir);
 	else
@@ -1915,8 +3491,9 @@ ResetAllOptions(void)
 	/* We need only consider GUCs not already at PGC_S_DEFAULT */
 	dlist_foreach_modify(iter, &guc_nondef_list)
 	{
-		struct config_generic *gconf = dlist_container(struct config_generic,
-													   nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 
 		/* Don't reset non-SET-able values */
 		if (gconf->context != PGC_SUSET &&
@@ -1926,7 +3503,7 @@ ResetAllOptions(void)
 		if (gconf->flags & GUC_NO_RESET_ALL)
 			continue;
 		/* No need to reset if wasn't SET */
-		if (gconf->source <= PGC_S_OVERRIDE)
+		if (GUC_SOURCE(gconf) <= PGC_S_OVERRIDE)
 			continue;
 
 		/* Save old value to support transaction abort */
@@ -1939,11 +3516,11 @@ ResetAllOptions(void)
 					struct config_bool *conf = &gconf->_bool;
 
 					if (conf->assign_hook)
-						conf->assign_hook(conf->reset_val,
-										  gconf->reset_extra);
-					*conf->variable = conf->reset_val;
-					set_extra_field(gconf, &gconf->extra,
-									gconf->reset_extra);
+						conf->assign_hook(GUC_RESET_BOOL(gconf),
+										  GUC_RESET_EXTRA(gconf));
+					*GUC_VARIABLE_BOOL(gconf) = GUC_RESET_BOOL(gconf);
+					set_extra_field(gconf, GUC_EXTRA_REF(gconf),
+									GUC_RESET_EXTRA(gconf));
 					break;
 				}
 			case PGC_INT:
@@ -1951,11 +3528,11 @@ ResetAllOptions(void)
 					struct config_int *conf = &gconf->_int;
 
 					if (conf->assign_hook)
-						conf->assign_hook(conf->reset_val,
-										  gconf->reset_extra);
-					*conf->variable = conf->reset_val;
-					set_extra_field(gconf, &gconf->extra,
-									gconf->reset_extra);
+						conf->assign_hook(GUC_RESET_INT(gconf),
+										  GUC_RESET_EXTRA(gconf));
+					*GUC_VARIABLE_INT(gconf) = GUC_RESET_INT(gconf);
+					set_extra_field(gconf, GUC_EXTRA_REF(gconf),
+									GUC_RESET_EXTRA(gconf));
 					break;
 				}
 			case PGC_REAL:
@@ -1963,11 +3540,11 @@ ResetAllOptions(void)
 					struct config_real *conf = &gconf->_real;
 
 					if (conf->assign_hook)
-						conf->assign_hook(conf->reset_val,
-										  gconf->reset_extra);
-					*conf->variable = conf->reset_val;
-					set_extra_field(gconf, &gconf->extra,
-									gconf->reset_extra);
+						conf->assign_hook(GUC_RESET_REAL(gconf),
+										  GUC_RESET_EXTRA(gconf));
+					*GUC_VARIABLE_REAL(gconf) = GUC_RESET_REAL(gconf);
+					set_extra_field(gconf, GUC_EXTRA_REF(gconf),
+									GUC_RESET_EXTRA(gconf));
 					break;
 				}
 			case PGC_STRING:
@@ -1975,11 +3552,12 @@ ResetAllOptions(void)
 					struct config_string *conf = &gconf->_string;
 
 					if (conf->assign_hook)
-						conf->assign_hook(conf->reset_val,
-										  gconf->reset_extra);
-					set_string_field(gconf, conf->variable, conf->reset_val);
-					set_extra_field(gconf, &gconf->extra,
-									gconf->reset_extra);
+						conf->assign_hook(GUC_RESET_STRING(gconf),
+										  GUC_RESET_EXTRA(gconf));
+					set_string_field(gconf, GUC_VARIABLE_STRING(gconf),
+									 GUC_RESET_STRING(gconf));
+					set_extra_field(gconf, GUC_EXTRA_REF(gconf),
+									GUC_RESET_EXTRA(gconf));
 					break;
 				}
 			case PGC_ENUM:
@@ -1987,23 +3565,23 @@ ResetAllOptions(void)
 					struct config_enum *conf = &gconf->_enum;
 
 					if (conf->assign_hook)
-						conf->assign_hook(conf->reset_val,
-										  gconf->reset_extra);
-					*conf->variable = conf->reset_val;
-					set_extra_field(gconf, &gconf->extra,
-									gconf->reset_extra);
+						conf->assign_hook(GUC_RESET_ENUM(gconf),
+										  GUC_RESET_EXTRA(gconf));
+					*GUC_VARIABLE_ENUM(gconf) = GUC_RESET_ENUM(gconf);
+					set_extra_field(gconf, GUC_EXTRA_REF(gconf),
+									GUC_RESET_EXTRA(gconf));
 					break;
 				}
 		}
 
-		set_guc_source(gconf, gconf->reset_source);
-		gconf->scontext = gconf->reset_scontext;
-		gconf->srole = gconf->reset_srole;
+		set_guc_source(gconf, GUC_RESET_SOURCE(gconf));
+		GUC_SCONTEXT(gconf) = GUC_RESET_SCONTEXT(gconf);
+		GUC_SROLE(gconf) = GUC_RESET_SROLE(gconf);
 
-		if ((gconf->flags & GUC_REPORT) && !(gconf->status & GUC_NEEDS_REPORT))
+		if ((gconf->flags & GUC_REPORT) && !(GUC_STATUS(gconf) & GUC_NEEDS_REPORT))
 		{
-			gconf->status |= GUC_NEEDS_REPORT;
-			slist_push_head(&guc_report_list, &gconf->report_link);
+			GUC_STATUS(gconf) |= GUC_NEEDS_REPORT;
+			slist_push_head(&guc_report_list, GUC_REPORT_LINK(gconf));
 		}
 	}
 }
@@ -2019,18 +3597,18 @@ static void
 set_guc_source(struct config_generic *gconf, GucSource newsource)
 {
 	/* Adjust nondef list membership if appropriate for change */
-	if (gconf->source == PGC_S_DEFAULT)
+	if (GUC_SOURCE(gconf) == PGC_S_DEFAULT)
 	{
 		if (newsource != PGC_S_DEFAULT)
-			dlist_push_tail(&guc_nondef_list, &gconf->nondef_link);
+			dlist_push_tail(&guc_nondef_list, GUC_NONDEF_LINK(gconf));
 	}
 	else
 	{
 		if (newsource == PGC_S_DEFAULT)
-			dlist_delete(&gconf->nondef_link);
+			dlist_delete(GUC_NONDEF_LINK(gconf));
 	}
 	/* Now update the source field */
-	gconf->source = newsource;
+	GUC_SOURCE(gconf) = newsource;
 }
 
 
@@ -2048,7 +3626,7 @@ push_old_value(struct config_generic *gconf, GucAction action)
 		return;
 
 	/* Do we already have a stack entry of the current nest level? */
-	stack = gconf->stack;
+	stack = GUC_STACK(gconf);
 	if (stack && stack->nest_level >= GUCNestLevel)
 	{
 		/* Yes, so adjust its state if necessary */
@@ -2068,8 +3646,8 @@ push_old_value(struct config_generic *gconf, GucAction action)
 				if (stack->state == GUC_SET)
 				{
 					/* SET followed by SET LOCAL, remember SET's value */
-					stack->masked_scontext = gconf->scontext;
-					stack->masked_srole = gconf->srole;
+					stack->masked_scontext = GUC_SCONTEXT(gconf);
+					stack->masked_srole = GUC_SROLE(gconf);
 					set_stack_value(gconf, &stack->masked);
 					stack->state = GUC_SET_LOCAL;
 				}
@@ -2091,7 +3669,7 @@ push_old_value(struct config_generic *gconf, GucAction action)
 	stack = (GucStack *) MemoryContextAllocZero(TopTransactionContext,
 												sizeof(GucStack));
 
-	stack->prev = gconf->stack;
+	stack->prev = GUC_STACK(gconf);
 	stack->nest_level = GUCNestLevel;
 	switch (action)
 	{
@@ -2105,14 +3683,14 @@ push_old_value(struct config_generic *gconf, GucAction action)
 			stack->state = GUC_SAVE;
 			break;
 	}
-	stack->source = gconf->source;
-	stack->scontext = gconf->scontext;
-	stack->srole = gconf->srole;
+	stack->source = GUC_SOURCE(gconf);
+	stack->scontext = GUC_SCONTEXT(gconf);
+	stack->srole = GUC_SROLE(gconf);
 	set_stack_value(gconf, &stack->prior);
 
-	if (gconf->stack == NULL)
-		slist_push_head(&guc_stack_list, &gconf->stack_link);
-	gconf->stack = stack;
+	if (GUC_STACK(gconf) == NULL)
+		slist_push_head(&guc_stack_list, GUC_STACK_LINK(gconf));
+	GUC_SET_STACK(gconf, stack);
 }
 
 
@@ -2183,8 +3761,9 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 	/* We need only process GUCs having nonempty stacks */
 	slist_foreach_modify(iter, &guc_stack_list)
 	{
-		struct config_generic *gconf = slist_container(struct config_generic,
-													   stack_link, iter.cur);
+		config_generic_cold_state *cold = slist_container(config_generic_cold_state,
+														  stack_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 		GucStack   *stack;
 
 		/*
@@ -2194,7 +3773,7 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 		 * recovered at the surrounding transaction or subtransaction abort;
 		 * so there could be more than one stack entry to pop.
 		 */
-		while ((stack = gconf->stack) != NULL &&
+		while ((stack = GUC_STACK(gconf)) != NULL &&
 			   stack->nest_level >= nestLevel)
 		{
 			GucStack   *prev = stack->prev;
@@ -2315,13 +3894,13 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 							bool		newval = newvalue.val.boolval;
 							void	   *newextra = newvalue.extra;
 
-							if (*conf->variable != newval ||
-								gconf->extra != newextra)
+							if (*GUC_VARIABLE_BOOL(gconf) != newval ||
+								GUC_EXTRA(gconf) != newextra)
 							{
 								if (conf->assign_hook)
 									conf->assign_hook(newval, newextra);
-								*conf->variable = newval;
-								set_extra_field(gconf, &gconf->extra,
+								*GUC_VARIABLE_BOOL(gconf) = newval;
+								set_extra_field(gconf, GUC_EXTRA_REF(gconf),
 												newextra);
 								changed = true;
 							}
@@ -2333,13 +3912,13 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 							int			newval = newvalue.val.intval;
 							void	   *newextra = newvalue.extra;
 
-							if (*conf->variable != newval ||
-								gconf->extra != newextra)
+							if (*GUC_VARIABLE_INT(gconf) != newval ||
+								GUC_EXTRA(gconf) != newextra)
 							{
 								if (conf->assign_hook)
 									conf->assign_hook(newval, newextra);
-								*conf->variable = newval;
-								set_extra_field(gconf, &gconf->extra,
+								*GUC_VARIABLE_INT(gconf) = newval;
+								set_extra_field(gconf, GUC_EXTRA_REF(gconf),
 												newextra);
 								changed = true;
 							}
@@ -2351,13 +3930,13 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 							double		newval = newvalue.val.realval;
 							void	   *newextra = newvalue.extra;
 
-							if (*conf->variable != newval ||
-								gconf->extra != newextra)
+							if (*GUC_VARIABLE_REAL(gconf) != newval ||
+								GUC_EXTRA(gconf) != newextra)
 							{
 								if (conf->assign_hook)
 									conf->assign_hook(newval, newextra);
-								*conf->variable = newval;
-								set_extra_field(gconf, &gconf->extra,
+								*GUC_VARIABLE_REAL(gconf) = newval;
+								set_extra_field(gconf, GUC_EXTRA_REF(gconf),
 												newextra);
 								changed = true;
 							}
@@ -2369,13 +3948,14 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 							char	   *newval = newvalue.val.stringval;
 							void	   *newextra = newvalue.extra;
 
-							if (*conf->variable != newval ||
-								gconf->extra != newextra)
+							if (*GUC_VARIABLE_STRING(gconf) != newval ||
+								GUC_EXTRA(gconf) != newextra)
 							{
 								if (conf->assign_hook)
 									conf->assign_hook(newval, newextra);
-								set_string_field(gconf, conf->variable, newval);
-								set_extra_field(gconf, &gconf->extra,
+								set_string_field(gconf, GUC_VARIABLE_STRING(gconf),
+												 newval);
+								set_extra_field(gconf, GUC_EXTRA_REF(gconf),
 												newextra);
 								changed = true;
 							}
@@ -2396,13 +3976,13 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 							int			newval = newvalue.val.enumval;
 							void	   *newextra = newvalue.extra;
 
-							if (*conf->variable != newval ||
-								gconf->extra != newextra)
+							if (*GUC_VARIABLE_ENUM(gconf) != newval ||
+								GUC_EXTRA(gconf) != newextra)
 							{
 								if (conf->assign_hook)
 									conf->assign_hook(newval, newextra);
-								*conf->variable = newval;
-								set_extra_field(gconf, &gconf->extra,
+								*GUC_VARIABLE_ENUM(gconf) = newval;
+								set_extra_field(gconf, GUC_EXTRA_REF(gconf),
 												newextra);
 								changed = true;
 							}
@@ -2418,25 +3998,25 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 
 				/* And restore source information */
 				set_guc_source(gconf, newsource);
-				gconf->scontext = newscontext;
-				gconf->srole = newsrole;
+				GUC_SCONTEXT(gconf) = newscontext;
+				GUC_SROLE(gconf) = newsrole;
 			}
 
 			/*
 			 * Pop the GUC's state stack; if it's now empty, remove the GUC
 			 * from guc_stack_list.
 			 */
-			gconf->stack = prev;
+			GUC_SET_STACK(gconf, prev);
 			if (prev == NULL)
 				slist_delete_current(&iter);
 			pfree(stack);
 
 			/* Report new value if we changed it */
 			if (changed && (gconf->flags & GUC_REPORT) &&
-				!(gconf->status & GUC_NEEDS_REPORT))
+				!(GUC_STATUS(gconf) & GUC_NEEDS_REPORT))
 			{
-				gconf->status |= GUC_NEEDS_REPORT;
-				slist_push_head(&guc_report_list, &gconf->report_link);
+				GUC_STATUS(gconf) |= GUC_NEEDS_REPORT;
+				slist_push_head(&guc_report_list, GUC_REPORT_LINK(gconf));
 			}
 		}						/* end of stack-popping loop */
 	}
@@ -2477,13 +4057,23 @@ BeginReportingGUCOptions(void)
 						PGC_INTERNAL, PGC_S_OVERRIDE);
 
 	/* Transmit initial values of interesting variables */
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	for (int i = 0; i < num_guc_variables; i++)
 	{
-		struct config_generic *conf = hentry->gucvar;
+		struct config_generic *conf = &guc_variables[i];
 
 		if (conf->flags & GUC_REPORT)
 			ReportGUCOption(conf);
+	}
+	if (guc_hashtab != NULL)
+	{
+		hash_seq_init(&status, guc_hashtab);
+		while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+		{
+			struct config_generic *conf = hentry->gucvar;
+
+			if (conf->flags & GUC_REPORT)
+				ReportGUCOption(conf);
+		}
 	}
 }
 
@@ -2522,12 +4112,13 @@ ReportChangedGUCOptions(void)
 	/* Transmit new values of interesting variables */
 	slist_foreach_modify(iter, &guc_report_list)
 	{
-		struct config_generic *conf = slist_container(struct config_generic,
-													  report_link, iter.cur);
+		config_generic_cold_state *cold = slist_container(config_generic_cold_state,
+														  report_link, iter.cur);
+		struct config_generic *conf = GUC_COLD_STATE_RECORD(cold);
 
-		Assert((conf->flags & GUC_REPORT) && (conf->status & GUC_NEEDS_REPORT));
+		Assert((conf->flags & GUC_REPORT) && (GUC_STATUS(conf) & GUC_NEEDS_REPORT));
 		ReportGUCOption(conf);
-		conf->status &= ~GUC_NEEDS_REPORT;
+		GUC_STATUS(conf) &= ~GUC_NEEDS_REPORT;
 		slist_delete_current(&iter);
 	}
 }
@@ -2543,8 +4134,8 @@ ReportGUCOption(struct config_generic *record)
 {
 	char	   *val = ShowGUCOption(record, false);
 
-	if (record->last_reported == NULL ||
-		strcmp(val, record->last_reported) != 0)
+	if (GUC_LAST_REPORTED(record) == NULL ||
+		strcmp(val, GUC_LAST_REPORTED(record)) != 0)
 	{
 		StringInfoData msgbuf;
 		char	   *conv;
@@ -2571,8 +4162,8 @@ ReportGUCOption(struct config_generic *record)
 		 * If guc_strdup() fails due to OOM, we'll set last_reported to NULL
 		 * and thereby possibly make a duplicate report later.
 		 */
-		guc_free(record->last_reported);
-		record->last_reported = guc_strdup(LOG, val);
+		clear_last_reported(record);
+		GUC_SET_LAST_REPORTED(record, guc_strdup(LOG, val));
 
 		if (conv == NULL)
 			ereport(WARNING,
@@ -3353,6 +4944,43 @@ set_config_with_handle(const char *name, config_handle *handle,
 					   GucAction action, bool changeVal, int elevel,
 					   bool is_reload)
 {
+	int			result;
+	bool		locked;
+	struct config_generic *record = handle;
+
+	if (record == NULL)
+		record = find_option(name, false, true, 0);
+
+	if (record != NULL && !GUCSetOptionNeedsThreadedLock(record))
+		return set_config_with_handle_internal(name, record, value,
+											   context, source, srole,
+											   action, changeVal, elevel,
+											   is_reload);
+
+	locked = ThreadedGUCLock();
+	PG_TRY();
+	{
+		result = set_config_with_handle_internal(name, handle, value,
+												 context, source, srole,
+												 action, changeVal, elevel,
+												 is_reload);
+	}
+	PG_FINALLY();
+	{
+		ThreadedGUCUnlock(locked);
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+static int
+set_config_with_handle_internal(const char *name, config_handle *handle,
+								const char *value,
+								GucContext context, GucSource source,
+								Oid srole, GucAction action, bool changeVal,
+								int elevel, bool is_reload)
+{
 	struct config_generic *record;
 	union config_var_val newval_union;
 	void	   *newextra = NULL;
@@ -3637,7 +5265,7 @@ set_config_with_handle(const char *name, config_handle *handle,
 	 * it. Also keep going if makeDefault is true, since we may want to set
 	 * the reset/stacked values even if we can't set the variable itself.
 	 */
-	if (record->source > source)
+	if (GUC_SOURCE(record) > source)
 	{
 		if (changeVal && !makeDefault)
 		{
@@ -3675,11 +5303,11 @@ set_config_with_handle(const char *name, config_handle *handle,
 				}
 				else
 				{
-					newval = conf->reset_val;
-					newextra = record->reset_extra;
-					source = record->reset_source;
-					context = record->reset_scontext;
-					srole = record->reset_srole;
+					newval = GUC_RESET_BOOL(record);
+					newextra = GUC_RESET_EXTRA(record);
+					source = GUC_RESET_SOURCE(record);
+					context = GUC_RESET_SCONTEXT(record);
+					srole = GUC_RESET_SROLE(record);
 				}
 
 				if (prohibitValueChange)
@@ -3688,16 +5316,16 @@ set_config_with_handle(const char *name, config_handle *handle,
 					if (newextra && !extra_field_used(record, newextra))
 						guc_free(newextra);
 
-					if (*conf->variable != newval)
+					if (*GUC_VARIABLE_BOOL(record) != newval)
 					{
-						record->status |= GUC_PENDING_RESTART;
+						GUC_STATUS(record) |= GUC_PENDING_RESTART;
 						ereport(elevel,
 								(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 								 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 										record->name)));
 						return 0;
 					}
-					record->status &= ~GUC_PENDING_RESTART;
+					GUC_STATUS(record) &= ~GUC_PENDING_RESTART;
 					return -1;
 				}
 
@@ -3709,25 +5337,25 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 					if (conf->assign_hook)
 						conf->assign_hook(newval, newextra);
-					*conf->variable = newval;
-					set_extra_field(record, &record->extra,
+					*GUC_VARIABLE_BOOL(record) = newval;
+					set_extra_field(record, GUC_EXTRA_REF(record),
 									newextra);
 					set_guc_source(record, source);
-					record->scontext = context;
-					record->srole = srole;
+					GUC_SCONTEXT(record) = context;
+					GUC_SROLE(record) = srole;
 				}
 				if (makeDefault)
 				{
-					if (record->reset_source <= source)
+					if (GUC_RESET_SOURCE(record) <= source)
 					{
-						conf->reset_val = newval;
-						set_extra_field(record, &record->reset_extra,
+						GUC_RESET_BOOL(record) = newval;
+						set_extra_field(record, GUC_RESET_EXTRA_REF(record),
 										newextra);
-						record->reset_source = source;
-						record->reset_scontext = context;
-						record->reset_srole = srole;
+						*GUC_RESET_SOURCE_REF(record) = source;
+						*GUC_RESET_SCONTEXT_REF(record) = context;
+						*GUC_RESET_SROLE_REF(record) = srole;
 					}
-					for (GucStack *stack = record->stack; stack; stack = stack->prev)
+					for (GucStack *stack = GUC_STACK(record); stack; stack = stack->prev)
 					{
 						if (stack->source <= source)
 						{
@@ -3771,11 +5399,11 @@ set_config_with_handle(const char *name, config_handle *handle,
 				}
 				else
 				{
-					newval = conf->reset_val;
-					newextra = record->reset_extra;
-					source = record->reset_source;
-					context = record->reset_scontext;
-					srole = record->reset_srole;
+					newval = GUC_RESET_INT(record);
+					newextra = GUC_RESET_EXTRA(record);
+					source = GUC_RESET_SOURCE(record);
+					context = GUC_RESET_SCONTEXT(record);
+					srole = GUC_RESET_SROLE(record);
 				}
 
 				if (prohibitValueChange)
@@ -3784,16 +5412,16 @@ set_config_with_handle(const char *name, config_handle *handle,
 					if (newextra && !extra_field_used(record, newextra))
 						guc_free(newextra);
 
-					if (*conf->variable != newval)
+					if (*GUC_VARIABLE_INT(record) != newval)
 					{
-						record->status |= GUC_PENDING_RESTART;
+						GUC_STATUS(record) |= GUC_PENDING_RESTART;
 						ereport(elevel,
 								(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 								 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 										record->name)));
 						return 0;
 					}
-					record->status &= ~GUC_PENDING_RESTART;
+					GUC_STATUS(record) &= ~GUC_PENDING_RESTART;
 					return -1;
 				}
 
@@ -3805,25 +5433,25 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 					if (conf->assign_hook)
 						conf->assign_hook(newval, newextra);
-					*conf->variable = newval;
-					set_extra_field(record, &record->extra,
+					*GUC_VARIABLE_INT(record) = newval;
+					set_extra_field(record, GUC_EXTRA_REF(record),
 									newextra);
 					set_guc_source(record, source);
-					record->scontext = context;
-					record->srole = srole;
+					GUC_SCONTEXT(record) = context;
+					GUC_SROLE(record) = srole;
 				}
 				if (makeDefault)
 				{
-					if (record->reset_source <= source)
+					if (GUC_RESET_SOURCE(record) <= source)
 					{
-						conf->reset_val = newval;
-						set_extra_field(record, &record->reset_extra,
+						GUC_RESET_INT(record) = newval;
+						set_extra_field(record, GUC_RESET_EXTRA_REF(record),
 										newextra);
-						record->reset_source = source;
-						record->reset_scontext = context;
-						record->reset_srole = srole;
+						*GUC_RESET_SOURCE_REF(record) = source;
+						*GUC_RESET_SCONTEXT_REF(record) = context;
+						*GUC_RESET_SROLE_REF(record) = srole;
 					}
-					for (GucStack *stack = record->stack; stack; stack = stack->prev)
+					for (GucStack *stack = GUC_STACK(record); stack; stack = stack->prev)
 					{
 						if (stack->source <= source)
 						{
@@ -3867,11 +5495,11 @@ set_config_with_handle(const char *name, config_handle *handle,
 				}
 				else
 				{
-					newval = conf->reset_val;
-					newextra = record->reset_extra;
-					source = record->reset_source;
-					context = record->reset_scontext;
-					srole = record->reset_srole;
+					newval = GUC_RESET_REAL(record);
+					newextra = GUC_RESET_EXTRA(record);
+					source = GUC_RESET_SOURCE(record);
+					context = GUC_RESET_SCONTEXT(record);
+					srole = GUC_RESET_SROLE(record);
 				}
 
 				if (prohibitValueChange)
@@ -3880,16 +5508,16 @@ set_config_with_handle(const char *name, config_handle *handle,
 					if (newextra && !extra_field_used(record, newextra))
 						guc_free(newextra);
 
-					if (*conf->variable != newval)
+					if (*GUC_VARIABLE_REAL(record) != newval)
 					{
-						record->status |= GUC_PENDING_RESTART;
+						GUC_STATUS(record) |= GUC_PENDING_RESTART;
 						ereport(elevel,
 								(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 								 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 										record->name)));
 						return 0;
 					}
-					record->status &= ~GUC_PENDING_RESTART;
+					GUC_STATUS(record) &= ~GUC_PENDING_RESTART;
 					return -1;
 				}
 
@@ -3901,25 +5529,25 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 					if (conf->assign_hook)
 						conf->assign_hook(newval, newextra);
-					*conf->variable = newval;
-					set_extra_field(record, &record->extra,
+					*GUC_VARIABLE_REAL(record) = newval;
+					set_extra_field(record, GUC_EXTRA_REF(record),
 									newextra);
 					set_guc_source(record, source);
-					record->scontext = context;
-					record->srole = srole;
+					GUC_SCONTEXT(record) = context;
+					GUC_SROLE(record) = srole;
 				}
 				if (makeDefault)
 				{
-					if (record->reset_source <= source)
+					if (GUC_RESET_SOURCE(record) <= source)
 					{
-						conf->reset_val = newval;
-						set_extra_field(record, &record->reset_extra,
+						GUC_RESET_REAL(record) = newval;
+						set_extra_field(record, GUC_RESET_EXTRA_REF(record),
 										newextra);
-						record->reset_source = source;
-						record->reset_scontext = context;
-						record->reset_srole = srole;
+						*GUC_RESET_SOURCE_REF(record) = source;
+						*GUC_RESET_SCONTEXT_REF(record) = context;
+						*GUC_RESET_SROLE_REF(record) = srole;
 					}
-					for (GucStack *stack = record->stack; stack; stack = stack->prev)
+					for (GucStack *stack = GUC_STACK(record); stack; stack = stack->prev)
 					{
 						if (stack->source <= source)
 						{
@@ -3947,8 +5575,26 @@ set_config_with_handle(const char *name, config_handle *handle,
 				GucContext	orig_context = context;
 				GucSource	orig_source = source;
 				Oid			orig_srole = srole;
+				bool		assign_variable;
 
 #define newval (newval_union.stringval)
+
+				/*
+				 * A threaded backend must never point a string GUC's
+				 * process-global variable at a string allocated in its own
+				 * session's GUC context: the session frees that context when
+				 * it ends, and every other session reads the same global.
+				 * That can happen when a backend replays another process's
+				 * non-default GUCs into its copied GUC table, or when it
+				 * rereads the config file on SIGHUP, which the postmaster
+				 * thread already applies to the shared values.  Any other
+				 * string variable belongs to this session or to a module
+				 * loaded in this backend, and must be assigned.
+				 */
+				assign_variable =
+					!(GUCThreadedBackendReplayActive(is_reload) ||
+					  GUCThreadedBackendFileReload(source)) ||
+					!GUCStringVariableIsProcessGlobal(record);
 
 				if (value)
 				{
@@ -3980,13 +5626,13 @@ set_config_with_handle(const char *name, config_handle *handle,
 				{
 					/*
 					 * strdup not needed, since reset_val is already under
-					 * guc.c's control
+				 * guc.c's control
 					 */
-					newval = conf->reset_val;
-					newextra = record->reset_extra;
-					source = record->reset_source;
-					context = record->reset_scontext;
-					srole = record->reset_srole;
+					newval = GUC_RESET_STRING(record);
+					newextra = GUC_RESET_EXTRA(record);
+					source = GUC_RESET_SOURCE(record);
+					context = GUC_RESET_SCONTEXT(record);
+					srole = GUC_RESET_SROLE(record);
 				}
 
 				if (prohibitValueChange)
@@ -3994,9 +5640,9 @@ set_config_with_handle(const char *name, config_handle *handle,
 					bool		newval_different;
 
 					/* newval shouldn't be NULL, so we're a bit sloppy here */
-					newval_different = (*conf->variable == NULL ||
+					newval_different = (*GUC_VARIABLE_STRING(record) == NULL ||
 										newval == NULL ||
-										strcmp(*conf->variable, newval) != 0);
+										strcmp(*GUC_VARIABLE_STRING(record), newval) != 0);
 
 					/* Release newval, unless it's reset_val */
 					if (newval && !string_field_used(record, newval))
@@ -4007,14 +5653,14 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 					if (newval_different)
 					{
-						record->status |= GUC_PENDING_RESTART;
+						GUC_STATUS(record) |= GUC_PENDING_RESTART;
 						ereport(elevel,
 								(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 								 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 										record->name)));
 						return 0;
 					}
-					record->status &= ~GUC_PENDING_RESTART;
+					GUC_STATUS(record) &= ~GUC_PENDING_RESTART;
 					return -1;
 				}
 
@@ -4024,14 +5670,18 @@ set_config_with_handle(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (conf->assign_hook)
-						conf->assign_hook(newval, newextra);
-					set_string_field(record, conf->variable, newval);
-					set_extra_field(record, &record->extra,
-									newextra);
+					if (assign_variable)
+					{
+						if (conf->assign_hook)
+							conf->assign_hook(newval, newextra);
+						set_string_field(record, GUC_VARIABLE_STRING(record),
+										 newval);
+						set_extra_field(record, GUC_EXTRA_REF(record),
+										newextra);
+					}
 					set_guc_source(record, source);
-					record->scontext = context;
-					record->srole = srole;
+					GUC_SCONTEXT(record) = context;
+					GUC_SROLE(record) = srole;
 
 					/*
 					 * Ugly hack: during SET session_authorization, forcibly
@@ -4074,16 +5724,17 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 				if (makeDefault)
 				{
-					if (record->reset_source <= source)
+					if (GUC_RESET_SOURCE(record) <= source)
 					{
-						set_string_field(record, &conf->reset_val, newval);
-						set_extra_field(record, &record->reset_extra,
+						set_string_field(record, &GUC_RESET_STRING(record),
+										 newval);
+						set_extra_field(record, GUC_RESET_EXTRA_REF(record),
 										newextra);
-						record->reset_source = source;
-						record->reset_scontext = context;
-						record->reset_srole = srole;
+						*GUC_RESET_SOURCE_REF(record) = source;
+						*GUC_RESET_SCONTEXT_REF(record) = context;
+						*GUC_RESET_SROLE_REF(record) = srole;
 					}
-					for (GucStack *stack = record->stack; stack; stack = stack->prev)
+					for (GucStack *stack = GUC_STACK(record); stack; stack = stack->prev)
 					{
 						if (stack->source <= source)
 						{
@@ -4131,11 +5782,11 @@ set_config_with_handle(const char *name, config_handle *handle,
 				}
 				else
 				{
-					newval = conf->reset_val;
-					newextra = record->reset_extra;
-					source = record->reset_source;
-					context = record->reset_scontext;
-					srole = record->reset_srole;
+					newval = GUC_RESET_ENUM(record);
+					newextra = GUC_RESET_EXTRA(record);
+					source = GUC_RESET_SOURCE(record);
+					context = GUC_RESET_SCONTEXT(record);
+					srole = GUC_RESET_SROLE(record);
 				}
 
 				if (prohibitValueChange)
@@ -4144,16 +5795,16 @@ set_config_with_handle(const char *name, config_handle *handle,
 					if (newextra && !extra_field_used(record, newextra))
 						guc_free(newextra);
 
-					if (*conf->variable != newval)
+					if (*GUC_VARIABLE_ENUM(record) != newval)
 					{
-						record->status |= GUC_PENDING_RESTART;
+						GUC_STATUS(record) |= GUC_PENDING_RESTART;
 						ereport(elevel,
 								(errcode(ERRCODE_CANT_CHANGE_RUNTIME_PARAM),
 								 errmsg("parameter \"%s\" cannot be changed without restarting the server",
 										record->name)));
 						return 0;
 					}
-					record->status &= ~GUC_PENDING_RESTART;
+					GUC_STATUS(record) &= ~GUC_PENDING_RESTART;
 					return -1;
 				}
 
@@ -4165,25 +5816,25 @@ set_config_with_handle(const char *name, config_handle *handle,
 
 					if (conf->assign_hook)
 						conf->assign_hook(newval, newextra);
-					*conf->variable = newval;
-					set_extra_field(record, &record->extra,
+					*GUC_VARIABLE_ENUM(record) = newval;
+					set_extra_field(record, GUC_EXTRA_REF(record),
 									newextra);
 					set_guc_source(record, source);
-					record->scontext = context;
-					record->srole = srole;
+					GUC_SCONTEXT(record) = context;
+					GUC_SROLE(record) = srole;
 				}
 				if (makeDefault)
 				{
-					if (record->reset_source <= source)
+					if (GUC_RESET_SOURCE(record) <= source)
 					{
-						conf->reset_val = newval;
-						set_extra_field(record, &record->reset_extra,
+						GUC_RESET_ENUM(record) = newval;
+						set_extra_field(record, GUC_RESET_EXTRA_REF(record),
 										newextra);
-						record->reset_source = source;
-						record->reset_scontext = context;
-						record->reset_srole = srole;
+						*GUC_RESET_SOURCE_REF(record) = source;
+						*GUC_RESET_SCONTEXT_REF(record) = context;
+						*GUC_RESET_SROLE_REF(record) = srole;
 					}
-					for (GucStack *stack = record->stack; stack; stack = stack->prev)
+					for (GucStack *stack = GUC_STACK(record); stack; stack = stack->prev)
 					{
 						if (stack->source <= source)
 						{
@@ -4207,10 +5858,10 @@ set_config_with_handle(const char *name, config_handle *handle,
 	}
 
 	if (changeVal && (record->flags & GUC_REPORT) &&
-		!(record->status & GUC_NEEDS_REPORT))
+		!(GUC_STATUS(record) & GUC_NEEDS_REPORT))
 	{
-		record->status |= GUC_NEEDS_REPORT;
-		slist_push_head(&guc_report_list, &record->report_link);
+		GUC_STATUS(record) |= GUC_NEEDS_REPORT;
+		slist_push_head(&guc_report_list, GUC_REPORT_LINK(record));
 	}
 
 	return changeVal ? 1 : -1;
@@ -4254,9 +5905,9 @@ set_config_sourcefile(const char *name, char *sourcefile, int sourceline)
 		return;
 
 	sourcefile = guc_strdup(elevel, sourcefile);
-	guc_free(record->sourcefile);
-	record->sourcefile = sourcefile;
-	record->sourceline = sourceline;
+	guc_free(GUC_SOURCEFILE(record));
+	GUC_SET_SOURCEFILE(record, sourcefile);
+	GUC_SET_SOURCELINE(record, sourceline);
 }
 
 /*
@@ -4312,25 +5963,25 @@ GetConfigOption(const char *name, bool missing_ok, bool restrict_privileged)
 	switch (record->vartype)
 	{
 		case PGC_BOOL:
-			return *record->_bool.variable ? "on" : "off";
+			return *GUC_VARIABLE_BOOL(record) ? "on" : "off";
 
 		case PGC_INT:
 			snprintf(buffer, sizeof(buffer), "%d",
-					 *record->_int.variable);
+					 *GUC_VARIABLE_INT(record));
 			return buffer;
 
 		case PGC_REAL:
 			snprintf(buffer, sizeof(buffer), "%g",
-					 *record->_real.variable);
+					 *GUC_VARIABLE_REAL(record));
 			return buffer;
 
 		case PGC_STRING:
-			return *record->_string.variable ?
-				*record->_string.variable : "";
+			return *GUC_VARIABLE_STRING(record) ?
+				*GUC_VARIABLE_STRING(record) : "";
 
 		case PGC_ENUM:
 			return config_enum_lookup_by_value(record,
-											   *record->_enum.variable);
+											   *GUC_VARIABLE_ENUM(record));
 	}
 	return NULL;
 }
@@ -4360,25 +6011,25 @@ GetConfigOptionResetString(const char *name)
 	switch (record->vartype)
 	{
 		case PGC_BOOL:
-			return record->_bool.reset_val ? "on" : "off";
+			return GUC_RESET_BOOL(record) ? "on" : "off";
 
 		case PGC_INT:
 			snprintf(buffer, sizeof(buffer), "%d",
-					 record->_int.reset_val);
+					 GUC_RESET_INT(record));
 			return buffer;
 
 		case PGC_REAL:
 			snprintf(buffer, sizeof(buffer), "%g",
-					 record->_real.reset_val);
+					 GUC_RESET_REAL(record));
 			return buffer;
 
 		case PGC_STRING:
-			return record->_string.reset_val ?
-				record->_string.reset_val : "";
+			return GUC_RESET_STRING(record) ?
+				GUC_RESET_STRING(record) : "";
 
 		case PGC_ENUM:
 			return config_enum_lookup_by_value(record,
-											   record->_enum.reset_val);
+											   GUC_RESET_ENUM(record));
 	}
 	return NULL;
 }
@@ -4398,6 +6049,48 @@ GetConfigOptionFlags(const char *name, bool missing_ok)
 	if (record == NULL)
 		return 0;
 	return record->flags;
+}
+
+const union config_var_val *
+ConfigOptionResetValue(const struct config_generic *conf)
+{
+	return &GUC_STATE(conf)->reset_val;
+}
+
+GucSource
+ConfigOptionSource(const struct config_generic *conf)
+{
+	return GUC_SOURCE(conf);
+}
+
+GucContext
+ConfigOptionSetContext(const struct config_generic *conf)
+{
+	return GUC_SCONTEXT(conf);
+}
+
+Oid
+ConfigOptionSetRole(const struct config_generic *conf)
+{
+	return GUC_SROLE(conf);
+}
+
+const char *
+ConfigOptionSourceFile(const struct config_generic *conf)
+{
+	return GUC_SOURCEFILE(conf);
+}
+
+int
+ConfigOptionSourceLine(const struct config_generic *conf)
+{
+	return GUC_SOURCELINE(conf);
+}
+
+bool
+ConfigOptionPendingRestart(const struct config_generic *conf)
+{
+	return (GUC_STATUS(conf) & GUC_PENDING_RESTART) != 0;
 }
 
 
@@ -4821,6 +6514,7 @@ init_custom_variable(const char *name,
 					 enum config_type type)
 {
 	struct config_generic *gen;
+	config_generic_state *state;
 
 	/*
 	 * Only allow custom PGC_POSTMASTER variables to be created during shared
@@ -4856,6 +6550,10 @@ init_custom_variable(const char *name,
 	/* As above, an OOM here is FATAL */
 	gen = (struct config_generic *) guc_malloc(FATAL, sizeof(struct config_generic));
 	memset(gen, 0, sizeof(struct config_generic));
+	state = (config_generic_state *) guc_malloc(FATAL,
+											   sizeof(config_generic_state));
+	memset(state, 0, sizeof(config_generic_state));
+	gen->state = state;
 
 	gen->name = guc_strdup(FATAL, name);
 	gen->context = context;
@@ -4882,13 +6580,20 @@ define_custom_variable(struct config_generic *variable)
 	/* Check mapping between initial and default value */
 	Assert(check_GUC_init(variable));
 
+	if (find_builtin_option(name) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("attempt to redefine parameter \"%s\"", name)));
+
 	/*
 	 * See if there's a placeholder by the same name.
 	 */
-	hentry = (GUCHashEntry *) hash_search(guc_hashtab,
-										  &name,
-										  HASH_FIND,
-										  NULL);
+	hentry = NULL;
+	if (guc_hashtab != NULL)
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &name,
+											  HASH_FIND,
+											  NULL);
 	if (hentry == NULL)
 	{
 		/*
@@ -4942,25 +6647,25 @@ define_custom_variable(struct config_generic *variable)
 	 */
 
 	/* First, apply the reset value if any */
-	if (pHolder->_string.reset_val)
-		(void) set_config_option_ext(name, pHolder->_string.reset_val,
-									 pHolder->reset_scontext,
-									 pHolder->reset_source,
-									 pHolder->reset_srole,
+	if (GUC_RESET_STRING(pHolder))
+		(void) set_config_option_ext(name, GUC_RESET_STRING(pHolder),
+									 GUC_RESET_SCONTEXT(pHolder),
+									 GUC_RESET_SOURCE(pHolder),
+									 GUC_RESET_SROLE(pHolder),
 									 GUC_ACTION_SET, true, WARNING, false);
 	/* That should not have resulted in stacking anything */
-	Assert(variable->stack == NULL);
+	Assert(GUC_STACK(variable) == NULL);
 
 	/* Now, apply current and stacked values, in the order they were stacked */
-	reapply_stacked_values(variable, pHolder, pHolder->stack,
-						   *(pHolder->_string.variable),
-						   pHolder->scontext, pHolder->source,
-						   pHolder->srole);
+	reapply_stacked_values(variable, pHolder, GUC_STACK(pHolder),
+						   *(GUC_VARIABLE_STRING(pHolder)),
+						   GUC_SCONTEXT(pHolder), GUC_SOURCE(pHolder),
+						   GUC_SROLE(pHolder));
 
 	/* Also copy over any saved source-location information */
-	if (pHolder->sourcefile)
-		set_config_sourcefile(name, pHolder->sourcefile,
-							  pHolder->sourceline);
+	if (GUC_SOURCEFILE(pHolder))
+		set_config_sourcefile(name, GUC_SOURCEFILE(pHolder),
+							  GUC_SOURCELINE(pHolder));
 
 	/* Now we can free the no-longer-referenced placeholder variable */
 	free_placeholder(pHolder);
@@ -4982,7 +6687,7 @@ reapply_stacked_values(struct config_generic *variable,
 					   Oid cursrole)
 {
 	const char *name = variable->name;
-	GucStack   *oldvarstack = variable->stack;
+	GucStack   *oldvarstack = GUC_STACK(variable);
 
 	if (stack != NULL)
 	{
@@ -5032,8 +6737,8 @@ reapply_stacked_values(struct config_generic *variable,
 		}
 
 		/* If we successfully made a stack entry, adjust its nest level */
-		if (variable->stack != oldvarstack)
-			variable->stack->nest_level = stack->nest_level;
+		if (GUC_STACK(variable) != oldvarstack)
+			GUC_STACK(variable)->nest_level = stack->nest_level;
 	}
 	else
 	{
@@ -5045,18 +6750,18 @@ reapply_stacked_values(struct config_generic *variable,
 		 * this is to be just a transactional assignment.  (We leak the stack
 		 * entry.)
 		 */
-		if (curvalue != pHolder->_string.reset_val ||
-			curscontext != pHolder->reset_scontext ||
-			cursource != pHolder->reset_source ||
-			cursrole != pHolder->reset_srole)
+		if (curvalue != GUC_RESET_STRING(pHolder) ||
+			curscontext != GUC_RESET_SCONTEXT(pHolder) ||
+			cursource != GUC_RESET_SOURCE(pHolder) ||
+			cursrole != GUC_RESET_SROLE(pHolder))
 		{
 			(void) set_config_option_ext(name, curvalue,
 										 curscontext, cursource, cursrole,
 										 GUC_ACTION_SET, true, WARNING, false);
-			if (variable->stack != NULL)
+			if (GUC_STACK(variable) != NULL)
 			{
-				slist_delete(&guc_stack_list, &variable->stack_link);
-				variable->stack = NULL;
+				slist_delete(&guc_stack_list, GUC_STACK_LINK(variable));
+				GUC_SET_STACK(variable, NULL);
 			}
 		}
 	}
@@ -5074,10 +6779,11 @@ free_placeholder(struct config_generic *pHolder)
 {
 	/* Placeholders are always STRING type, so free their values */
 	Assert(pHolder->vartype == PGC_STRING);
-	set_string_field(pHolder, pHolder->_string.variable, NULL);
-	set_string_field(pHolder, &pHolder->_string.reset_val, NULL);
+	set_string_field(pHolder, GUC_VARIABLE_STRING(pHolder), NULL);
+	set_string_field(pHolder, &GUC_RESET_STRING(pHolder), NULL);
 
 	guc_free(unconstify(char *, pHolder->name));
+	guc_free(pHolder->state);
 	guc_free(pHolder);
 }
 
@@ -5099,9 +6805,9 @@ DefineCustomBoolVariable(const char *name,
 	struct config_generic *var;
 
 	var = init_custom_variable(name, short_desc, long_desc, context, flags, PGC_BOOL);
-	var->_bool.variable = valueAddr;
+	GUC_VARIABLE_BOOL(var) = valueAddr;
 	var->_bool.boot_val = bootValue;
-	var->_bool.reset_val = bootValue;
+	GUC_RESET_BOOL(var) = bootValue;
 	var->_bool.check_hook = check_hook;
 	var->_bool.assign_hook = assign_hook;
 	var->_bool.show_hook = show_hook;
@@ -5125,9 +6831,9 @@ DefineCustomIntVariable(const char *name,
 	struct config_generic *var;
 
 	var = init_custom_variable(name, short_desc, long_desc, context, flags, PGC_INT);
-	var->_int.variable = valueAddr;
+	GUC_VARIABLE_INT(var) = valueAddr;
 	var->_int.boot_val = bootValue;
-	var->_int.reset_val = bootValue;
+	GUC_RESET_INT(var) = bootValue;
 	var->_int.min = minValue;
 	var->_int.max = maxValue;
 	var->_int.check_hook = check_hook;
@@ -5153,9 +6859,9 @@ DefineCustomRealVariable(const char *name,
 	struct config_generic *var;
 
 	var = init_custom_variable(name, short_desc, long_desc, context, flags, PGC_REAL);
-	var->_real.variable = valueAddr;
+	GUC_VARIABLE_REAL(var) = valueAddr;
 	var->_real.boot_val = bootValue;
-	var->_real.reset_val = bootValue;
+	GUC_RESET_REAL(var) = bootValue;
 	var->_real.min = minValue;
 	var->_real.max = maxValue;
 	var->_real.check_hook = check_hook;
@@ -5179,7 +6885,7 @@ DefineCustomStringVariable(const char *name,
 	struct config_generic *var;
 
 	var = init_custom_variable(name, short_desc, long_desc, context, flags, PGC_STRING);
-	var->_string.variable = valueAddr;
+	GUC_VARIABLE_STRING(var) = valueAddr;
 	var->_string.boot_val = bootValue;
 	var->_string.check_hook = check_hook;
 	var->_string.assign_hook = assign_hook;
@@ -5203,14 +6909,91 @@ DefineCustomEnumVariable(const char *name,
 	struct config_generic *var;
 
 	var = init_custom_variable(name, short_desc, long_desc, context, flags, PGC_ENUM);
-	var->_enum.variable = valueAddr;
+	GUC_VARIABLE_ENUM(var) = valueAddr;
 	var->_enum.boot_val = bootValue;
-	var->_enum.reset_val = bootValue;
+	GUC_RESET_ENUM(var) = bootValue;
 	var->_enum.options = options;
 	var->_enum.check_hook = check_hook;
 	var->_enum.assign_hook = assign_hook;
 	var->_enum.show_hook = show_hook;
 	define_custom_variable(var);
+}
+
+/*
+ * Attach a per-session value accessor to a custom GUC descriptor (constant
+ * field; set once during preload, immutable thereafter).  It travels with the
+ * descriptor when it is copied into the shared preload-custom-GUC registry and
+ * is used by SeedPreloadCustomGUCs() to rebind the live value pointer at each
+ * session's own cell -- the same mechanism built-ins use in
+ * RebindSessionGUCVariablePointer().
+ */
+static void
+register_custom_guc_session_accessor(const char *name,
+									 enum config_type vartype,
+									 ThreadedSessionGUCVariableAccessor accessor)
+{
+	struct config_generic *var;
+
+	if (!process_shared_preload_libraries_in_progress)
+		elog(FATAL,
+			 "RegisterCustomGUCSessionAccessor must be called during "
+			 "shared_preload_libraries processing");
+
+	var = find_option(name, false, false, ERROR);
+	if (var == NULL)
+		elog(ERROR, "custom GUC \"%s\" not found", name);
+	if (var->vartype != vartype)
+		elog(ERROR, "custom GUC \"%s\" accessor type mismatch", name);
+	if (var->group != CUSTOM_OPTIONS)
+		elog(ERROR, "\"%s\" is not a custom GUC", name);
+
+	var->session_accessor = accessor;
+	var->has_session_accessor = true;
+}
+
+void
+RegisterCustomGUCSessionAccessor(const char *name, bool *(*accessor) (void))
+{
+	ThreadedSessionGUCVariableAccessor a;
+
+	a.bool_ref = accessor;
+	register_custom_guc_session_accessor(name, PGC_BOOL, a);
+}
+
+void
+RegisterCustomGUCSessionAccessorInt(const char *name, int *(*accessor) (void))
+{
+	ThreadedSessionGUCVariableAccessor a;
+
+	a.int_ref = accessor;
+	register_custom_guc_session_accessor(name, PGC_INT, a);
+}
+
+void
+RegisterCustomGUCSessionAccessorReal(const char *name, double *(*accessor) (void))
+{
+	ThreadedSessionGUCVariableAccessor a;
+
+	a.real_ref = accessor;
+	register_custom_guc_session_accessor(name, PGC_REAL, a);
+}
+
+void
+RegisterCustomGUCSessionAccessorString(const char *name, char **(*accessor) (void))
+{
+	ThreadedSessionGUCVariableAccessor a;
+
+	a.string_ref = accessor;
+	register_custom_guc_session_accessor(name, PGC_STRING, a);
+}
+
+void
+RegisterCustomGUCSessionAccessorEnum(const char *name, int *(*accessor) (void))
+{
+	ThreadedSessionGUCVariableAccessor a;
+
+	a.enum_ref = accessor;
+	register_custom_guc_session_accessor(name, PGC_ENUM, a);
 }
 
 /*
@@ -5228,42 +7011,55 @@ MarkGUCPrefixReserved(const char *className)
 	HASH_SEQ_STATUS status;
 	GUCHashEntry *hentry;
 	MemoryContext oldcontext;
+	bool		locked;
 
-	/*
-	 * Check for existing placeholders.  We must actually remove invalid
-	 * placeholders, else future parallel worker startups will fail.
-	 */
-	hash_seq_init(&status, guc_hashtab);
-	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	locked = ThreadedGUCLock();
+	PG_TRY();
 	{
-		struct config_generic *var = hentry->gucvar;
-
-		if ((var->flags & GUC_CUSTOM_PLACEHOLDER) != 0 &&
-			strncmp(className, var->name, classLen) == 0 &&
-			var->name[classLen] == GUC_QUALIFIER_SEPARATOR)
+		/*
+		 * Check for existing placeholders.  We must actually remove invalid
+		 * placeholders, else future parallel worker startups will fail.
+		 */
+		if (guc_hashtab != NULL)
 		{
-			ereport(WARNING,
-					(errcode(ERRCODE_INVALID_NAME),
-					 errmsg("invalid configuration parameter name \"%s\", removing it",
-							var->name),
-					 errdetail("\"%s\" is now a reserved prefix.",
-							   className)));
-			/* Remove it from the hash table */
-			hash_search(guc_hashtab,
-						&var->name,
-						HASH_REMOVE,
-						NULL);
-			/* Remove it from any lists it's in, too */
-			RemoveGUCFromLists(var);
-			/* And free it */
-			free_placeholder(var);
-		}
-	}
+			hash_seq_init(&status, guc_hashtab);
+			while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+			{
+				struct config_generic *var = hentry->gucvar;
 
-	/* And remember the name so we can prevent future mistakes. */
-	oldcontext = MemoryContextSwitchTo(GUCMemoryContext);
-	reserved_class_prefix = lappend(reserved_class_prefix, pstrdup(className));
-	MemoryContextSwitchTo(oldcontext);
+				if ((var->flags & GUC_CUSTOM_PLACEHOLDER) != 0 &&
+					strncmp(className, var->name, classLen) == 0 &&
+					var->name[classLen] == GUC_QUALIFIER_SEPARATOR)
+				{
+					ereport(WARNING,
+							(errcode(ERRCODE_INVALID_NAME),
+							 errmsg("invalid configuration parameter name \"%s\", removing it",
+									var->name),
+							 errdetail("\"%s\" is now a reserved prefix.",
+									   className)));
+					/* Remove it from the hash table */
+					hash_search(guc_hashtab,
+								&var->name,
+								HASH_REMOVE,
+								NULL);
+					/* Remove it from any lists it's in, too */
+					RemoveGUCFromLists(var);
+					/* And free it */
+					free_placeholder(var);
+				}
+			}
+		}
+
+		/* And remember the name so we can prevent future mistakes. */
+		oldcontext = MemoryContextSwitchTo(GUCMemoryContext);
+		reserved_class_prefix = lappend(reserved_class_prefix, pstrdup(className));
+		MemoryContextSwitchTo(oldcontext);
+	}
+	PG_FINALLY();
+	{
+		ThreadedGUCUnlock(locked);
+	}
+	PG_END_TRY();
 }
 
 
@@ -5285,13 +7081,15 @@ get_explain_guc_options(int *num)
 	 * While only a fraction of all the GUC variables are marked GUC_EXPLAIN,
 	 * it doesn't seem worth dynamically resizing this array.
 	 */
-	result = palloc_array(struct config_generic *, hash_get_num_entries(guc_hashtab));
+	result = palloc_array(struct config_generic *,
+						  num_guc_variables + guc_custom_variable_count());
 
 	/* We need only consider GUCs with source not PGC_S_DEFAULT */
 	dlist_foreach(iter, &guc_nondef_list)
 	{
-		struct config_generic *conf = dlist_container(struct config_generic,
-													  nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *conf = GUC_COLD_STATE_RECORD(cold);
 		bool		modified;
 
 		/* return only parameters marked for inclusion in explain */
@@ -5311,7 +7109,7 @@ get_explain_guc_options(int *num)
 				{
 					struct config_bool *lconf = &conf->_bool;
 
-					modified = (lconf->boot_val != *(lconf->variable));
+					modified = (lconf->boot_val != *GUC_VARIABLE_BOOL(conf));
 				}
 				break;
 
@@ -5319,7 +7117,7 @@ get_explain_guc_options(int *num)
 				{
 					struct config_int *lconf = &conf->_int;
 
-					modified = (lconf->boot_val != *(lconf->variable));
+					modified = (lconf->boot_val != *GUC_VARIABLE_INT(conf));
 				}
 				break;
 
@@ -5327,7 +7125,7 @@ get_explain_guc_options(int *num)
 				{
 					struct config_real *lconf = &conf->_real;
 
-					modified = (lconf->boot_val != *(lconf->variable));
+					modified = (lconf->boot_val != *GUC_VARIABLE_REAL(conf));
 				}
 				break;
 
@@ -5336,13 +7134,14 @@ get_explain_guc_options(int *num)
 					struct config_string *lconf = &conf->_string;
 
 					if (lconf->boot_val == NULL &&
-						*lconf->variable == NULL)
+						*GUC_VARIABLE_STRING(conf) == NULL)
 						modified = false;
 					else if (lconf->boot_val == NULL ||
-							 *lconf->variable == NULL)
+							 *GUC_VARIABLE_STRING(conf) == NULL)
 						modified = true;
 					else
-						modified = (strcmp(lconf->boot_val, *(lconf->variable)) != 0);
+						modified = (strcmp(lconf->boot_val,
+										   *GUC_VARIABLE_STRING(conf)) != 0);
 				}
 				break;
 
@@ -5350,7 +7149,7 @@ get_explain_guc_options(int *num)
 				{
 					struct config_enum *lconf = &conf->_enum;
 
-					modified = (lconf->boot_val != *(lconf->variable));
+					modified = (lconf->boot_val != *GUC_VARIABLE_ENUM(conf));
 				}
 				break;
 
@@ -5410,6 +7209,30 @@ GetConfigOptionByName(const char *name, const char **varname, bool missing_ok)
 char *
 ShowGUCOption(const struct config_generic *record, bool use_units)
 {
+	char	   *result;
+	bool		locked = false;
+	bool		needs_lock;
+
+	needs_lock = GUCShowOptionNeedsThreadedLock(record);
+	if (needs_lock)
+		locked = ThreadedGUCLock();
+	PG_TRY();
+	{
+		result = ShowGUCOptionInternal(record, use_units);
+	}
+	PG_FINALLY();
+	{
+		if (needs_lock)
+			ThreadedGUCUnlock(locked);
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+static char *
+ShowGUCOptionInternal(const struct config_generic *record, bool use_units)
+{
 	char		buffer[256];
 	const char *val;
 
@@ -5422,7 +7245,7 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 				if (conf->show_hook)
 					val = conf->show_hook();
 				else
-					val = *conf->variable ? "on" : "off";
+					val = *GUC_VARIABLE_BOOL(record) ? "on" : "off";
 			}
 			break;
 
@@ -5438,7 +7261,7 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 					 * Use int64 arithmetic to avoid overflows in units
 					 * conversion.
 					 */
-					int64		result = *conf->variable;
+					int64		result = *GUC_VARIABLE_INT(record);
 					const char *unit;
 
 					if (result > 0)
@@ -5454,12 +7277,14 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 				}
 				else if (record->flags & GUC_SHOW_IN_OCTAL)
 				{
-					snprintf(buffer, sizeof(buffer), "0%03o", *conf->variable);
+					snprintf(buffer, sizeof(buffer), "0%03o",
+							 *GUC_VARIABLE_INT(record));
 					val = buffer;
 				}
 				else
 				{
-					snprintf(buffer, sizeof(buffer), "%d", *conf->variable);
+					snprintf(buffer, sizeof(buffer), "%d",
+							 *GUC_VARIABLE_INT(record));
 					val = buffer;
 				}
 			}
@@ -5473,7 +7298,7 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 					val = conf->show_hook();
 				else
 				{
-					double		result = *conf->variable;
+					double		result = *GUC_VARIABLE_REAL(record);
 					const char *unit;
 
 					if (use_units && result > 0 && (record->flags & GUC_UNIT))
@@ -5496,8 +7321,9 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 
 				if (conf->show_hook)
 					val = conf->show_hook();
-				else if (*conf->variable && **conf->variable)
-					val = *conf->variable;
+				else if (*GUC_VARIABLE_STRING(record) &&
+						 **GUC_VARIABLE_STRING(record))
+					val = *GUC_VARIABLE_STRING(record);
 				else
 					val = "";
 			}
@@ -5510,7 +7336,8 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 				if (conf->show_hook)
 					val = conf->show_hook();
 				else
-					val = config_enum_lookup_by_value(record, *conf->variable);
+					val = config_enum_lookup_by_value(record,
+													  *GUC_VARIABLE_ENUM(record));
 			}
 			break;
 
@@ -5524,11 +7351,9 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 }
 
 
-#ifdef EXEC_BACKEND
-
 /*
  *	These routines dump out all non-default GUC options into a binary
- *	file that is read by all exec'ed backends.  The format is:
+ *	file that is read by all exec'ed or threaded backends.  The format is:
  *
  *		variable name, string, null terminated
  *		variable value, string, null terminated
@@ -5541,7 +7366,7 @@ ShowGUCOption(const struct config_generic *record, bool use_units)
 static void
 write_one_nondefault_variable(FILE *fp, struct config_generic *gconf)
 {
-	Assert(gconf->source != PGC_S_DEFAULT);
+	Assert(GUC_SOURCE(gconf) != PGC_S_DEFAULT);
 
 	fprintf(fp, "%s", gconf->name);
 	fputc(0, fp);
@@ -5550,9 +7375,7 @@ write_one_nondefault_variable(FILE *fp, struct config_generic *gconf)
 	{
 		case PGC_BOOL:
 			{
-				struct config_bool *conf = &gconf->_bool;
-
-				if (*conf->variable)
+				if (*GUC_VARIABLE_BOOL(gconf))
 					fprintf(fp, "true");
 				else
 					fprintf(fp, "false");
@@ -5561,49 +7384,51 @@ write_one_nondefault_variable(FILE *fp, struct config_generic *gconf)
 
 		case PGC_INT:
 			{
-				struct config_int *conf = &gconf->_int;
-
-				fprintf(fp, "%d", *conf->variable);
+				fprintf(fp, "%d", *GUC_VARIABLE_INT(gconf));
 			}
 			break;
 
 		case PGC_REAL:
 			{
-				struct config_real *conf = &gconf->_real;
-
-				fprintf(fp, "%.17g", *conf->variable);
+				fprintf(fp, "%.17g", *GUC_VARIABLE_REAL(gconf));
 			}
 			break;
 
 		case PGC_STRING:
 			{
-				struct config_string *conf = &gconf->_string;
-
-				if (*conf->variable)
-					fprintf(fp, "%s", *conf->variable);
+				if (strcmp(gconf->name, "client_encoding") == 0)
+					fprintf(fp, "%s", pg_get_client_encoding_name());
+				else if (*GUC_VARIABLE_STRING(gconf))
+					fprintf(fp, "%s", *GUC_VARIABLE_STRING(gconf));
 			}
 			break;
 
 		case PGC_ENUM:
 			{
-				struct config_enum *conf = &gconf->_enum;
-
 				fprintf(fp, "%s",
-						config_enum_lookup_by_value(gconf, *conf->variable));
+						config_enum_lookup_by_value(gconf,
+												   *GUC_VARIABLE_ENUM(gconf)));
 			}
 			break;
 	}
 
 	fputc(0, fp);
 
-	if (gconf->sourcefile)
-		fprintf(fp, "%s", gconf->sourcefile);
+	if (GUC_SOURCEFILE(gconf))
+		fprintf(fp, "%s", GUC_SOURCEFILE(gconf));
 	fputc(0, fp);
 
-	fwrite(&gconf->sourceline, 1, sizeof(gconf->sourceline), fp);
-	fwrite(&gconf->source, 1, sizeof(gconf->source), fp);
-	fwrite(&gconf->scontext, 1, sizeof(gconf->scontext), fp);
-	fwrite(&gconf->srole, 1, sizeof(gconf->srole), fp);
+	{
+		int			sourceline = GUC_SOURCELINE(gconf);
+		GucSource	source = GUC_SOURCE(gconf);
+		GucContext	scontext = GUC_SCONTEXT(gconf);
+		Oid			srole = GUC_SROLE(gconf);
+
+		fwrite(&sourceline, 1, sizeof(sourceline), fp);
+		fwrite(&source, 1, sizeof(source), fp);
+		fwrite(&scontext, 1, sizeof(scontext), fp);
+		fwrite(&srole, 1, sizeof(srole), fp);
+	}
 }
 
 void
@@ -5633,8 +7458,9 @@ write_nondefault_variables(GucContext context)
 	/* We need only consider GUCs with source not PGC_S_DEFAULT */
 	dlist_foreach(iter, &guc_nondef_list)
 	{
-		struct config_generic *gconf = dlist_container(struct config_generic,
-													   nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 
 		write_one_nondefault_variable(fp, gconf);
 	}
@@ -5722,10 +7548,13 @@ read_nondefault_variables(void)
 
 	for (;;)
 	{
+		struct config_generic *record;
+
 		if ((varname = read_string_with_null(fp)) == NULL)
 			break;
 
-		if (find_option(varname, true, false, FATAL) == NULL)
+		record = find_option(varname, true, false, FATAL);
+		if (record == NULL)
 			elog(FATAL, "failed to locate variable \"%s\" in exec config params file", varname);
 
 		if ((varvalue = read_string_with_null(fp)) == NULL)
@@ -5754,7 +7583,6 @@ read_nondefault_variables(void)
 
 	FreeFile(fp);
 }
-#endif							/* EXEC_BACKEND */
 
 /*
  * can_skip_gucvar:
@@ -5788,10 +7616,19 @@ can_skip_gucvar(struct config_generic *gconf)
 	 * saves lots of work.  On the worker side, this means we don't need to
 	 * reset the GUC to default because it already has that value.  See
 	 * comments in RestoreGUCState for more info.
+	 *
+	 * Threaded workers share an address space with the leader and postmaster.
+	 * Do not reset or replay records whose variable is process-global: that
+	 * would change the value under every other session.  A custom GUC that a
+	 * module defines in each session keeps its value in that session's own
+	 * storage, so it is shipped.
 	 */
+	if (IsUnderPostmaster && GUCVariableIsProcessGlobal(gconf))
+		return true;
+
 	return gconf->context == PGC_POSTMASTER ||
 		gconf->context == PGC_INTERNAL ||
-		gconf->source == PGC_S_DEFAULT;
+		GUC_SOURCE(gconf) == PGC_S_DEFAULT;
 }
 
 /*
@@ -5824,15 +7661,13 @@ estimate_variable_size(struct config_generic *gconf)
 
 		case PGC_INT:
 			{
-				struct config_int *conf = &gconf->_int;
-
 				/*
 				 * Instead of getting the exact display length, use max
 				 * length.  Also reduce the max length for typical ranges of
 				 * small values.  Maximum value is 2147483647, i.e. 10 chars.
 				 * Include one byte for sign.
 				 */
-				if (abs(*conf->variable) < 1000)
+				if (abs(*GUC_VARIABLE_INT(gconf)) < 1000)
 					valsize = 3 + 1;
 				else
 					valsize = 10 + 1;
@@ -5853,15 +7688,13 @@ estimate_variable_size(struct config_generic *gconf)
 
 		case PGC_STRING:
 			{
-				struct config_string *conf = &gconf->_string;
-
 				/*
 				 * If the value is NULL, we transmit it as an empty string.
 				 * Although this is not physically the same value, GUC
 				 * generally treats a NULL the same as empty string.
 				 */
-				if (*conf->variable)
-					valsize = strlen(*conf->variable);
+				if (*GUC_VARIABLE_STRING(gconf))
+					valsize = strlen(*GUC_VARIABLE_STRING(gconf));
 				else
 					valsize = 0;
 			}
@@ -5869,9 +7702,8 @@ estimate_variable_size(struct config_generic *gconf)
 
 		case PGC_ENUM:
 			{
-				struct config_enum *conf = &gconf->_enum;
-
-				valsize = strlen(config_enum_lookup_by_value(gconf, *conf->variable));
+				valsize = strlen(config_enum_lookup_by_value(gconf,
+															 *GUC_VARIABLE_ENUM(gconf)));
 			}
 			break;
 	}
@@ -5879,19 +7711,19 @@ estimate_variable_size(struct config_generic *gconf)
 	/* Allow space for terminating zero-byte for value */
 	size = add_size(size, valsize + 1);
 
-	if (gconf->sourcefile)
-		size = add_size(size, strlen(gconf->sourcefile));
+	if (GUC_SOURCEFILE(gconf))
+		size = add_size(size, strlen(GUC_SOURCEFILE(gconf)));
 
 	/* Allow space for terminating zero-byte for sourcefile */
 	size = add_size(size, 1);
 
 	/* Include line whenever file is nonempty. */
-	if (gconf->sourcefile && gconf->sourcefile[0])
-		size = add_size(size, sizeof(gconf->sourceline));
+	if (GUC_SOURCEFILE(gconf) && GUC_SOURCEFILE(gconf)[0])
+		size = add_size(size, sizeof(GUC_SOURCELINE(gconf)));
 
-	size = add_size(size, sizeof(gconf->source));
-	size = add_size(size, sizeof(gconf->scontext));
-	size = add_size(size, sizeof(gconf->srole));
+	size = add_size(size, sizeof(GucSource));
+	size = add_size(size, sizeof(GucContext));
+	size = add_size(size, sizeof(Oid));
 
 	return size;
 }
@@ -5916,8 +7748,9 @@ EstimateGUCStateSpace(void)
 	 */
 	dlist_foreach(iter, &guc_nondef_list)
 	{
-		struct config_generic *gconf = dlist_container(struct config_generic,
-													   nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 
 		size = add_size(size, estimate_variable_size(gconf));
 	}
@@ -5990,63 +7823,63 @@ serialize_variable(char **destptr, Size *maxbytes,
 	{
 		case PGC_BOOL:
 			{
-				struct config_bool *conf = &gconf->_bool;
-
 				do_serialize(destptr, maxbytes,
-							 (*conf->variable ? "true" : "false"));
+							 (*GUC_VARIABLE_BOOL(gconf) ? "true" : "false"));
 			}
 			break;
 
 		case PGC_INT:
 			{
-				struct config_int *conf = &gconf->_int;
-
-				do_serialize(destptr, maxbytes, "%d", *conf->variable);
+				do_serialize(destptr, maxbytes, "%d",
+							 *GUC_VARIABLE_INT(gconf));
 			}
 			break;
 
 		case PGC_REAL:
 			{
-				struct config_real *conf = &gconf->_real;
-
 				do_serialize(destptr, maxbytes, "%.*e",
-							 REALTYPE_PRECISION, *conf->variable);
+							 REALTYPE_PRECISION, *GUC_VARIABLE_REAL(gconf));
 			}
 			break;
 
 		case PGC_STRING:
 			{
-				struct config_string *conf = &gconf->_string;
-
 				/* NULL becomes empty string, see estimate_variable_size() */
 				do_serialize(destptr, maxbytes, "%s",
-							 *conf->variable ? *conf->variable : "");
+							 *GUC_VARIABLE_STRING(gconf) ?
+							 *GUC_VARIABLE_STRING(gconf) : "");
 			}
 			break;
 
 		case PGC_ENUM:
 			{
-				struct config_enum *conf = &gconf->_enum;
-
 				do_serialize(destptr, maxbytes, "%s",
-							 config_enum_lookup_by_value(gconf, *conf->variable));
+							 config_enum_lookup_by_value(gconf,
+														 *GUC_VARIABLE_ENUM(gconf)));
 			}
 			break;
 	}
 
 	do_serialize(destptr, maxbytes, "%s",
-				 (gconf->sourcefile ? gconf->sourcefile : ""));
+				 (GUC_SOURCEFILE(gconf) ? GUC_SOURCEFILE(gconf) : ""));
 
-	if (gconf->sourcefile && gconf->sourcefile[0])
-		do_serialize_binary(destptr, maxbytes, &gconf->sourceline,
-							sizeof(gconf->sourceline));
+	if (GUC_SOURCEFILE(gconf) && GUC_SOURCEFILE(gconf)[0])
+	{
+		int			sourceline = GUC_SOURCELINE(gconf);
 
-	do_serialize_binary(destptr, maxbytes, &gconf->source,
-						sizeof(gconf->source));
-	do_serialize_binary(destptr, maxbytes, &gconf->scontext,
-						sizeof(gconf->scontext));
-	do_serialize_binary(destptr, maxbytes, &gconf->srole,
-						sizeof(gconf->srole));
+		do_serialize_binary(destptr, maxbytes, &sourceline,
+							sizeof(sourceline));
+	}
+
+	{
+		GucSource	source = GUC_SOURCE(gconf);
+		GucContext	scontext = GUC_SCONTEXT(gconf);
+		Oid			srole = GUC_SROLE(gconf);
+
+		do_serialize_binary(destptr, maxbytes, &source, sizeof(source));
+		do_serialize_binary(destptr, maxbytes, &scontext, sizeof(scontext));
+		do_serialize_binary(destptr, maxbytes, &srole, sizeof(srole));
+	}
 }
 
 /*
@@ -6069,8 +7902,9 @@ SerializeGUCState(Size maxsize, char *start_address)
 	/* We need only consider GUCs with source not PGC_S_DEFAULT */
 	dlist_foreach(iter, &guc_nondef_list)
 	{
-		struct config_generic *gconf = dlist_container(struct config_generic,
-													   nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 
 		serialize_variable(&curptr, &bytes_left, gconf);
 	}
@@ -6185,8 +8019,9 @@ RestoreGUCState(void *gucstate)
 	 */
 	dlist_foreach_modify(iter, &guc_nondef_list)
 	{
-		struct config_generic *gconf = dlist_container(struct config_generic,
-													   nondef_link, iter.cur);
+		config_generic_cold_state *cold = dlist_container(config_generic_cold_state,
+														  nondef_link, iter.cur);
+		struct config_generic *gconf = GUC_COLD_STATE_RECORD(cold);
 
 		/* Do nothing if non-shippable or if already at PGC_S_DEFAULT. */
 		if (can_skip_gucvar(gconf))
@@ -6200,10 +8035,10 @@ RestoreGUCState(void *gucstate)
 		 * pointers.  We also have to be sure to take it out of any lists it's
 		 * in.
 		 */
-		Assert(gconf->stack == NULL);
-		guc_free(gconf->extra);
-		guc_free(gconf->last_reported);
-		guc_free(gconf->sourcefile);
+		Assert(GUC_STACK(gconf) == NULL);
+		guc_free(GUC_EXTRA(gconf));
+		clear_last_reported(gconf);
+		guc_free(GUC_SOURCEFILE(gconf));
 		switch (gconf->vartype)
 		{
 			case PGC_BOOL:
@@ -6214,16 +8049,17 @@ RestoreGUCState(void *gucstate)
 				break;
 			case PGC_STRING:
 				{
-					struct config_string *conf = &gconf->_string;
-
-					guc_free(*conf->variable);
-					if (conf->reset_val && conf->reset_val != *conf->variable)
-						guc_free(conf->reset_val);
+					guc_free_string_value(gconf,
+										  *GUC_VARIABLE_STRING(gconf));
+					if (GUC_RESET_STRING(gconf) &&
+						GUC_RESET_STRING(gconf) != *GUC_VARIABLE_STRING(gconf))
+						guc_free_string_value(gconf,
+											  GUC_RESET_STRING(gconf));
 					break;
 				}
 		}
-		if (gconf->reset_extra && gconf->reset_extra != gconf->extra)
-			guc_free(gconf->reset_extra);
+		if (GUC_RESET_EXTRA(gconf) && GUC_RESET_EXTRA(gconf) != GUC_EXTRA(gconf))
+			guc_free(GUC_RESET_EXTRA(gconf));
 		/* Remove it from any lists it's in. */
 		RemoveGUCFromLists(gconf);
 		/* Now we can reset the struct to PGS_S_DEFAULT state. */

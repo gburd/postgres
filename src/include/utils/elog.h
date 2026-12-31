@@ -15,8 +15,10 @@
 #define ELOG_H
 
 #include <setjmp.h>
+#include <sys/time.h>
 
 #include "lib/stringinfo.h"
+#include "utils/backend_runtime_current.h"
 
 /* We cannot include nodes.h yet, so forward-declare struct Node */
 struct Node;
@@ -315,7 +317,30 @@ typedef struct ErrorContextCallback
 	void	   *arg;
 } ErrorContextCallback;
 
-extern PGDLLIMPORT ErrorContextCallback *error_context_stack;
+#ifndef PgCurrentErrorContextStackRef
+extern ErrorContextCallback **PgCurrentErrorContextStackRef(void);
+#endif
+#define error_context_stack \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentErrorContextStackHotRef, \
+									   CurrentPgExecution, \
+									   PgCurrentErrorContextStackRef))
+
+#ifndef PgCurrentExceptionStackRef
+extern sigjmp_buf **PgCurrentExceptionStackRef(void);
+#endif
+#ifndef FRONTEND
+static inline sigjmp_buf **
+PgCurrentExceptionStackRefFast(void)
+{
+	return PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentExceptionStackHotRef,
+											CurrentPgExecution,
+											PgCurrentExceptionStackRef);
+}
+
+#define PG_exception_stack (*PgCurrentExceptionStackRefFast())
+#else
+#define PG_exception_stack (*PgCurrentExceptionStackRef())
+#endif
 
 
 /*----------
@@ -424,8 +449,6 @@ extern PGDLLIMPORT ErrorContextCallback *error_context_stack;
 #define PG_RE_THROW()  \
 	pg_re_throw()
 
-extern PGDLLIMPORT sigjmp_buf *PG_exception_stack;
-
 
 /* Stuff that error handlers might want to use */
 
@@ -470,6 +493,27 @@ typedef struct ErrorData
 } ErrorData;
 
 extern void EmitErrorReport(void);
+#ifndef PgCurrentErrorDataArray
+extern ErrorData *PgCurrentErrorDataArray(void);
+#endif
+#ifndef PgCurrentErrorDataCompleteArray
+extern bool *PgCurrentErrorDataCompleteArray(void);
+#endif
+#ifndef PgCurrentErrorDataStackDepthRef
+extern int *PgCurrentErrorDataStackDepthRef(void);
+#endif
+#ifndef PgCurrentErrorRecursionDepthRef
+extern int *PgCurrentErrorRecursionDepthRef(void);
+#endif
+#ifndef PgCurrentSavedTimevalRef
+extern struct timeval *PgCurrentSavedTimevalRef(void);
+#endif
+#ifndef PgCurrentSavedTimevalSetRef
+extern bool *PgCurrentSavedTimevalSetRef(void);
+#endif
+#ifndef PgCurrentFormattedLogTime
+extern char *PgCurrentFormattedLogTime(void);
+#endif
 extern ErrorData *CopyErrorData(void);
 extern void FreeErrorData(ErrorData *edata);
 extern void FlushErrorState(void);
@@ -494,7 +538,10 @@ typedef enum
 	PGERROR_VERBOSE,			/* all the facts, ma'am */
 }			PGErrorVerbosity;
 
-extern PGDLLIMPORT int Log_error_verbosity;
+#ifndef PgCurrentLogErrorVerbosityRef
+extern int *PgCurrentLogErrorVerbosityRef(void);
+#endif
+#define Log_error_verbosity (*PgCurrentLogErrorVerbosityRef())
 extern PGDLLIMPORT char *Log_line_prefix;
 extern PGDLLIMPORT int Log_destination;
 extern PGDLLIMPORT char *Log_destination_string;

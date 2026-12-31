@@ -945,8 +945,9 @@ HeapTupleClearHeapOnly(const HeapTupleData *tuple)
 	HeapTupleHeaderClearHeapOnly(tuple->t_data);
 }
 
-/* GUC variable, in common/heaptuple.c */
-extern PGDLLIMPORT int composite_type_mismatch;
+/* GUC variable, per session; see PgSessionMiscGUCState */
+extern int *PgCurrentCompositeTypeMismatchRef(void);
+#define composite_type_mismatch (*PgCurrentCompositeTypeMismatchRef())
 
 /* possible values for composite_type_mismatch */
 typedef enum CompositeTypeMismatchOptions

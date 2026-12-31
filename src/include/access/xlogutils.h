@@ -13,6 +13,7 @@
 
 #include "access/xlogreader.h"
 #include "storage/bufmgr.h"
+#include "utils/backend_runtime.h"
 
 /* GUC variable */
 extern PGDLLIMPORT bool ignore_invalid_pages;
@@ -24,7 +25,7 @@ extern PGDLLIMPORT bool ignore_invalid_pages;
  * potentially perform work during recovery should check RecoveryInProgress().
  * See XLogCtl notes in xlog.c.
  */
-extern PGDLLIMPORT bool InRecovery;
+#define InRecovery (PgCurrentRecoveryState()->in_recovery)
 
 /*
  * Like InRecovery, standbyState is only valid in the startup process.
@@ -55,7 +56,8 @@ typedef enum
 	STANDBY_SNAPSHOT_READY,
 } HotStandbyState;
 
-extern PGDLLIMPORT HotStandbyState standbyState;
+#define standbyState \
+	(*(HotStandbyState *) &PgCurrentRecoveryState()->standby_state)
 
 #define InHotStandby (standbyState >= STANDBY_SNAPSHOT_PENDING)
 

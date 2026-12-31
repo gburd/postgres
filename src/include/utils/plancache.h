@@ -36,7 +36,10 @@ typedef enum
 }			PlanCacheMode;
 
 /* GUC parameter */
-extern PGDLLIMPORT int plan_cache_mode;
+#ifndef PgCurrentPlanCacheModeRef
+extern int *PgCurrentPlanCacheModeRef(void);
+#endif
+#define plan_cache_mode (*PgCurrentPlanCacheModeRef())
 
 /* Optional callback to editorialize on rewritten parse trees */
 typedef void (*PostRewriteHook) (List *querytree_list, void *arg);

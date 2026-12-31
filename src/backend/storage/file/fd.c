@@ -97,11 +97,13 @@
 #include "storage/aio.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/resowner.h"
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
+#include "../../utils/init/backend_runtime_internal.h"
 
 /* Define PG_FLUSH_DATA_WORKS if we have an implementation for pg_flush_data */
 #if defined(HAVE_SYNC_FILE_RANGE)
@@ -217,19 +219,19 @@ typedef struct vfd
  * needed.  'File' values are indexes into this array.
  * Note that VfdCache[0] is not a usable VFD, just a list header.
  */
-static Vfd *VfdCache;
-static Size SizeVfdCache = 0;
+#define VfdCache (*(Vfd **) PgCurrentVfdCacheRef())
+#define SizeVfdCache (*PgCurrentSizeVfdCacheRef())
 
 /*
  * Number of file descriptors known to be in use by VFD entries.
  */
-static int	nfile = 0;
+#define nfile (*PgCurrentNFileRef())
 
 /*
  * Flag to tell whether it's worth scanning VfdCache looking for temp files
  * to close
  */
-static bool have_xact_temporary_files = false;
+#define have_xact_temporary_files (*PgCurrentHaveXactTemporaryFilesRef())
 
 /*
  * Tracks the total size of all temporary files.  Note: when temp_file_limit
@@ -237,11 +239,11 @@ static bool have_xact_temporary_files = false;
  * than INT_MAX kilobytes.  When not enforcing, it could theoretically
  * overflow, but we don't care.
  */
-static uint64 temporary_files_size = 0;
+#define current_temporary_files_size (*PgCurrentTemporaryFilesSizeRef())
 
 /* Temporary file access initialized and not yet shut down? */
 #ifdef USE_ASSERT_CHECKING
-static bool temporary_files_allowed = false;
+#define temporary_files_allowed (*PgCurrentTemporaryFilesAllowedRef())
 #endif
 
 /*
@@ -268,20 +270,20 @@ typedef struct
 	}			desc;
 } AllocateDesc;
 
-static int	numAllocatedDescs = 0;
-static int	maxAllocatedDescs = 0;
-static AllocateDesc *allocatedDescs = NULL;
+#define numAllocatedDescs (*PgCurrentNumAllocatedDescsRef())
+#define maxAllocatedDescs (*PgCurrentMaxAllocatedDescsRef())
+#define allocatedDescs (*(AllocateDesc **) PgCurrentAllocatedDescsRef())
 
 /*
  * Number of open "external" FDs reported to Reserve/ReleaseExternalFD.
  */
-static int	numExternalFDs = 0;
+#define numExternalFDs (*PgCurrentNumExternalFDsRef())
 
 /*
  * Number of temporary files opened during the current session;
  * this is used in generation of tempfile names.
  */
-static long tempFileCounter = 0;
+#define tempFileCounter (*PgCurrentTempFileCounterRef())
 
 /*
  * Array of OIDs of temp tablespaces.  (Some entries may be InvalidOid,
@@ -289,9 +291,9 @@ static long tempFileCounter = 0;
  * When numTempTableSpaces is -1, this has not been set in the current
  * transaction.
  */
-static Oid *tempTableSpaces = NULL;
-static int	numTempTableSpaces = -1;
-static int	nextTempTableSpace = 0;
+#define tempTableSpaces (*PgCurrentTempTableSpaceOidsRef())
+#define numTempTableSpaces (*PgCurrentNumTempTableSpacesRef())
+#define nextTempTableSpace (*PgCurrentNextTempTableSpaceRef())
 
 
 /*--------------------
@@ -381,6 +383,77 @@ static inline void
 ResourceOwnerForgetFile(ResourceOwner owner, File file)
 {
 	ResourceOwnerForget(owner, Int32GetDatum(file), &file_resowner_desc);
+}
+
+void
+PgBackendResetFileAccessClosedState(PgBackendStorageState *storage)
+{
+	Vfd		   *vfd_cache;
+	AllocateDesc *allocated_descs;
+	Index		i;
+
+	Assert(storage != NULL);
+
+	vfd_cache = (Vfd *) storage->vfd_cache;
+	if (vfd_cache != NULL)
+	{
+		for (i = 1; i < storage->size_vfd_cache; i++)
+		{
+			Vfd		   *vfdP = &vfd_cache[i];
+
+			if (vfdP->fd != VFD_CLOSED)
+			{
+				pgaio_closing_fd(vfdP->fd);
+				(void) close(vfdP->fd);
+				vfdP->fd = VFD_CLOSED;
+			}
+
+			if ((vfdP->fdstate & FD_DELETE_AT_CLOSE) &&
+				vfdP->fileName != NULL)
+				(void) unlink(vfdP->fileName);
+
+			if (vfdP->fileName != NULL)
+			{
+				free(vfdP->fileName);
+				vfdP->fileName = NULL;
+			}
+		}
+
+		free(vfd_cache);
+	}
+
+	allocated_descs = (AllocateDesc *) storage->allocated_descs;
+	if (allocated_descs != NULL)
+	{
+		for (i = 0; i < storage->num_allocated_descs; i++)
+		{
+			switch (allocated_descs[i].kind)
+			{
+				case AllocateDescFile:
+					(void) fclose(allocated_descs[i].desc.file);
+					break;
+				case AllocateDescPipe:
+					(void) pclose(allocated_descs[i].desc.file);
+					break;
+				case AllocateDescDir:
+					(void) closedir(allocated_descs[i].desc.dir);
+					break;
+				case AllocateDescRawFD:
+					pgaio_closing_fd(allocated_descs[i].desc.fd);
+					(void) close(allocated_descs[i].desc.fd);
+					break;
+			}
+		}
+
+		free(allocated_descs);
+	}
+
+	storage->vfd_cache = NULL;
+	storage->size_vfd_cache = 0;
+	storage->num_allocated_descs = 0;
+	storage->max_allocated_descs = 0;
+	storage->allocated_descs = NULL;
+	storage->num_external_fds = 0;
 }
 
 /*
@@ -1804,7 +1877,13 @@ OpenTemporaryFileInTablespace(Oid tblspcOid, bool rejectError)
 	 * Generate a tempfile name that should be unique within the current
 	 * database instance.
 	 */
-	snprintf(tempfilepath, sizeof(tempfilepath), "%s/%s%d.%ld",
+	if (CurrentPgBackend != NULL)
+		snprintf(tempfilepath, sizeof(tempfilepath),
+				 "%s/%s%d." UINT64_FORMAT ".%ld",
+				 tempdirpath, PG_TEMP_FILE_PREFIX, MyProcPid,
+				 PgCurrentBackendId(), tempFileCounter++);
+	else
+		snprintf(tempfilepath, sizeof(tempfilepath), "%s/%s%d.%ld",
 			 tempdirpath, PG_TEMP_FILE_PREFIX, MyProcPid, tempFileCounter++);
 
 	/*
@@ -2002,7 +2081,7 @@ FileClose(File file)
 	if (vfdP->fdstate & FD_TEMP_FILE_LIMIT)
 	{
 		/* Subtract its size from current usage (do first in case of error) */
-		temporary_files_size -= vfdP->fileSize;
+		current_temporary_files_size -= vfdP->fileSize;
 		vfdP->fileSize = 0;
 	}
 
@@ -2267,7 +2346,7 @@ FileWriteV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 		if (past_write > vfdP->fileSize)
 		{
-			uint64		newTotal = temporary_files_size;
+			uint64		newTotal = current_temporary_files_size;
 
 			newTotal += past_write - vfdP->fileSize;
 			if (newTotal > (uint64) temp_file_limit * (uint64) 1024)
@@ -2295,7 +2374,7 @@ retry:
 		errno = ENOSPC;
 
 		/*
-		 * Maintain fileSize and temporary_files_size if it's a temp file.
+		 * Maintain fileSize and current_temporary_files_size if it's a temp file.
 		 */
 		if (vfdP->fdstate & FD_TEMP_FILE_LIMIT)
 		{
@@ -2303,7 +2382,7 @@ retry:
 
 			if (past_write > vfdP->fileSize)
 			{
-				temporary_files_size += past_write - vfdP->fileSize;
+				current_temporary_files_size += past_write - vfdP->fileSize;
 				vfdP->fileSize = past_write;
 			}
 		}
@@ -2450,6 +2529,8 @@ retry:
 pgoff_t
 FileSize(File file)
 {
+	pgoff_t		returnCode;
+
 	Assert(FileIsValid(file));
 
 	DO_DB(elog(LOG, "FileSize %d (%s)",
@@ -2461,7 +2542,15 @@ FileSize(File file)
 			return (pgoff_t) -1;
 	}
 
-	return lseek(VfdCache[file].fd, 0, SEEK_END);
+	/*
+	 * A File belongs to one backend, even if backends are threads, so nobody
+	 * else uses this file position.
+	 */
+	returnCode = lseek(VfdCache[file].fd, 0, SEEK_END);
+	if (returnCode < 0)
+		return (pgoff_t) -1;
+
+	return returnCode;
 }
 
 int
@@ -2486,7 +2575,7 @@ FileTruncate(File file, pgoff_t offset, uint32 wait_event_info)
 	{
 		/* adjust our state for truncation of a temp file */
 		Assert(VfdCache[file].fdstate & FD_TEMP_FILE_LIMIT);
-		temporary_files_size -= VfdCache[file].fileSize - offset;
+		current_temporary_files_size -= VfdCache[file].fileSize - offset;
 		VfdCache[file].fileSize = offset;
 	}
 

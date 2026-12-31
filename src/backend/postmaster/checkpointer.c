@@ -66,6 +66,7 @@
 #include "storage/spin.h"
 #include "storage/subsystems.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
@@ -172,16 +173,24 @@ double		CheckPointCompletionTarget = 0.9;
 /*
  * Private state
  */
-static bool ckpt_active = false;
-static volatile sig_atomic_t ShutdownXLOGPending = false;
+#define ckpt_active \
+	(PgCurrentMaintenanceWorkerState()->ckpt_active)
 
 /* these values are valid when ckpt_active is true: */
-static pg_time_t ckpt_start_time;
-static XLogRecPtr ckpt_start_recptr;
-static double ckpt_cached_elapsed;
+#define ckpt_start_time \
+	(PgCurrentMaintenanceWorkerState()->ckpt_start_time)
+#define ckpt_start_recptr \
+	(PgCurrentMaintenanceWorkerState()->ckpt_start_recptr)
+#define ckpt_cached_elapsed \
+	(PgCurrentMaintenanceWorkerState()->ckpt_cached_elapsed)
 
-static pg_time_t last_checkpoint_time;
-static pg_time_t last_xlog_switch_time;
+#define last_checkpoint_time \
+	(PgCurrentMaintenanceWorkerState()->last_checkpoint_time)
+#define last_xlog_switch_time \
+	(PgCurrentMaintenanceWorkerState()->last_xlog_switch_time)
+
+#define checkpointer_context \
+	(PgCurrentMaintenanceWorkerState()->checkpointer_context)
 
 /* Prototypes for private functions */
 
@@ -206,11 +215,12 @@ void
 CheckpointerMain(const void *startup_data, size_t startup_data_len)
 {
 	sigjmp_buf	local_sigjmp_buf;
-	MemoryContext checkpointer_context;
+	bool		threaded_worker;
 
 	Assert(startup_data_len == 0);
 
 	AuxiliaryProcessMainCommon();
+	threaded_worker = PgRuntimeIsThreadBacked(CurrentPgRuntime);
 
 	CheckpointerShmem->checkpointer_pid = MyProcPid;
 
@@ -222,14 +232,17 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 	 * want to wait for the backends to exit, whereupon the postmaster will
 	 * tell us it's okay to shut down (via SIGUSR2).
 	 */
-	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGINT, ReqShutdownXLOG);
-	pqsignal(SIGTERM, PG_SIG_IGN);	/* ignore SIGTERM */
-	/* SIGQUIT handler was already set up by InitPostmasterChild */
-	pqsignal(SIGALRM, PG_SIG_IGN);
-	pqsignal(SIGPIPE, PG_SIG_IGN);
-	pqsignal(SIGUSR1, procsignal_sigusr1_handler);
-	pqsignal(SIGUSR2, SignalHandlerForShutdownRequest);
+	if (!threaded_worker)
+	{
+		pqsignal(SIGHUP, SignalHandlerForConfigReload);
+		pqsignal(SIGINT, ReqShutdownXLOG);
+		pqsignal(SIGTERM, PG_SIG_IGN);	/* ignore SIGTERM */
+		/* SIGQUIT handler was already set up by InitPostmasterChild */
+		pqsignal(SIGALRM, PG_SIG_IGN);
+		pqsignal(SIGPIPE, PG_SIG_IGN);
+		pqsignal(SIGUSR1, procsignal_sigusr1_handler);
+		pqsignal(SIGUSR2, SignalHandlerForShutdownRequest);
+	}
 
 	/*
 	 * Initialize so that first time-driven event happens at the correct time.
@@ -255,9 +268,10 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 	 * possible memory leaks.  Formerly this code just ran in
 	 * TopMemoryContext, but resetting that would be a really bad idea.
 	 */
-	checkpointer_context = AllocSetContextCreate(TopMemoryContext,
-												 "Checkpointer",
-												 ALLOCSET_DEFAULT_SIZES);
+	checkpointer_context =
+		PgRuntimeGetOwnedMemoryContextWithSizes(&checkpointer_context,
+												"Checkpointer",
+												ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(checkpointer_context);
 
 	/*
@@ -346,7 +360,8 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 	/*
 	 * Unblock signals (they were blocked when the postmaster forked us)
 	 */
-	sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
+	if (!threaded_worker)
+		sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
 
 	/*
 	 * Ensure all shared memory values are set correctly for the config. Doing
@@ -377,7 +392,7 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 		AbsorbSyncRequests();
 
 		ProcessCheckpointerInterrupts();
-		if (ShutdownXLOGPending || ShutdownRequestPending)
+		if (CheckpointerShutdownXLOGPending || ShutdownRequestPending)
 			break;
 
 		/*
@@ -554,7 +569,7 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 			 * latch might have been reset (e.g. in CheckpointWriteDelay).
 			 */
 			ProcessCheckpointerInterrupts();
-			if (ShutdownXLOGPending || ShutdownRequestPending)
+			if (CheckpointerShutdownXLOGPending || ShutdownRequestPending)
 				break;
 		}
 
@@ -607,7 +622,7 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 	 */
 	ExitOnAnyError = true;
 
-	if (ShutdownXLOGPending)
+	if (CheckpointerShutdownXLOGPending)
 	{
 		/*
 		 * Close down the database.
@@ -625,7 +640,7 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 		 * Tell postmaster that we're done.
 		 */
 		SendPostmasterSignal(PMSIGNAL_XLOG_IS_SHUTDOWN);
-		ShutdownXLOGPending = false;
+		CheckpointerShutdownXLOGPending = false;
 	}
 
 	/*
@@ -659,8 +674,13 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 static void
 ProcessCheckpointerInterrupts(void)
 {
+	PgCurrentBackendApplyInterrupts();
+
 	if (ProcSignalBarrierPending)
 		ProcessProcSignalBarrier();
+
+	if (ProcDiePending)
+		proc_exit(1);
 
 	if (ConfigReloadPending)
 	{
@@ -796,11 +816,18 @@ CheckpointWriteDelay(int flags, double progress)
 		return;
 
 	/*
+	 * A shutdown request arrives in the interrupt mailbox, not by a signal
+	 * handler setting the flags below, so consume it here.  Otherwise a
+	 * spread checkpoint keeps napping on schedule after a fast shutdown.
+	 */
+	PgCurrentBackendApplyInterrupts();
+
+	/*
 	 * Perform the usual duties and take a nap, unless we're behind schedule,
 	 * in which case we just try to catch up as quickly as possible.
 	 */
 	if (!(flags & CHECKPOINT_FAST) &&
-		!ShutdownXLOGPending &&
+	!CheckpointerShutdownXLOGPending &&
 		!ShutdownRequestPending &&
 		!FastCheckpointRequested() &&
 		IsCheckpointOnSchedule(progress))
@@ -938,7 +965,8 @@ IsCheckpointOnSchedule(double progress)
 static void
 ReqShutdownXLOG(SIGNAL_ARGS)
 {
-	ShutdownXLOGPending = true;
+	RaiseInterrupt(PG_BACKEND_INTERRUPT_CHECKPOINTER_SHUTDOWN_XLOG);
+	CheckpointerShutdownXLOGPending = true;
 	SetLatch(MyLatch);
 }
 

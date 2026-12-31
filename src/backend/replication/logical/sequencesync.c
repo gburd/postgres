@@ -63,6 +63,7 @@
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "utils/acl.h"
+#include "utils/backend_runtime.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -84,7 +85,14 @@ typedef enum CopySeqResult
 	COPYSEQ_SKIPPED
 } CopySeqResult;
 
-static List *seqinfos = NIL;
+#define seqinfos (PgCurrentLogicalReplicationState()->seqinfos)
+
+static void
+ProcessSequenceSyncConfigReload(void)
+{
+	ConfigReloadPending = false;
+	ProcessConfigFile(PGC_SIGHUP);
+}
 
 /*
  * Apply worker determines if sequence synchronization is needed.
@@ -638,10 +646,7 @@ copy_sequences(WalReceiverConn *conn)
 			CHECK_FOR_INTERRUPTS();
 
 			if (ConfigReloadPending)
-			{
-				ConfigReloadPending = false;
-				ProcessConfigFile(PGC_SIGHUP);
-			}
+				ProcessSequenceSyncConfigReload();
 
 			/*
 			 * Set up callback to identify the sequence in error messages.

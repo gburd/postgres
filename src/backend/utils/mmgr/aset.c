@@ -47,6 +47,7 @@
 #include "postgres.h"
 
 #include "port/pg_bitutils.h"
+#include "utils/backend_runtime.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/memutils_internal.h"
@@ -247,23 +248,39 @@ typedef struct AllocBlockData
 /* Check if the block is the keeper block of the given allocation set */
 #define IsKeeperBlock(set, block) ((block) == (KeeperBlock(set)))
 
-typedef struct AllocSetFreeList
-{
-	int			num_free;		/* current list length */
-	AllocSetContext *first_free;	/* list header */
-} AllocSetFreeList;
+typedef PgBackendAllocSetFreeList AllocSetFreeList;
 
 /* context_freelists[0] is for default params, [1] for small params */
-static AllocSetFreeList context_freelists[2] =
-{
-	{
-		0, NULL
-	},
-	{
-		0, NULL
-	}
-};
+#define context_freelists \
+	(PgCurrentAllocSetContextFreeLists())
 
+void
+AllocSetFreeContextFreelists(PgBackendAllocSetFreeList *freelists,
+							 int nfreelists)
+{
+	Assert(freelists != NULL);
+	Assert(nfreelists >= 0);
+
+	for (int i = 0; i < nfreelists; i++)
+	{
+		AllocSetFreeList *freelist = &freelists[i];
+
+		while (freelist->first_free != NULL)
+		{
+			AllocSetContext *oldset = freelist->first_free;
+
+			freelist->first_free = (AllocSetContext *) oldset->header.nextchild;
+			freelist->num_free--;
+
+			/* Destroy the context's vpool --- see notes in AllocSetDelete(). */
+			VALGRIND_DESTROY_MEMPOOL(oldset);
+
+			/* All that remains is to free the header/initial block. */
+			free(oldset);
+		}
+		Assert(freelist->num_free == 0);
+	}
+}
 
 /* ----------
  * AllocSetFreeIndex -

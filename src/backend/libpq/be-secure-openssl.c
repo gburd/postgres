@@ -894,7 +894,7 @@ be_tls_open_server(Port *port)
 	int			waitfor;
 	unsigned long ecode;
 	bool		give_proto_hint;
-	static struct CallbackErr err_context;
+	struct CallbackErr err_context;
 
 	Assert(!port->ssl);
 	Assert(!port->peer);
@@ -962,6 +962,12 @@ be_tls_open_server(Port *port)
 	}
 #endif
 
+	/*
+	 * The verify callback runs only inside SSL_accept() below, so a local is
+	 * enough; renegotiation is disabled, so it cannot run later.  It must not
+	 * be static: SSL_accept() can wait on the socket, and another backend
+	 * thread could start its own handshake meanwhile.
+	 */
 	err_context.cert_errdetail = NULL;
 	SSL_set_ex_data(port->ssl, 0, &err_context);
 
@@ -1091,6 +1097,9 @@ aloop:
 		return -1;
 	}
 
+	/* Don't leave the SSL object pointing at our stack. */
+	SSL_set_ex_data(port->ssl, 0, NULL);
+
 	/* Get the protocol selected by ALPN */
 	port->alpn_used = false;
 	{
@@ -1195,7 +1204,8 @@ aloop:
 			}
 			return -1;
 		}
-		peer_dn = MemoryContextAlloc(TopMemoryContext, bio_buf->length + 1);
+		peer_dn = MemoryContextAlloc(GetMemoryChunkContext(port),
+									 bio_buf->length + 1);
 		memcpy(peer_dn, bio_buf->data, bio_buf->length);
 		len = bio_buf->length;
 		BIO_free(bio);

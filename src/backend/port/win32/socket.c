@@ -14,18 +14,16 @@
 #include "postgres.h"
 
 /*
- * Indicate if pgwin32_recv() and pgwin32_send() should operate
- * in non-blocking mode.
+ * Indicate if pgwin32_recv() and pgwin32_send() should operate in
+ * non-blocking mode.
  *
  * Since the socket emulation layer always sets the actual socket to
- * non-blocking mode in order to be able to deliver signals, we must
- * specify this in a separate flag if we actually need non-blocking
- * operation.
+ * non-blocking mode in order to be able to deliver signals, we must specify
+ * this in a separate flag if we actually need non-blocking operation.
  *
- * This flag changes the behaviour *globally* for all socket operations,
- * so it should only be set for very short periods of time.
+ * This flag affects every socket operation of the current connection, so it
+ * should be set only for very short periods of time.
  */
-int			pgwin32_noblock = 0;
 
 /* Undef the macros defined in win32.h, so we can access system functions */
 #undef socket

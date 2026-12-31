@@ -66,6 +66,7 @@
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "storage/fd.h"
+#include "storage/latch.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procsignal.h"
@@ -77,6 +78,7 @@
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/backend_runtime.h"
 #include "utils/guc_hooks.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
@@ -86,29 +88,18 @@
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
+#include "utils/wait_event.h"
 
-/* ----------------
- *		global variables
- * ----------------
+/*
+ * Log_disconnections, log_statement, and PostAuthDelay live in
+ * PgSessionConnectionGUCState.  Public names remain source-compatible lvalue
+ * macros from tcopprot.h.
  */
-const char *debug_query_string; /* client-supplied query string */
 
-/* Note: whereToSendOutput is initialized for the bootstrap/standalone case */
-CommandDest whereToSendOutput = DestDebug;
-
-/* flag for logging end of session */
-bool		Log_disconnections = false;
-
-int			log_statement = LOGSTMT_NONE;
-
-/* wait N seconds to allow attach from a debugger */
-int			PostAuthDelay = 0;
-
-/* Time between checks that the client is still connected. */
-int			client_connection_check_interval = 0;
-
-/* flags for non-system relation kinds to restrict use */
-int			restrict_nonsystem_relation_kind;
+/*
+ * restrict_nonsystem_relation_kind also lives in
+ * PgSessionConnectionGUCState.
+ */
 
 /*
  * Include signal sender PID/UID in the server log when available
@@ -141,37 +132,33 @@ typedef struct BindParamCbData
  * Flag to keep track of whether we have started a transaction.
  * For extended query protocol this has to be remembered across messages.
  */
-static bool xact_started = false;
+#define xact_started (CurrentPgSession->loop_state.transaction_started)
 
 /*
  * Flag to indicate that we are doing the outer loop's read-from-client,
  * as opposed to any random read from client that might happen within
  * commands like COPY FROM STDIN.
  */
-static bool DoingCommandRead = false;
-
-/*
- * Flags to implement skip-till-Sync-after-error behavior for messages of
- * the extended query protocol.
- */
-static bool doing_extended_query_message = false;
-static bool ignore_till_sync = false;
+#define DoingCommandRead \
+	(*PG_RUNTIME_CURRENT_HOT_FIELD_REF(PgCurrentDoingCommandReadHotRef, \
+									   CurrentPgSession, \
+									   PgCurrentDoingCommandReadRef))
 
 /*
  * If an unnamed prepared statement exists, it's stored here.
  * We keep it separate from the hashtable kept by commands/prepare.c
  * in order to reduce overhead for short-lived queries.
  */
-static CachedPlanSource *unnamed_stmt_psrc = NULL;
+#define unnamed_stmt_psrc (*PgCurrentUnnamedStmtPsrcRef())
 
 /* assorted command-line switches */
-static const char *userDoption = NULL;	/* -D switch */
-static bool EchoQuery = false;	/* -E switch */
-static bool UseSemiNewlineNewline = false;	/* -j switch */
+#define userDoption (*PgCurrentUserDOptionRef())	/* -D switch */
+#define EchoQuery (*PgCurrentEchoQueryRef())	/* -E switch */
+#define UseSemiNewlineNewline (*PgCurrentUseSemiNewlineNewlineRef())	/* -j switch */
 
 /* reused buffer to pass to SendRowDescriptionMessage() */
-static MemoryContext row_description_context = NULL;
-static StringInfoData row_description_buf;
+#define current_row_description_context (*PgCurrentRowDescriptionContextRef())
+#define current_row_description_buf (*PgCurrentRowDescriptionBufRef())
 
 /* ----------------------------------------------------------------
  *		decls for routines only used in this file
@@ -179,8 +166,15 @@ static StringInfoData row_description_buf;
  */
 static int	InteractiveBackend(StringInfo inBuf);
 static int	interactive_getc(void);
-static int	SocketBackend(StringInfo inBuf);
-static int	ReadCommand(StringInfo inBuf);
+static pg_always_inline int SocketBackend(PgSession *session,
+													StringInfo inBuf);
+static pg_noinline int SocketBackendHandleEOF(void);
+static pg_always_inline int SocketBackendReadMessageBody(PgSession *session,
+																   StringInfo inBuf,
+																   int qtype,
+																   volatile uint32 *query_cancel_holdoff_count);
+static pg_always_inline int ReadCommand(PgSession *session,
+												  StringInfo inBuf);
 static void forbidden_in_wal_sender(char firstchar);
 static bool check_log_statement(List *stmt_list);
 static char *truncate_query_log(const char *query);
@@ -196,9 +190,115 @@ static void drop_unnamed_stmt(void);
 static void ProcessRecoveryConflictInterrupts(void);
 static void ProcessRecoveryConflictInterrupt(RecoveryConflictReason reason);
 static void report_recovery_conflict(RecoveryConflictReason reason);
+static void PgSessionLoopStateInit(PgSessionLoopState *state);
+static void PgSessionRecoverError(PgSession *session);
+static pg_always_inline void PgSessionStepUnprotected(PgSession *session);
 static void log_disconnections(int code, Datum arg);
 static void enable_statement_timeout(void);
 static void disable_statement_timeout(void);
+
+static inline volatile uint32 *
+SocketBackendQueryCancelHoldoffRef(PgSession *session)
+{
+	PgBackend  *backend = session->backend;
+
+	if (likely(backend != NULL))
+		return &backend->interrupt_holdoffs.query_cancel_holdoff_count;
+
+	return PgCurrentQueryCancelHoldoffCountRef();
+}
+
+static inline PgBackendPendingInterruptState *
+ClientPendingInterruptState(PgBackend *backend)
+{
+	if (likely(backend != NULL))
+		return &backend->pending_interrupts;
+
+	return PgCurrentPendingInterruptStateRefFast();
+}
+
+static inline bool
+ClientBackendInterruptsPending(PgBackend *backend)
+{
+	if (likely(backend != NULL))
+		return pg_atomic_read_u32(&backend->interrupts.pending_mask) != 0;
+
+	return PgThreadedInterruptsPendingFast();
+}
+
+static inline bool
+ClientInterruptsPending(PgBackend *backend,
+						PgBackendPendingInterruptState *pending_state)
+{
+#ifdef WIN32
+	if (unlikely(UNBLOCKED_SIGNAL_QUEUE()))
+		pgwin32_dispatch_queued_signals();
+#endif
+	return unlikely(pending_state->interrupt_pending ||
+					ClientBackendInterruptsPending(backend));
+}
+
+/*
+ * A threaded backend receives SIGTERM and the like as bits in its interrupt
+ * mailbox, which reach the pending flags only when applied; a process
+ * backend's signal handler sets the flags at once.  Apply the mailbox before
+ * the client read and write paths test proc_die_pending, so that a backend
+ * blocked on the client outside a command read (the startup packet, an
+ * authentication exchange, a stuck write) notices it is asked to die.
+ */
+static inline void
+ClientApplyMailboxInterrupts(PgBackend *backend)
+{
+	if (ClientBackendInterruptsPending(backend))
+		PgCurrentBackendApplyInterrupts();
+}
+
+static inline bool
+ClientInterruptsCanProcessProcDie(PgBackend *backend)
+{
+	if (likely(backend != NULL))
+		return backend->interrupt_holdoffs.interrupt_holdoff_count == 0 &&
+			backend->interrupt_holdoffs.crit_section_count == 0;
+
+	return InterruptHoldoffCount == 0 && CritSectionCount == 0;
+}
+
+static inline bool
+ClientReadDoingCommandRead(PgBackend *backend)
+{
+	PgSession  *session;
+
+	if (likely(backend != NULL))
+	{
+		session = backend->session;
+		if (likely(session != NULL))
+			return session->loop_state.doing_command_read;
+	}
+
+	session = CurrentPgSession;
+	if (likely(session != NULL))
+		return session->loop_state.doing_command_read;
+
+	return DoingCommandRead;
+}
+
+static inline bool
+ClientReadCatchupInterruptPending(PgBackend *backend)
+{
+	if (likely(backend != NULL))
+		return backend->ipc.catchup_interrupt_pending;
+
+	return catchupInterruptPending;
+}
+
+static inline bool
+ClientReadNotifyInterruptPending(PgBackend *backend)
+{
+	if (likely(backend != NULL))
+		return backend->utility.notify_interrupt_pending;
+
+	return notifyInterruptPending;
+}
 
 
 /* ----------------------------------------------------------------
@@ -207,7 +307,7 @@ static void disable_statement_timeout(void);
  */
 #ifdef USE_VALGRIND
 /* This variable should be set at the top of the main loop. */
-static unsigned int old_valgrind_error_count;
+#define old_valgrind_error_count (*PgCurrentValgrindOldErrorCountRef())
 
 /*
  * If Valgrind detected any errors since old_valgrind_error_count was updated,
@@ -362,39 +462,58 @@ interactive_getc(void)
  *	EOF is returned if the connection is lost.
  * ----------------
  */
-static int
-SocketBackend(StringInfo inBuf)
+static pg_always_inline int
+SocketBackend(PgSession *session, StringInfo inBuf)
 {
+	volatile uint32 *query_cancel_holdoff_count;
 	int			qtype;
-	int			maxmsglen;
+
+	Assert(session != NULL);
+	query_cancel_holdoff_count = SocketBackendQueryCancelHoldoffRef(session);
 
 	/*
 	 * Get message type code from the frontend.
 	 */
-	HOLD_CANCEL_INTERRUPTS();
-	pq_startmsgread();
-	qtype = pq_getbyte();
+	(*query_cancel_holdoff_count)++;
+	qtype = pq_startmsgread_getbyte();
 
 	if (qtype == EOF)			/* frontend disconnected */
+		return SocketBackendHandleEOF();
+
+	return SocketBackendReadMessageBody(session, inBuf, qtype,
+										query_cancel_holdoff_count);
+}
+
+static pg_noinline int
+SocketBackendHandleEOF(void)
+{
+	if (IsTransactionState())
+		ereport(COMMERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("unexpected EOF on client connection with an open transaction")));
+	else
 	{
-		if (IsTransactionState())
-			ereport(COMMERROR,
-					(errcode(ERRCODE_CONNECTION_FAILURE),
-					 errmsg("unexpected EOF on client connection with an open transaction")));
-		else
-		{
-			/*
-			 * Can't send DEBUG log messages to client at this point. Since
-			 * we're disconnecting right away, we don't need to restore
-			 * whereToSendOutput.
-			 */
-			whereToSendOutput = DestNone;
-			ereport(DEBUG1,
-					(errcode(ERRCODE_CONNECTION_DOES_NOT_EXIST),
-					 errmsg_internal("unexpected EOF on client connection")));
-		}
-		return qtype;
+		/*
+		 * Can't send DEBUG log messages to client at this point. Since we're
+		 * disconnecting right away, we don't need to restore whereToSendOutput.
+		 */
+		whereToSendOutput = DestNone;
+		ereport(DEBUG1,
+				(errcode(ERRCODE_CONNECTION_DOES_NOT_EXIST),
+				 errmsg_internal("unexpected EOF on client connection")));
 	}
+	return EOF;
+}
+
+static pg_always_inline int
+SocketBackendReadMessageBody(PgSession *session, StringInfo inBuf, int qtype,
+							 volatile uint32 *query_cancel_holdoff_count)
+{
+	PgSessionLoopState *state;
+	int			maxmsglen;
+
+	Assert(session != NULL);
+	state = &session->loop_state;
 
 	/*
 	 * Validate message type code before trying to read body; if we have lost
@@ -410,24 +529,24 @@ SocketBackend(StringInfo inBuf)
 	{
 		case PqMsg_Query:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
-			doing_extended_query_message = false;
+			state->doing_extended_query_message = false;
 			break;
 
 		case PqMsg_FunctionCall:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
-			doing_extended_query_message = false;
+			state->doing_extended_query_message = false;
 			break;
 
 		case PqMsg_Terminate:
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
-			doing_extended_query_message = false;
-			ignore_till_sync = false;
+			state->doing_extended_query_message = false;
+			state->ignore_till_sync = false;
 			break;
 
 		case PqMsg_Bind:
 		case PqMsg_Parse:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
-			doing_extended_query_message = true;
+			state->doing_extended_query_message = true;
 			break;
 
 		case PqMsg_Close:
@@ -435,26 +554,26 @@ SocketBackend(StringInfo inBuf)
 		case PqMsg_Execute:
 		case PqMsg_Flush:
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
-			doing_extended_query_message = true;
+			state->doing_extended_query_message = true;
 			break;
 
 		case PqMsg_Sync:
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
 			/* stop any active skip-till-Sync */
-			ignore_till_sync = false;
+			state->ignore_till_sync = false;
 			/* mark not-extended, so that a new error doesn't begin skip */
-			doing_extended_query_message = false;
+			state->doing_extended_query_message = false;
 			break;
 
 		case PqMsg_CopyData:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
-			doing_extended_query_message = false;
+			state->doing_extended_query_message = false;
 			break;
 
 		case PqMsg_CopyDone:
 		case PqMsg_CopyFail:
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
-			doing_extended_query_message = false;
+			state->doing_extended_query_message = false;
 			break;
 
 		default:
@@ -478,7 +597,8 @@ SocketBackend(StringInfo inBuf)
 	 */
 	if (pq_getmessage(inBuf, maxmsglen))
 		return EOF;				/* suitable message already logged */
-	RESUME_CANCEL_INTERRUPTS();
+	Assert(*query_cancel_holdoff_count > 0);
+	(*query_cancel_holdoff_count)--;
 
 	return qtype;
 }
@@ -490,13 +610,15 @@ SocketBackend(StringInfo inBuf)
  *		EOF is returned if end of file.
  * ----------------
  */
-static int
-ReadCommand(StringInfo inBuf)
+static pg_always_inline int
+ReadCommand(PgSession *session, StringInfo inBuf)
 {
 	int			result;
 
+	Assert(session != NULL);
+
 	if (whereToSendOutput == DestRemote)
-		result = SocketBackend(inBuf);
+		result = SocketBackend(session, inBuf);
 	else
 		result = InteractiveBackend(inBuf);
 	return result;
@@ -514,19 +636,26 @@ ReadCommand(StringInfo inBuf)
 void
 ProcessClientReadInterrupt(bool blocked)
 {
+	PgBackend  *backend;
+	PgBackendPendingInterruptState *pending_state;
 	int			save_errno = errno;
 
-	if (DoingCommandRead)
+	backend = CurrentPgBackend;
+	pending_state = ClientPendingInterruptState(backend);
+	ClientApplyMailboxInterrupts(backend);
+
+	if (ClientReadDoingCommandRead(backend))
 	{
 		/* Check for general interrupts that arrived before/while reading */
-		CHECK_FOR_INTERRUPTS();
+		if (ClientInterruptsPending(backend, pending_state))
+			ProcessInterrupts();
 
 		/* Process sinval catchup interrupts, if any */
-		if (catchupInterruptPending)
+		if (ClientReadCatchupInterruptPending(backend))
 			ProcessCatchupInterrupt();
 
 		/* Process notify interrupts, if any */
-		if (notifyInterruptPending)
+		if (ClientReadNotifyInterruptPending(backend))
 			ProcessNotifyInterrupt(true);
 
 		/*
@@ -542,7 +671,7 @@ ProcessClientReadInterrupt(bool blocked)
 			CHECK_FOR_INTERRUPTS();
 		}
 	}
-	else if (ProcDiePending)
+	else if (pending_state->proc_die_pending)
 	{
 		/*
 		 * We're dying.  If there is no data available to read, then it's safe
@@ -553,7 +682,10 @@ ProcessClientReadInterrupt(bool blocked)
 		 * cleared it while reading.
 		 */
 		if (blocked)
-			CHECK_FOR_INTERRUPTS();
+		{
+			if (ClientInterruptsPending(backend, pending_state))
+				ProcessInterrupts();
+		}
 		else
 			SetLatch(MyLatch);
 	}
@@ -573,9 +705,15 @@ ProcessClientReadInterrupt(bool blocked)
 void
 ProcessClientWriteInterrupt(bool blocked)
 {
+	PgBackend  *backend;
+	PgBackendPendingInterruptState *pending_state;
 	int			save_errno = errno;
 
-	if (ProcDiePending)
+	backend = CurrentPgBackend;
+	pending_state = ClientPendingInterruptState(backend);
+	ClientApplyMailboxInterrupts(backend);
+
+	if (pending_state->proc_die_pending)
 	{
 		/*
 		 * We're dying.  If it's not possible to write, then we should handle
@@ -592,7 +730,7 @@ ProcessClientWriteInterrupt(bool blocked)
 			 * Don't mess with whereToSendOutput if ProcessInterrupts wouldn't
 			 * service ProcDiePending.
 			 */
-			if (InterruptHoldoffCount == 0 && CritSectionCount == 0)
+			if (ClientInterruptsCanProcessProcDie(backend))
 			{
 				/*
 				 * We don't want to send the client the error message, as a)
@@ -603,7 +741,8 @@ ProcessClientWriteInterrupt(bool blocked)
 				if (whereToSendOutput == DestRemote)
 					whereToSendOutput = DestNone;
 
-				CHECK_FOR_INTERRUPTS();
+				if (ClientInterruptsPending(backend, pending_state))
+					ProcessInterrupts();
 			}
 		}
 		else
@@ -2801,16 +2940,16 @@ exec_describe_statement_message(const char *stmt_name)
 	/*
 	 * First describe the parameters...
 	 */
-	pq_beginmessage_reuse(&row_description_buf, PqMsg_ParameterDescription);
-	pq_sendint16(&row_description_buf, psrc->num_params);
+	pq_beginmessage_reuse(&current_row_description_buf, PqMsg_ParameterDescription);
+	pq_sendint16(&current_row_description_buf, psrc->num_params);
 
 	for (int i = 0; i < psrc->num_params; i++)
 	{
 		Oid			ptype = psrc->param_types[i];
 
-		pq_sendint32(&row_description_buf, (int) ptype);
+		pq_sendint32(&current_row_description_buf, (int) ptype);
 	}
-	pq_endmessage_reuse(&row_description_buf);
+	pq_endmessage_reuse(&current_row_description_buf);
 
 	/*
 	 * Next send RowDescription or NoData to describe the result...
@@ -2822,7 +2961,7 @@ exec_describe_statement_message(const char *stmt_name)
 		/* Get the plan's primary targetlist */
 		tlist = CachedPlanGetTargetList(psrc, NULL);
 
-		SendRowDescriptionMessage(&row_description_buf,
+		SendRowDescriptionMessage(&current_row_description_buf,
 								  psrc->resultDesc,
 								  tlist,
 								  NULL);
@@ -2875,7 +3014,7 @@ exec_describe_portal_message(const char *portal_name)
 		return;					/* can't actually do anything... */
 
 	if (portal->tupDesc)
-		SendRowDescriptionMessage(&row_description_buf,
+		SendRowDescriptionMessage(&current_row_description_buf,
 								  portal->tupDesc,
 								  FetchPortalTargetList(portal),
 								  portal->formats);
@@ -2890,11 +3029,13 @@ exec_describe_portal_message(const char *portal_name)
 static void
 start_xact_command(void)
 {
-	if (!xact_started)
+	PgSessionLoopState *state = PgCurrentSessionLoopState();
+
+	if (!state->transaction_started)
 	{
 		StartTransactionCommand();
 
-		xact_started = true;
+		state->transaction_started = true;
 	}
 	else if (MyXactFlags & XACT_FLAGS_PIPELINING)
 	{
@@ -2929,16 +3070,18 @@ start_xact_command(void)
 static void
 finish_xact_command(void)
 {
+	PgSessionLoopState *state = PgCurrentSessionLoopState();
+
 	/* cancel active statement timeout after each command */
 	disable_statement_timeout();
 
-	if (xact_started)
+	if (state->transaction_started)
 	{
 		/*
 		 * Outside the extended protocol, nothing else will end the implicit
 		 * block that pipelining may have opened, so close it here.
 		 */
-		if (!doing_extended_query_message &&
+		if (!state->doing_extended_query_message &&
 			(MyXactFlags & XACT_FLAGS_PIPELINING))
 			EndImplicitTransactionBlock();
 
@@ -2955,7 +3098,7 @@ finish_xact_command(void)
 		MemoryContextStats(TopMemoryContext);
 #endif
 
-		xact_started = false;
+		state->transaction_started = false;
 	}
 }
 
@@ -3138,10 +3281,11 @@ quickdie(SIGNAL_ARGS)
 void
 die(SIGNAL_ARGS)
 {
-	/* Don't joggle the elbow of proc_exit */
-	if (!proc_exit_inprogress)
+	/* Don't joggle the elbow of backend exit. */
+	if (!PgBackendExitInProgress())
 	{
-		InterruptPending = true;
+		PgCurrentBackendRaiseProcDieInterrupt(pg_siginfo->pid,
+											 pg_siginfo->uid);
 		ProcDiePending = true;
 
 		/*
@@ -3180,11 +3324,11 @@ void
 StatementCancelHandler(SIGNAL_ARGS)
 {
 	/*
-	 * Don't joggle the elbow of proc_exit
+	 * Don't joggle the elbow of backend exit.
 	 */
-	if (!proc_exit_inprogress)
+	if (!PgBackendExitInProgress())
 	{
-		InterruptPending = true;
+		RaiseInterrupt(PG_BACKEND_INTERRUPT_QUERY_CANCEL);
 		QueryCancelPending = true;
 	}
 
@@ -3213,7 +3357,8 @@ void
 HandleRecoveryConflictInterrupt(void)
 {
 	if (pg_atomic_read_u32(&MyProc->pendingRecoveryConflicts) != 0)
-		InterruptPending = true;
+		RaiseInterrupt(PG_BACKEND_INTERRUPT_RECOVERY_CONFLICT);
+
 	/* latch will be set by procsignal_sigusr1_handler */
 }
 
@@ -3383,14 +3528,14 @@ report_recovery_conflict(RecoveryConflictReason reason)
 			/* Avoid losing sync in the FE/BE protocol. */
 			if (QueryCancelHoldoffCount != 0)
 			{
-				/*
-				 * Re-arm and defer this interrupt until later.  See similar
-				 * code in ProcessInterrupts().
-				 */
-				(void) pg_atomic_fetch_or_u32(&MyProc->pendingRecoveryConflicts, (1 << reason));
-				InterruptPending = true;
-				return;
-			}
+					/*
+					 * Re-arm and defer this interrupt until later.  See similar
+					 * code in ProcessInterrupts().
+					 */
+					(void) pg_atomic_fetch_or_u32(&MyProc->pendingRecoveryConflicts, (1 << reason));
+					RaiseInterrupt(PG_BACKEND_INTERRUPT_RECOVERY_CONFLICT);
+					return;
+				}
 
 			/*
 			 * We are cleared to throw an ERROR.  Either it's the logical slot
@@ -3428,11 +3573,11 @@ ProcessRecoveryConflictInterrupts(void)
 	uint32		pending;
 
 	/*
-	 * We don't need to worry about joggling the elbow of proc_exit, because
-	 * proc_exit_prepare() holds interrupts, so ProcessInterrupts() won't call
-	 * us.
+	 * We don't need to worry about joggling the elbow of backend exit,
+	 * because PgBackendExitCleanup() holds interrupts, so ProcessInterrupts()
+	 * won't call us.
 	 */
-	Assert(!proc_exit_inprogress);
+	Assert(!PgBackendExitInProgress());
 	Assert(InterruptHoldoffCount == 0);
 
 	/* Are any recovery conflict pending? */
@@ -3461,11 +3606,46 @@ ProcessRecoveryConflictInterrupts(void)
 }
 
 /*
+ * Every this many failed conditional lock attempts, a threaded backend
+ * yields at its next CHECK_FOR_INTERRUPTS().  Code that retries a
+ * conditional lock (an SP-GiST insertion, for one) never waits, so a fiber
+ * retrying that way never gives its carrier loop back; if the lock holder is
+ * a fiber on the same loop, it never runs again to release the lock.  A
+ * process backend leaves that to the kernel scheduler.
+ */
+#define CONDITIONAL_LOCK_FAILURES_BEFORE_YIELD 64
+
+/*
+ * Record a failed conditional lock attempt.  The caller may still hold other
+ * locks, so this only asks for the yield.  ProcessInterrupts() performs it,
+ * and does nothing while interrupts are held off, which they are while any
+ * LWLock or buffer content lock is held.
+ */
+void
+NoteConditionalLockFailure(void)
+{
+	PgBackendPendingInterruptState *pending;
+
+	if (!PgRuntimeIsThreadBacked(CurrentPgRuntime) || CurrentPgBackend == NULL)
+		return;
+
+	pending = &CurrentPgBackend->pending_interrupts;
+	if (++pending->conditional_lock_failures <
+		CONDITIONAL_LOCK_FAILURES_BEFORE_YIELD)
+		return;
+
+	pending->conditional_lock_failures = 0;
+	pending->contention_yield_pending = true;
+	pending->interrupt_pending = true;
+}
+
+/*
  * ProcessInterrupts: out-of-line portion of CHECK_FOR_INTERRUPTS() macro
  *
  * If an interrupt condition is pending, and it's safe to service it,
  * then clear the flag and accept the interrupt.  Called only when
- * InterruptPending is true.
+ * InterruptPending is true, or when the current logical backend has pending
+ * mailbox interrupts.
  *
  * Note: if INTERRUPTS_CAN_BE_PROCESSED() is true, then ProcessInterrupts
  * is guaranteed to clear the InterruptPending flag before returning.
@@ -3479,6 +3659,7 @@ ProcessInterrupts(void)
 	/* OK to accept any interrupts now? */
 	if (InterruptHoldoffCount != 0 || CritSectionCount != 0)
 		return;
+	PgCurrentBackendApplyInterrupts();
 	InterruptPending = false;
 
 	if (ProcDiePending)
@@ -3518,7 +3699,7 @@ ProcessInterrupts(void)
 			 * The logical replication launcher can be stopped at any time.
 			 * Use exit status 1 so the background worker is restarted.
 			 */
-			proc_exit(1);
+			PgBackendExit(1);
 		}
 		else if (AmWalReceiverProcess())
 			ereport(FATAL,
@@ -3537,7 +3718,7 @@ ProcessInterrupts(void)
 					(errmsg_internal("io worker shutting down due to administrator command"),
 					 ERRDETAIL_SIGNAL_SENDER(sender_pid, sender_uid)));
 
-			proc_exit(0);
+			PgBackendExit(0);
 		}
 		else
 			ereport(FATAL,
@@ -3657,7 +3838,8 @@ ProcessInterrupts(void)
 		}
 	}
 
-	if (pg_atomic_read_u32(&MyProc->pendingRecoveryConflicts) != 0)
+	if (MyProc != NULL &&
+		pg_atomic_read_u32(&MyProc->pendingRecoveryConflicts) != 0)
 		ProcessRecoveryConflictInterrupts();
 
 	if (IdleInTransactionSessionTimeoutPending)
@@ -3737,6 +3919,18 @@ ProcessInterrupts(void)
 
 	if (RepackMessagePending)
 		ProcessRepackMessages();
+
+	/*
+	 * A threaded backend that keeps failing to get a conditional lock parks
+	 * briefly, so that the other fibers on its carrier loop, perhaps the lock
+	 * holder, get to run and the loop gets to reap their I/O completions.
+	 * See NoteConditionalLockFailure().
+	 */
+	if (ContentionYieldPending)
+	{
+		ContentionYieldPending = false;
+		pg_usleep(1000L);
+	}
 }
 
 /*
@@ -4379,31 +4573,696 @@ PostgresSingleUserMain(int argc, char *argv[],
 }
 
 
-/* ----------------------------------------------------------------
- * PostgresMain
- *	   postgres main loop -- all backends, interactive or otherwise loop here
- *
- * dbname is the name of the database to connect to, username is the
- * PostgreSQL user name to be used for the session.
+static void
+PgSessionLoopStateInit(PgSessionLoopState *state)
+{
+	state->send_ready_for_query = true;
+	state->idle_in_transaction_timeout_enabled = false;
+	state->idle_session_timeout_enabled = false;
+	state->doing_extended_query_message = false;
+	state->ignore_till_sync = false;
+	state->step_error_boundary_active = false;
+	state->doing_command_read = false;
+	state->transaction_started = false;
+}
+
+static void
+PgSessionRecoverError(PgSession *session)
+{
+	PgSessionLoopState *state;
+	MemoryContext message_context;
+
+	Assert(session != NULL);
+	state = &session->loop_state;
+	message_context = MessageContext;
+
+	/*
+	 * NOTE: if you are tempted to add more code here, consider the high
+	 * probability that it should be in AbortTransaction() instead.  The only
+	 * stuff done directly here should be stuff that is guaranteed to apply
+	 * *only* for outer-level error recovery, such as adjusting the FE/BE
+	 * protocol status.
+	 */
+
+	/* Since not using PG_TRY, must reset error stack by hand */
+	error_context_stack = NULL;
+
+	/* Prevent interrupts while cleaning up */
+	HOLD_INTERRUPTS();
+
+	/*
+	 * Forget any pending QueryCancel request, since we're returning to the
+	 * idle loop anyway, and cancel any active timeout requests.  (In future we
+	 * might want to allow some timeout requests to survive, but at minimum
+	 * it'd be necessary to do reschedule_timeouts(), in case we got here
+	 * because of a query cancel interrupting the SIGALRM interrupt handler.)
+	 * Note in particular that we must clear the statement and lock timeout
+	 * indicators, to prevent any future plain query cancels from being
+	 * misreported as timeouts in case we're forgetting a timeout cancel.
+	 */
+	disable_all_timeouts(false);	/* do first to avoid race condition */
+	QueryCancelPending = false;
+	state->idle_in_transaction_timeout_enabled = false;
+	state->idle_session_timeout_enabled = false;
+
+	/* Not reading from the client anymore. */
+	state->doing_command_read = false;
+
+	/* Make sure libpq is in a good state */
+	pq_comm_reset();
+
+	/* Report the error to the client and/or server log */
+	EmitErrorReport();
+
+	/*
+	 * If Valgrind noticed something during the erroneous query, print the
+	 * query string, assuming we have one.
+	 */
+	valgrind_report_error_query(debug_query_string);
+
+	/*
+	 * Make sure debug_query_string gets reset before we possibly clobber the
+	 * storage it points at.
+	 */
+	debug_query_string = NULL;
+
+	/*
+	 * Abort the current transaction in order to recover.
+	 */
+	AbortCurrentTransaction();
+
+	if (am_walsender)
+		WalSndErrorCleanup();
+
+	PortalErrorCleanup();
+
+	/*
+	 * We can't release replication slots inside AbortTransaction() as we need
+	 * to be able to start and abort transactions while having a slot acquired.
+	 * But we never need to hold them across top level errors, so releasing
+	 * here is fine. There also is a before_shmem_exit() callback ensuring
+	 * correct cleanup on FATAL errors.
+	 */
+	if (MyReplicationSlot != NULL)
+		ReplicationSlotRelease();
+
+	/* We also want to cleanup temporary slots on error. */
+	ReplicationSlotCleanup(false);
+
+	jit_reset_after_error();
+
+	/*
+	 * Now return to normal top-level context and clear ErrorContext for next
+	 * time.
+	 */
+	MemoryContextSwitchTo(message_context);
+	FlushErrorState();
+
+	/*
+	 * If we were handling an extended-query-protocol message, initiate skip
+	 * till next Sync.  This also causes us not to issue ReadyForQuery (until
+	 * we get Sync).
+	 */
+	if (state->doing_extended_query_message)
+		state->ignore_till_sync = true;
+
+	/* We don't have a transaction command open anymore */
+	state->transaction_started = false;
+
+	/*
+	 * If an error occurred while we were reading a message from the client, we
+	 * have potentially lost track of where the previous message ends and the
+	 * next one begins.  Even though we have otherwise recovered from the error,
+	 * we cannot safely read any more messages from the client, so there isn't
+	 * much we can do with the connection anymore.
+	 */
+	if (pq_is_reading_msg())
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("terminating connection because protocol synchronization was lost")));
+
+	/* Now we can allow interrupts again */
+	RESUME_INTERRUPTS();
+}
+
+static pg_always_inline void
+PgSessionStepUnprotected(PgSession *session)
+{
+	PgSessionLoopState *state;
+	MemoryContext message_context;
+	int			firstchar;
+	StringInfoData input_message;
+
+	Assert(session != NULL);
+	state = &session->loop_state;
+	Assert(state->step_error_boundary_active);
+	message_context = session->execution->memory_contexts.message_context;
+
+	/*
+	 * At top of loop, reset extended-query-message flag, so that any errors
+	 * encountered in "idle" state don't provoke skip.
+	 */
+	state->doing_extended_query_message = false;
+
+	/*
+	 * For valgrind reporting purposes, the "current query" begins here.
+	 */
+#ifdef USE_VALGRIND
+	old_valgrind_error_count = VALGRIND_COUNT_ERRORS;
+#endif
+
+	/*
+	 * Release storage left over from prior query cycle, and create a new
+	 * query input buffer in the cleared MessageContext.
+	 *
+	 * debug_query_string can point into this buffer, and after an error it is
+	 * reported only when this function is no longer on the stack.  So the
+	 * buffer must not be a local array.
+	 */
+	MemoryContextSwitchTo(message_context);
+	MemoryContextReset(message_context);
+
+	initStringInfo(&input_message);
+
+	/*
+	 * Also consider releasing our catalog snapshot if any, so that it's not
+	 * preventing advance of global xmin while we wait for the client.
+	 */
+	InvalidateCatalogSnapshotConditionally();
+
+	/*
+	 * (1) If we've reached idle state, tell the frontend we're ready for a new
+	 * query.
+	 *
+	 * Note: this includes fflush()'ing the last of the prior output.
+	 *
+	 * This is also a good time to flush out collected statistics to the
+	 * cumulative stats system, and to update the PS stats display.  We avoid
+	 * doing those every time through the message loop because it'd slow down
+	 * processing of batched messages, and because we don't want to report
+	 * uncommitted updates (that confuses autovacuum).  The notification
+	 * processor wants a call too, if we are not in a transaction block.
+	 *
+	 * Also, if an idle timeout is enabled, start the timer for that.
+	 */
+	if (state->send_ready_for_query)
+	{
+		if (IsAbortedTransactionBlockState())
+		{
+			set_ps_display("idle in transaction (aborted)");
+			pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
+
+			/* Start the idle-in-transaction timer */
+			if (IdleInTransactionSessionTimeout > 0
+				&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
+			{
+				state->idle_in_transaction_timeout_enabled = true;
+				enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+									 IdleInTransactionSessionTimeout);
+			}
+		}
+		else if (IsTransactionOrTransactionBlock())
+		{
+			set_ps_display("idle in transaction");
+			pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
+
+			/* Start the idle-in-transaction timer */
+			if (IdleInTransactionSessionTimeout > 0
+				&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
+			{
+				state->idle_in_transaction_timeout_enabled = true;
+				enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+									 IdleInTransactionSessionTimeout);
+			}
+		}
+		else
+		{
+			long		stats_timeout;
+
+			/*
+			 * Process incoming notifies (including self-notifies), if any, and
+			 * send relevant messages to the client.  Doing it here helps ensure
+			 * stable behavior in tests: if any notifies were received during
+			 * the just-finished transaction, they'll be seen by the client
+			 * before ReadyForQuery is.
+			 */
+			if (notifyInterruptPending)
+				ProcessNotifyInterrupt(false);
+
+			/*
+			 * Check if we need to report stats. If pgstat_report_stat()
+			 * decides it's too soon to flush out pending stats / lock
+			 * contention prevented reporting, it'll tell us when we should try
+			 * to report stats again (so that stats updates aren't unduly
+			 * delayed if the connection goes idle for a long time). We only
+			 * enable the timeout if we don't already have a timeout in
+			 * progress, because we don't disable the timeout below.
+			 * enable_timeout_after() needs to determine the current timestamp,
+			 * which can have a negative performance impact. That's OK because
+			 * pgstat_report_stat() won't have us wake up sooner than a prior
+			 * call.
+			 */
+			stats_timeout = pgstat_report_stat(false);
+			if (stats_timeout > 0)
+			{
+				if (!get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+					enable_timeout_after(IDLE_STATS_UPDATE_TIMEOUT,
+										 stats_timeout);
+			}
+			else
+			{
+				/* all stats flushed, no need for the timeout */
+				if (get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+					disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
+			}
+
+			set_ps_display("idle");
+			pgstat_report_activity(STATE_IDLE, NULL);
+
+			/* Start the idle-session timer */
+			if (IdleSessionTimeout > 0)
+			{
+				state->idle_session_timeout_enabled = true;
+				enable_timeout_after(IDLE_SESSION_TIMEOUT,
+									 IdleSessionTimeout);
+			}
+		}
+
+		/* Report any recently-changed GUC options */
+		ReportChangedGUCOptions();
+
+		/*
+		 * The first time this backend is ready for query, log the durations of
+		 * the different components of connection establishment and setup.
+		 */
+		if (conn_timing.ready_for_use == TIMESTAMP_MINUS_INFINITY &&
+			(log_connections & LOG_CONNECTION_SETUP_DURATIONS) &&
+			IsExternalConnectionBackend(MyBackendType))
+		{
+			uint64		total_duration,
+						fork_duration,
+						auth_duration;
+
+			conn_timing.ready_for_use = GetCurrentTimestamp();
+
+			total_duration =
+				TimestampDifferenceMicroseconds(conn_timing.socket_create,
+												conn_timing.ready_for_use);
+			fork_duration =
+				TimestampDifferenceMicroseconds(conn_timing.fork_start,
+												conn_timing.fork_end);
+			auth_duration =
+				TimestampDifferenceMicroseconds(conn_timing.auth_start,
+												conn_timing.auth_end);
+
+			ereport(LOG,
+					errmsg("connection ready: setup total=%.3f ms, fork=%.3f ms, authentication=%.3f ms",
+						   (double) total_duration / NS_PER_US,
+						   (double) fork_duration / NS_PER_US,
+						   (double) auth_duration / NS_PER_US));
+		}
+
+		ReadyForQuery(whereToSendOutput);
+		state->send_ready_for_query = false;
+	}
+
+	/*
+	 * (2) Allow asynchronous signals to be executed immediately if they come
+	 * in while we are waiting for client input. (This must be conditional
+	 * since we don't want, say, reads on behalf of COPY FROM STDIN doing the
+	 * same thing.)
+	 */
+	state->doing_command_read = true;
+
+	/*
+	 * (3) read a command (loop blocks here)
+	 */
+	MemoryContextSwitchTo(message_context);
+	firstchar = ReadCommand(session, &input_message);
+
+	/*
+	 * (4) turn off the idle-in-transaction and idle-session timeouts if
+	 * active.  We do this before step (5) so that any last-moment timeout is
+	 * certain to be detected in step (5).
+	 *
+	 * At most one of these timeouts will be active, so there's no need to
+	 * worry about combining the timeout.c calls into one.
+	 */
+	if (state->idle_in_transaction_timeout_enabled)
+	{
+		disable_timeout(IDLE_IN_TRANSACTION_SESSION_TIMEOUT, false);
+		state->idle_in_transaction_timeout_enabled = false;
+	}
+	if (state->idle_session_timeout_enabled)
+	{
+		disable_timeout(IDLE_SESSION_TIMEOUT, false);
+		state->idle_session_timeout_enabled = false;
+	}
+
+	/*
+	 * (5) disable async signal conditions again.
+	 *
+	 * Query cancel is supposed to be a no-op when there is no query in
+	 * progress, so if a query cancel arrived while we were idle, just reset
+	 * QueryCancelPending. ProcessInterrupts() has that effect when it's called
+	 * when DoingCommandRead is set, so check for interrupts before resetting
+	 * DoingCommandRead.
+	 */
+	CHECK_FOR_INTERRUPTS();
+	state->doing_command_read = false;
+
+	/*
+	 * (6) check for any other interesting events that happened while we slept.
+	 */
+	if (ConfigReloadPending)
+	{
+		ConfigReloadPending = false;
+		ProcessConfigFile(PGC_SIGHUP);
+	}
+
+	/*
+	 * (7) process the command.  But ignore it if we're skipping till Sync.
+	 */
+	if (state->ignore_till_sync && firstchar != EOF)
+		return;
+
+	switch (firstchar)
+	{
+		case PqMsg_Query:
+			{
+				const char *query_string;
+
+				/* Set statement_timestamp() */
+				SetCurrentStatementStartTimestamp();
+
+				query_string = pq_getmsgstring(&input_message);
+				pq_getmsgend(&input_message);
+
+				if (am_walsender)
+				{
+					if (!exec_replication_command(query_string))
+						exec_simple_query(query_string);
+				}
+				else
+					exec_simple_query(query_string);
+
+				valgrind_report_error_query(query_string);
+
+				state->send_ready_for_query = true;
+			}
+			break;
+
+		case PqMsg_Parse:
+			{
+				const char *stmt_name;
+				const char *query_string;
+				int			numParams;
+				Oid		   *paramTypes = NULL;
+
+				forbidden_in_wal_sender(firstchar);
+
+				/* Set statement_timestamp() */
+				SetCurrentStatementStartTimestamp();
+
+				stmt_name = pq_getmsgstring(&input_message);
+				query_string = pq_getmsgstring(&input_message);
+				numParams = pq_getmsgint(&input_message, 2);
+				if (numParams > 0)
+				{
+					paramTypes = palloc_array(Oid, numParams);
+					for (int i = 0; i < numParams; i++)
+						paramTypes[i] = pq_getmsgint(&input_message, 4);
+				}
+				pq_getmsgend(&input_message);
+
+				exec_parse_message(query_string, stmt_name,
+								   paramTypes, numParams);
+
+				valgrind_report_error_query(query_string);
+			}
+			break;
+
+		case PqMsg_Bind:
+			forbidden_in_wal_sender(firstchar);
+
+			/* Set statement_timestamp() */
+			SetCurrentStatementStartTimestamp();
+
+			/*
+			 * this message is complex enough that it seems best to put the
+			 * field extraction out-of-line
+			 */
+			exec_bind_message(&input_message);
+
+			/* exec_bind_message does valgrind_report_error_query */
+			break;
+
+		case PqMsg_Execute:
+			{
+				const char *portal_name;
+				int			max_rows;
+
+				forbidden_in_wal_sender(firstchar);
+
+				/* Set statement_timestamp() */
+				SetCurrentStatementStartTimestamp();
+
+				portal_name = pq_getmsgstring(&input_message);
+				max_rows = pq_getmsgint(&input_message, 4);
+				pq_getmsgend(&input_message);
+
+				exec_execute_message(portal_name, max_rows);
+
+				/* exec_execute_message does valgrind_report_error_query */
+			}
+			break;
+
+		case PqMsg_FunctionCall:
+			forbidden_in_wal_sender(firstchar);
+
+			/* Set statement_timestamp() */
+			SetCurrentStatementStartTimestamp();
+
+			/* Report query to various monitoring facilities. */
+			pgstat_report_activity(STATE_FASTPATH, NULL);
+			set_ps_display("<FASTPATH>");
+
+			/* start an xact for this function invocation */
+			start_xact_command();
+
+			/*
+			 * Note: we may at this point be inside an aborted transaction.  We
+			 * can't throw error for that until we've finished reading the
+			 * function-call message, so HandleFunctionRequest() must check for
+			 * it after doing so. Be careful not to do anything that assumes
+			 * we're inside a valid transaction here.
+			 */
+
+			/* switch back to message context */
+			MemoryContextSwitchTo(message_context);
+
+			HandleFunctionRequest(&input_message);
+
+			/* commit the function-invocation transaction */
+			finish_xact_command();
+
+			valgrind_report_error_query("fastpath function call");
+
+			state->send_ready_for_query = true;
+			break;
+
+		case PqMsg_Close:
+			{
+				int			close_type;
+				const char *close_target;
+
+				forbidden_in_wal_sender(firstchar);
+
+				close_type = pq_getmsgbyte(&input_message);
+				close_target = pq_getmsgstring(&input_message);
+				pq_getmsgend(&input_message);
+
+				switch (close_type)
+				{
+					case 'S':
+						if (close_target[0] != '\0')
+							DropPreparedStatement(close_target, false);
+						else
+						{
+							/* special-case the unnamed statement */
+							drop_unnamed_stmt();
+						}
+						break;
+					case 'P':
+						{
+							Portal		portal;
+
+							portal = GetPortalByName(close_target);
+							if (PortalIsValid(portal))
+								PortalDrop(portal, false);
+						}
+						break;
+					default:
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid CLOSE message subtype %d",
+										close_type)));
+						break;
+				}
+
+				if (whereToSendOutput == DestRemote)
+					pq_putemptymessage(PqMsg_CloseComplete);
+
+				valgrind_report_error_query("CLOSE message");
+			}
+			break;
+
+		case PqMsg_Describe:
+			{
+				int			describe_type;
+				const char *describe_target;
+
+				forbidden_in_wal_sender(firstchar);
+
+				/* Set statement_timestamp() (needed for xact) */
+				SetCurrentStatementStartTimestamp();
+
+				describe_type = pq_getmsgbyte(&input_message);
+				describe_target = pq_getmsgstring(&input_message);
+				pq_getmsgend(&input_message);
+
+				switch (describe_type)
+				{
+					case 'S':
+						exec_describe_statement_message(describe_target);
+						break;
+					case 'P':
+						exec_describe_portal_message(describe_target);
+						break;
+					default:
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid DESCRIBE message subtype %d",
+										describe_type)));
+						break;
+				}
+
+				valgrind_report_error_query("DESCRIBE message");
+			}
+			break;
+
+		case PqMsg_Flush:
+			pq_getmsgend(&input_message);
+			if (whereToSendOutput == DestRemote)
+				pq_flush();
+			break;
+
+		case PqMsg_Sync:
+			pq_getmsgend(&input_message);
+
+			/*
+			 * If pipelining was used, we may be in an implicit transaction
+			 * block. Close it before calling finish_xact_command.
+			 */
+			EndImplicitTransactionBlock();
+			finish_xact_command();
+			valgrind_report_error_query("SYNC message");
+			state->send_ready_for_query = true;
+			break;
+
+			/*
+			 * PqMsg_Terminate means that the frontend is closing down the
+			 * socket. EOF means unexpected loss of frontend connection. Either
+			 * way, perform normal shutdown.
+			 */
+		case EOF:
+
+			/* for the cumulative statistics system */
+			pgStatSessionEndCause = DISCONNECT_CLIENT_EOF;
+
+			pg_fallthrough;
+
+		case PqMsg_Terminate:
+
+			/*
+			 * Reset whereToSendOutput to prevent ereport from attempting to
+			 * send any more messages to client.
+			 */
+			if (whereToSendOutput == DestRemote)
+				whereToSendOutput = DestNone;
+
+			/*
+			 * NOTE: if you are tempted to add more code here, DON'T! Whatever
+			 * you had in mind to do should be set up as an on_proc_exit or
+			 * on_shmem_exit callback, instead. Otherwise it will fail to be
+			 * called during other backend-shutdown scenarios.
+			 */
+			PgBackendExit(0);
+
+		case PqMsg_CopyData:
+		case PqMsg_CopyDone:
+		case PqMsg_CopyFail:
+
+			/*
+			 * Accept but ignore these messages, per protocol spec; we probably
+			 * got here because a COPY failed, and the frontend is still sending
+			 * data.
+			 */
+			break;
+
+		default:
+			ereport(FATAL,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("invalid frontend message type %d",
+							firstchar)));
+	}
+}
+
+pg_noreturn void
+PgSessionRun(PgSession *session)
+{
+	PgSessionLoopState *state;
+	sigjmp_buf **exception_stack_ref;
+	sigjmp_buf	local_sigjmp_buf;
+
+	Assert(session != NULL);
+	state = &session->loop_state;
+	Assert(!state->step_error_boundary_active);
+
+	exception_stack_ref = PgCurrentExceptionStackRefFast();
+	state->step_error_boundary_active = true;
+
+	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
+	{
+		PgSessionRecoverError(session);
+
+		if (!state->ignore_till_sync)
+			state->send_ready_for_query = true;	/* initially, or after error */
+	}
+
+	/* We can now handle ereport(ERROR) */
+	*exception_stack_ref = &local_sigjmp_buf;
+
+	for (;;)
+		PgSessionStepUnprotected(session);
+}
+
+/*
+ * Bootstrap a backend PgSession before the command loop starts.
  *
  * NB: Single user mode specific setup should go to PostgresSingleUserMain()
  * if reasonably possible.
- * ----------------------------------------------------------------
  */
-void
-PostgresMain(const char *dbname, const char *username)
+PgSession *
+PostgresBootstrapSession(const char *dbname, const char *username)
 {
-	sigjmp_buf	local_sigjmp_buf;
-
-	/* these must be volatile to ensure state is preserved across longjmp: */
-	volatile bool send_ready_for_query = true;
-	volatile bool idle_in_transaction_timeout_enabled = false;
-	volatile bool idle_session_timeout_enabled = false;
+	bool		threaded_backend;
 
 	Assert(dbname != NULL);
 	Assert(username != NULL);
 
 	Assert(GetProcessingMode() == InitProcessing);
+	threaded_backend = PgRuntimeIsThreadBacked(CurrentPgRuntime);
 
 	/*
 	 * Set up signal handlers.  (InitPostmasterChild or InitStandaloneProcess
@@ -4420,7 +5279,17 @@ PostgresMain(const char *dbname, const char *username)
 	 * an issue for signals that are locally generated, such as SIGALRM and
 	 * SIGPIPE.)
 	 */
-	if (am_walsender)
+	if (threaded_backend)
+	{
+		/*
+		 * Signal handlers are process-global and cannot be installed by a
+		 * carrier thread without changing the postmaster and sibling
+		 * backends.  Threaded interrupt delivery will be routed through
+		 * logical backend state before this path can proceed further.
+		 */
+		InitializeLogicalTimeouts();
+	}
+	else if (am_walsender)
 		WalSndSignals();
 	else
 	{
@@ -4458,7 +5327,8 @@ PostgresMain(const char *dbname, const char *username)
 	BaseInit();
 
 	/* We need to allow SIGINT, etc during the initial transaction */
-	sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
+	if (!threaded_backend)
+		sigprocmask(SIG_SETMASK, &UnBlockSig, NULL);
 
 	/*
 	 * Generate a random cancel key, if this is a backend serving a
@@ -4471,7 +5341,7 @@ PostgresMain(const char *dbname, const char *username)
 
 		len = (MyProcPort == NULL || MyProcPort->proto >= PG_PROTOCOL(3, 2))
 			? MAX_CANCEL_KEY_LENGTH : 4;
-		if (!pg_strong_random(&MyCancelKey, len))
+		if (!pg_strong_random(MyCancelKey, len))
 		{
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
@@ -4498,7 +5368,7 @@ PostgresMain(const char *dbname, const char *username)
 	 * If the PostmasterContext is still around, recycle the space; we don't
 	 * need it anymore after InitPostgres completes.
 	 */
-	if (PostmasterContext)
+	if (PostmasterContext && !threaded_backend)
 	{
 		MemoryContextDelete(PostmasterContext);
 		PostmasterContext = NULL;
@@ -4534,7 +5404,7 @@ PostgresMain(const char *dbname, const char *username)
 
 		Assert(MyCancelKeyLength > 0);
 		pq_beginmessage(&buf, PqMsg_BackendKeyData);
-		pq_sendint32(&buf, (int32) MyProcPid);
+		pq_sendint32(&buf, (int32) PgCurrentBackendSignalPid());
 
 		pq_sendbytes(&buf, MyCancelKey, MyCancelKeyLength);
 		pq_endmessage(&buf);
@@ -4551,9 +5421,9 @@ PostgresMain(const char *dbname, const char *username)
 	 * MessageContext is reset once per iteration of the main loop, ie, upon
 	 * completion of processing of each command message from the client.
 	 */
-	MessageContext = AllocSetContextCreate(TopMemoryContext,
-										   "MessageContext",
-										   ALLOCSET_DEFAULT_SIZES);
+	PgRuntimeGetOwnedMemoryContextWithSizes(PgMessageContextRef(),
+											"MessageContext",
+											ALLOCSET_START_SMALL_SIZES);
 
 	/*
 	 * Create memory context and buffer used for RowDescription messages. As
@@ -4561,667 +5431,42 @@ PostgresMain(const char *dbname, const char *username)
 	 * frequently executed for every single statement, we don't want to
 	 * allocate a separate buffer every time.
 	 */
-	row_description_context = AllocSetContextCreate(TopMemoryContext,
-													"RowDescriptionContext",
-													ALLOCSET_DEFAULT_SIZES);
-	MemoryContextSwitchTo(row_description_context);
-	initStringInfo(&row_description_buf);
+	PgRuntimeGetOwnedMemoryContextWithSizes(
+		PgCurrentRowDescriptionContextRef(),
+		"RowDescriptionContext",
+		ALLOCSET_START_SMALL_SIZES);
+	MemoryContextSwitchTo(current_row_description_context);
+	initStringInfo(&current_row_description_buf);
 	MemoryContextSwitchTo(TopMemoryContext);
 
 	/* Fire any defined login event triggers, if appropriate */
 	EventTriggerOnLogin();
 
-	/*
-	 * POSTGRES main processing loop begins here
-	 *
-	 * If an exception is encountered, processing resumes here so we abort the
-	 * current transaction and start a new one.
-	 *
-	 * You might wonder why this isn't coded as an infinite loop around a
-	 * PG_TRY construct.  The reason is that this is the bottom of the
-	 * exception stack, and so with PG_TRY there would be no exception handler
-	 * in force at all during the CATCH part.  By leaving the outermost setjmp
-	 * always active, we have at least some chance of recovering from an error
-	 * during error recovery.  (If we get into an infinite loop thereby, it
-	 * will soon be stopped by overflow of elog.c's internal state stack.)
-	 *
-	 * Note that we use sigsetjmp(..., 1), so that this function's signal mask
-	 * (to wit, UnBlockSig) will be restored when longjmp'ing to here.  This
-	 * is essential in case we longjmp'd out of a signal handler on a platform
-	 * where that leaves the signal blocked.  It's not redundant with the
-	 * unblock in AbortTransaction() because the latter is only called if we
-	 * were inside a transaction.
-	 */
-
-	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
-	{
-		/*
-		 * NOTE: if you are tempted to add more code in this if-block,
-		 * consider the high probability that it should be in
-		 * AbortTransaction() instead.  The only stuff done directly here
-		 * should be stuff that is guaranteed to apply *only* for outer-level
-		 * error recovery, such as adjusting the FE/BE protocol status.
-		 */
-
-		/* Since not using PG_TRY, must reset error stack by hand */
-		error_context_stack = NULL;
-
-		/* Prevent interrupts while cleaning up */
-		HOLD_INTERRUPTS();
-
-		/*
-		 * Forget any pending QueryCancel request, since we're returning to
-		 * the idle loop anyway, and cancel any active timeout requests.  (In
-		 * future we might want to allow some timeout requests to survive, but
-		 * at minimum it'd be necessary to do reschedule_timeouts(), in case
-		 * we got here because of a query cancel interrupting the SIGALRM
-		 * interrupt handler.)	Note in particular that we must clear the
-		 * statement and lock timeout indicators, to prevent any future plain
-		 * query cancels from being misreported as timeouts in case we're
-		 * forgetting a timeout cancel.
-		 */
-		disable_all_timeouts(false);	/* do first to avoid race condition */
-		QueryCancelPending = false;
-		idle_in_transaction_timeout_enabled = false;
-		idle_session_timeout_enabled = false;
-
-		/* Not reading from the client anymore. */
-		DoingCommandRead = false;
-
-		/* Make sure libpq is in a good state */
-		pq_comm_reset();
-
-		/* Report the error to the client and/or server log */
-		EmitErrorReport();
-
-		/*
-		 * If Valgrind noticed something during the erroneous query, print the
-		 * query string, assuming we have one.
-		 */
-		valgrind_report_error_query(debug_query_string);
-
-		/*
-		 * Make sure debug_query_string gets reset before we possibly clobber
-		 * the storage it points at.
-		 */
-		debug_query_string = NULL;
-
-		/*
-		 * Abort the current transaction in order to recover.
-		 */
-		AbortCurrentTransaction();
-
-		if (am_walsender)
-			WalSndErrorCleanup();
-
-		PortalErrorCleanup();
-
-		/*
-		 * We can't release replication slots inside AbortTransaction() as we
-		 * need to be able to start and abort transactions while having a slot
-		 * acquired. But we never need to hold them across top level errors,
-		 * so releasing here is fine. There also is a before_shmem_exit()
-		 * callback ensuring correct cleanup on FATAL errors.
-		 */
-		if (MyReplicationSlot != NULL)
-			ReplicationSlotRelease();
-
-		/* We also want to cleanup temporary slots on error. */
-		ReplicationSlotCleanup(false);
-
-		jit_reset_after_error();
-
-		/*
-		 * Now return to normal top-level context and clear ErrorContext for
-		 * next time.
-		 */
-		MemoryContextSwitchTo(MessageContext);
-		FlushErrorState();
-
-		/*
-		 * If we were handling an extended-query-protocol message, initiate
-		 * skip till next Sync.  This also causes us not to issue
-		 * ReadyForQuery (until we get Sync).
-		 */
-		if (doing_extended_query_message)
-			ignore_till_sync = true;
-
-		/* We don't have a transaction command open anymore */
-		xact_started = false;
-
-		/*
-		 * If an error occurred while we were reading a message from the
-		 * client, we have potentially lost track of where the previous
-		 * message ends and the next one begins.  Even though we have
-		 * otherwise recovered from the error, we cannot safely read any more
-		 * messages from the client, so there isn't much we can do with the
-		 * connection anymore.
-		 */
-		if (pq_is_reading_msg())
-			ereport(FATAL,
-					(errcode(ERRCODE_PROTOCOL_VIOLATION),
-					 errmsg("terminating connection because protocol synchronization was lost")));
-
-		/* Now we can allow interrupts again */
-		RESUME_INTERRUPTS();
-	}
-
-	/* We can now handle ereport(ERROR) */
-	PG_exception_stack = &local_sigjmp_buf;
-
-	if (!ignore_till_sync)
-		send_ready_for_query = true;	/* initially, or after error */
-
-	/*
-	 * Non-error queries loop here.
-	 */
-
-	for (;;)
-	{
-		int			firstchar;
-		StringInfoData input_message;
-
-		/*
-		 * At top of loop, reset extended-query-message flag, so that any
-		 * errors encountered in "idle" state don't provoke skip.
-		 */
-		doing_extended_query_message = false;
-
-		/*
-		 * For valgrind reporting purposes, the "current query" begins here.
-		 */
-#ifdef USE_VALGRIND
-		old_valgrind_error_count = VALGRIND_COUNT_ERRORS;
-#endif
-
-		/*
-		 * Release storage left over from prior query cycle, and create a new
-		 * query input buffer in the cleared MessageContext.
-		 */
-		MemoryContextSwitchTo(MessageContext);
-		MemoryContextReset(MessageContext);
-
-		initStringInfo(&input_message);
-
-		/*
-		 * Also consider releasing our catalog snapshot if any, so that it's
-		 * not preventing advance of global xmin while we wait for the client.
-		 */
-		InvalidateCatalogSnapshotConditionally();
-
-		/*
-		 * (1) If we've reached idle state, tell the frontend we're ready for
-		 * a new query.
-		 *
-		 * Note: this includes fflush()'ing the last of the prior output.
-		 *
-		 * This is also a good time to flush out collected statistics to the
-		 * cumulative stats system, and to update the PS stats display.  We
-		 * avoid doing those every time through the message loop because it'd
-		 * slow down processing of batched messages, and because we don't want
-		 * to report uncommitted updates (that confuses autovacuum).  The
-		 * notification processor wants a call too, if we are not in a
-		 * transaction block.
-		 *
-		 * Also, if an idle timeout is enabled, start the timer for that.
-		 */
-		if (send_ready_for_query)
-		{
-			if (IsAbortedTransactionBlockState())
-			{
-				set_ps_display("idle in transaction (aborted)");
-				pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
-
-				/* Start the idle-in-transaction timer */
-				if (IdleInTransactionSessionTimeout > 0
-					&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
-				{
-					idle_in_transaction_timeout_enabled = true;
-					enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
-										 IdleInTransactionSessionTimeout);
-				}
-			}
-			else if (IsTransactionOrTransactionBlock())
-			{
-				set_ps_display("idle in transaction");
-				pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
-
-				/* Start the idle-in-transaction timer */
-				if (IdleInTransactionSessionTimeout > 0
-					&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
-				{
-					idle_in_transaction_timeout_enabled = true;
-					enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
-										 IdleInTransactionSessionTimeout);
-				}
-			}
-			else
-			{
-				long		stats_timeout;
-
-				/*
-				 * Process incoming notifies (including self-notifies), if
-				 * any, and send relevant messages to the client.  Doing it
-				 * here helps ensure stable behavior in tests: if any notifies
-				 * were received during the just-finished transaction, they'll
-				 * be seen by the client before ReadyForQuery is.
-				 */
-				if (notifyInterruptPending)
-					ProcessNotifyInterrupt(false);
-
-				/*
-				 * Check if we need to report stats. If pgstat_report_stat()
-				 * decides it's too soon to flush out pending stats / lock
-				 * contention prevented reporting, it'll tell us when we
-				 * should try to report stats again (so that stats updates
-				 * aren't unduly delayed if the connection goes idle for a
-				 * long time). We only enable the timeout if we don't already
-				 * have a timeout in progress, because we don't disable the
-				 * timeout below. enable_timeout_after() needs to determine
-				 * the current timestamp, which can have a negative
-				 * performance impact. That's OK because pgstat_report_stat()
-				 * won't have us wake up sooner than a prior call.
-				 */
-				stats_timeout = pgstat_report_stat(false);
-				if (stats_timeout > 0)
-				{
-					if (!get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
-						enable_timeout_after(IDLE_STATS_UPDATE_TIMEOUT,
-											 stats_timeout);
-				}
-				else
-				{
-					/* all stats flushed, no need for the timeout */
-					if (get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
-						disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
-				}
-
-				set_ps_display("idle");
-				pgstat_report_activity(STATE_IDLE, NULL);
-
-				/* Start the idle-session timer */
-				if (IdleSessionTimeout > 0)
-				{
-					idle_session_timeout_enabled = true;
-					enable_timeout_after(IDLE_SESSION_TIMEOUT,
-										 IdleSessionTimeout);
-				}
-			}
-
-			/* Report any recently-changed GUC options */
-			ReportChangedGUCOptions();
-
-			/*
-			 * The first time this backend is ready for query, log the
-			 * durations of the different components of connection
-			 * establishment and setup.
-			 */
-			if (conn_timing.ready_for_use == TIMESTAMP_MINUS_INFINITY &&
-				(log_connections & LOG_CONNECTION_SETUP_DURATIONS) &&
-				IsExternalConnectionBackend(MyBackendType))
-			{
-				uint64		total_duration,
-							fork_duration,
-							auth_duration;
-
-				conn_timing.ready_for_use = GetCurrentTimestamp();
-
-				total_duration =
-					TimestampDifferenceMicroseconds(conn_timing.socket_create,
-													conn_timing.ready_for_use);
-				fork_duration =
-					TimestampDifferenceMicroseconds(conn_timing.fork_start,
-													conn_timing.fork_end);
-				auth_duration =
-					TimestampDifferenceMicroseconds(conn_timing.auth_start,
-													conn_timing.auth_end);
-
-				ereport(LOG,
-						errmsg("connection ready: setup total=%.3f ms, fork=%.3f ms, authentication=%.3f ms",
-							   (double) total_duration / NS_PER_US,
-							   (double) fork_duration / NS_PER_US,
-							   (double) auth_duration / NS_PER_US));
-			}
-
-			ReadyForQuery(whereToSendOutput);
-			send_ready_for_query = false;
-		}
-
-		/*
-		 * (2) Allow asynchronous signals to be executed immediately if they
-		 * come in while we are waiting for client input. (This must be
-		 * conditional since we don't want, say, reads on behalf of COPY FROM
-		 * STDIN doing the same thing.)
-		 */
-		DoingCommandRead = true;
-
-		/*
-		 * (3) read a command (loop blocks here)
-		 */
-		firstchar = ReadCommand(&input_message);
-
-		/*
-		 * (4) turn off the idle-in-transaction and idle-session timeouts if
-		 * active.  We do this before step (5) so that any last-moment timeout
-		 * is certain to be detected in step (5).
-		 *
-		 * At most one of these timeouts will be active, so there's no need to
-		 * worry about combining the timeout.c calls into one.
-		 */
-		if (idle_in_transaction_timeout_enabled)
-		{
-			disable_timeout(IDLE_IN_TRANSACTION_SESSION_TIMEOUT, false);
-			idle_in_transaction_timeout_enabled = false;
-		}
-		if (idle_session_timeout_enabled)
-		{
-			disable_timeout(IDLE_SESSION_TIMEOUT, false);
-			idle_session_timeout_enabled = false;
-		}
-
-		/*
-		 * (5) disable async signal conditions again.
-		 *
-		 * Query cancel is supposed to be a no-op when there is no query in
-		 * progress, so if a query cancel arrived while we were idle, just
-		 * reset QueryCancelPending. ProcessInterrupts() has that effect when
-		 * it's called when DoingCommandRead is set, so check for interrupts
-		 * before resetting DoingCommandRead.
-		 */
-		CHECK_FOR_INTERRUPTS();
-		DoingCommandRead = false;
-
-		/*
-		 * (6) check for any other interesting events that happened while we
-		 * slept.
-		 */
-		if (ConfigReloadPending)
-		{
-			ConfigReloadPending = false;
-			ProcessConfigFile(PGC_SIGHUP);
-		}
-
-		/*
-		 * (7) process the command.  But ignore it if we're skipping till
-		 * Sync.
-		 */
-		if (ignore_till_sync && firstchar != EOF)
-			continue;
-
-		switch (firstchar)
-		{
-			case PqMsg_Query:
-				{
-					const char *query_string;
-
-					/* Set statement_timestamp() */
-					SetCurrentStatementStartTimestamp();
-
-					query_string = pq_getmsgstring(&input_message);
-					pq_getmsgend(&input_message);
-
-					if (am_walsender)
-					{
-						if (!exec_replication_command(query_string))
-							exec_simple_query(query_string);
-					}
-					else
-						exec_simple_query(query_string);
-
-					valgrind_report_error_query(query_string);
-
-					send_ready_for_query = true;
-				}
-				break;
-
-			case PqMsg_Parse:
-				{
-					const char *stmt_name;
-					const char *query_string;
-					int			numParams;
-					Oid		   *paramTypes = NULL;
-
-					forbidden_in_wal_sender(firstchar);
-
-					/* Set statement_timestamp() */
-					SetCurrentStatementStartTimestamp();
-
-					stmt_name = pq_getmsgstring(&input_message);
-					query_string = pq_getmsgstring(&input_message);
-					numParams = pq_getmsgint(&input_message, 2);
-					if (numParams > 0)
-					{
-						paramTypes = palloc_array(Oid, numParams);
-						for (int i = 0; i < numParams; i++)
-							paramTypes[i] = pq_getmsgint(&input_message, 4);
-					}
-					pq_getmsgend(&input_message);
-
-					exec_parse_message(query_string, stmt_name,
-									   paramTypes, numParams);
-
-					valgrind_report_error_query(query_string);
-				}
-				break;
-
-			case PqMsg_Bind:
-				forbidden_in_wal_sender(firstchar);
-
-				/* Set statement_timestamp() */
-				SetCurrentStatementStartTimestamp();
-
-				/*
-				 * this message is complex enough that it seems best to put
-				 * the field extraction out-of-line
-				 */
-				exec_bind_message(&input_message);
-
-				/* exec_bind_message does valgrind_report_error_query */
-				break;
-
-			case PqMsg_Execute:
-				{
-					const char *portal_name;
-					int			max_rows;
-
-					forbidden_in_wal_sender(firstchar);
-
-					/* Set statement_timestamp() */
-					SetCurrentStatementStartTimestamp();
-
-					portal_name = pq_getmsgstring(&input_message);
-					max_rows = pq_getmsgint(&input_message, 4);
-					pq_getmsgend(&input_message);
-
-					exec_execute_message(portal_name, max_rows);
-
-					/* exec_execute_message does valgrind_report_error_query */
-				}
-				break;
-
-			case PqMsg_FunctionCall:
-				forbidden_in_wal_sender(firstchar);
-
-				/* Set statement_timestamp() */
-				SetCurrentStatementStartTimestamp();
-
-				/* Report query to various monitoring facilities. */
-				pgstat_report_activity(STATE_FASTPATH, NULL);
-				set_ps_display("<FASTPATH>");
-
-				/* start an xact for this function invocation */
-				start_xact_command();
-
-				/*
-				 * Note: we may at this point be inside an aborted
-				 * transaction.  We can't throw error for that until we've
-				 * finished reading the function-call message, so
-				 * HandleFunctionRequest() must check for it after doing so.
-				 * Be careful not to do anything that assumes we're inside a
-				 * valid transaction here.
-				 */
-
-				/* switch back to message context */
-				MemoryContextSwitchTo(MessageContext);
-
-				HandleFunctionRequest(&input_message);
-
-				/* commit the function-invocation transaction */
-				finish_xact_command();
-
-				valgrind_report_error_query("fastpath function call");
-
-				send_ready_for_query = true;
-				break;
-
-			case PqMsg_Close:
-				{
-					int			close_type;
-					const char *close_target;
-
-					forbidden_in_wal_sender(firstchar);
-
-					close_type = pq_getmsgbyte(&input_message);
-					close_target = pq_getmsgstring(&input_message);
-					pq_getmsgend(&input_message);
-
-					switch (close_type)
-					{
-						case 'S':
-							if (close_target[0] != '\0')
-								DropPreparedStatement(close_target, false);
-							else
-							{
-								/* special-case the unnamed statement */
-								drop_unnamed_stmt();
-							}
-							break;
-						case 'P':
-							{
-								Portal		portal;
-
-								portal = GetPortalByName(close_target);
-								if (PortalIsValid(portal))
-									PortalDrop(portal, false);
-							}
-							break;
-						default:
-							ereport(ERROR,
-									(errcode(ERRCODE_PROTOCOL_VIOLATION),
-									 errmsg("invalid CLOSE message subtype %d",
-											close_type)));
-							break;
-					}
-
-					if (whereToSendOutput == DestRemote)
-						pq_putemptymessage(PqMsg_CloseComplete);
-
-					valgrind_report_error_query("CLOSE message");
-				}
-				break;
-
-			case PqMsg_Describe:
-				{
-					int			describe_type;
-					const char *describe_target;
-
-					forbidden_in_wal_sender(firstchar);
-
-					/* Set statement_timestamp() (needed for xact) */
-					SetCurrentStatementStartTimestamp();
-
-					describe_type = pq_getmsgbyte(&input_message);
-					describe_target = pq_getmsgstring(&input_message);
-					pq_getmsgend(&input_message);
-
-					switch (describe_type)
-					{
-						case 'S':
-							exec_describe_statement_message(describe_target);
-							break;
-						case 'P':
-							exec_describe_portal_message(describe_target);
-							break;
-						default:
-							ereport(ERROR,
-									(errcode(ERRCODE_PROTOCOL_VIOLATION),
-									 errmsg("invalid DESCRIBE message subtype %d",
-											describe_type)));
-							break;
-					}
-
-					valgrind_report_error_query("DESCRIBE message");
-				}
-				break;
-
-			case PqMsg_Flush:
-				pq_getmsgend(&input_message);
-				if (whereToSendOutput == DestRemote)
-					pq_flush();
-				break;
-
-			case PqMsg_Sync:
-				pq_getmsgend(&input_message);
-
-				/*
-				 * If pipelining was used, we may be in an implicit
-				 * transaction block. Close it before calling
-				 * finish_xact_command.
-				 */
-				EndImplicitTransactionBlock();
-				finish_xact_command();
-				valgrind_report_error_query("SYNC message");
-				send_ready_for_query = true;
-				break;
-
-				/*
-				 * PqMsg_Terminate means that the frontend is closing down the
-				 * socket. EOF means unexpected loss of frontend connection.
-				 * Either way, perform normal shutdown.
-				 */
-			case EOF:
-
-				/* for the cumulative statistics system */
-				pgStatSessionEndCause = DISCONNECT_CLIENT_EOF;
-
-				pg_fallthrough;
-
-			case PqMsg_Terminate:
-
-				/*
-				 * Reset whereToSendOutput to prevent ereport from attempting
-				 * to send any more messages to client.
-				 */
-				if (whereToSendOutput == DestRemote)
-					whereToSendOutput = DestNone;
-
-				/*
-				 * NOTE: if you are tempted to add more code here, DON'T!
-				 * Whatever you had in mind to do should be set up as an
-				 * on_proc_exit or on_shmem_exit callback, instead. Otherwise
-				 * it will fail to be called during other backend-shutdown
-				 * scenarios.
-				 */
-				proc_exit(0);
-
-			case PqMsg_CopyData:
-			case PqMsg_CopyDone:
-			case PqMsg_CopyFail:
-
-				/*
-				 * Accept but ignore these messages, per protocol spec; we
-				 * probably got here because a COPY failed, and the frontend
-				 * is still sending data.
-				 */
-				break;
-
-			default:
-				ereport(FATAL,
-						(errcode(ERRCODE_PROTOCOL_VIOLATION),
-						 errmsg("invalid frontend message type %d",
-								firstchar)));
-		}
-	}							/* end of input-reading loop */
+	Assert(CurrentPgSession != NULL);
+	PgSessionLoopStateInit(&CurrentPgSession->loop_state);
+	return CurrentPgSession;
+}
+
+/* ----------------------------------------------------------------
+ * PostgresMain
+ *	   postgres main loop -- all backends, interactive or otherwise loop here
+ *
+ * dbname is the name of the database to connect to, username is the
+ * PostgreSQL user name to be used for the session.
+ * ----------------------------------------------------------------
+ */
+void
+PostgresRunSession(PgSession *session)
+{
+	Assert(session != NULL);
+
+	PgSessionRun(session);
+}
+
+void
+PostgresMain(const char *dbname, const char *username)
+{
+	PostgresRunSession(PostgresBootstrapSession(dbname, username));
 }
 
 /*
@@ -5248,8 +5493,8 @@ forbidden_in_wal_sender(char firstchar)
 }
 
 
-static struct rusage Save_r;
-static struct timeval Save_t;
+#define Save_r (*PgCurrentUsageSaveRusageRef())
+#define Save_t (*PgCurrentUsageSaveTimevalRef())
 
 void
 ResetUsage(void)

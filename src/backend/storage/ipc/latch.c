@@ -21,7 +21,9 @@
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/latch.h"
+#include "storage/pmsignal.h"
 #include "storage/waiteventset.h"
+#include "utils/backend_runtime.h"
 #include "utils/resowner.h"
 
 /* A common WaitEventSet used to implement WaitLatch() */

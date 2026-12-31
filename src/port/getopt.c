@@ -43,9 +43,9 @@
  */
 #ifndef HAVE_INT_OPTERR
 
-int			opterr = 1,			/* if error message should be printed */
-			optind = 1,			/* index into parent argv vector */
-			optopt;				/* character checked for validity */
+int opterr = 1;	/* if error message should be printed */
+int optind = 1;	/* index into parent argv vector */
+int optopt;	/* character checked for validity */
 char	   *optarg;				/* argument associated with option */
 
 #endif
