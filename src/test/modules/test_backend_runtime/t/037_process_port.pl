@@ -88,15 +88,19 @@ UPDATE t SET v = v + 1;
 		"$label: the notification is consumed");
 	like($two->query('SELECT 1'), qr/hello/, "$label: and is received");
 
+	# Sleep in this session, not in a parallel worker.
+	$two->query_safe('SET debug_parallel_query = off');
 	$two->{stderr} = '';
 	$two->query_until(
 		qr/start/, q{
 \echo start
 SELECT pg_sleep(600);
 });
-	$node->poll_query_until('postgres',
-		"SELECT wait_event = 'PgSleep' FROM pg_stat_activity WHERE pid = $two_pid"
-	);
+	ok( $node->poll_query_until(
+			'postgres',
+			"SELECT wait_event = 'PgSleep' FROM pg_stat_activity WHERE pid = $two_pid"
+		),
+		"$label: the second sleeps");
 	is($one->query_safe("SELECT pg_cancel_backend($two_pid)"),
 		't', "$label: the first cancels the second");
 	is($two->query('SELECT 5'), '5', "$label: which can go on");
