@@ -36,6 +36,7 @@ typedef enum IoMethod
 #ifdef IOMETHOD_IO_URING_ENABLED
 	IOMETHOD_IO_URING,
 #endif
+	IOMETHOD_XTC,
 }			IoMethod;
 
 /* We'll default to worker based execution. */

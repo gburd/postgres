@@ -67,6 +67,7 @@ const struct config_enum_entry io_method_options[] = {
 #ifdef IOMETHOD_IO_URING_ENABLED
 	{"io_uring", IOMETHOD_IO_URING, false},
 #endif
+	{"xtc", IOMETHOD_XTC, false},
 	{NULL, 0, false}
 };
 
@@ -83,6 +84,7 @@ static const IoMethodOps *const pgaio_method_ops_table[] = {
 #ifdef IOMETHOD_IO_URING_ENABLED
 	[IOMETHOD_IO_URING] = &pgaio_uring_ops,
 #endif
+	[IOMETHOD_XTC] = &pgaio_xtc_ops,
 };
 
 StaticAssertDecl(lengthof(io_method_options) == lengthof(pgaio_method_ops_table) + 1,

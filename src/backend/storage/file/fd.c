@@ -101,6 +101,10 @@
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/resowner.h"
+#include "postmaster/pg_xtc_carrier.h"	/* xtc_in_backend_fiber */
+#include "xtc_aio.h"					/* xtc_aio_fsync / xtc_aio_fdatasync */
+#include "xtc_osproc.h"
+#include <sys/uio.h>					/* pwritev2 / RWF_NOWAIT (Linux glibc) */
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
 #include "../../utils/init/backend_runtime_internal.h"
@@ -519,6 +523,29 @@ pg_fsync_no_writethrough(int fd)
 	if (!enableFsync)
 		return 0;
 
+	/*
+	 * On a fiber, sync through libxtc.  That parks the fiber until the sync
+	 * is done, so that other backends can use the thread.  They change the
+	 * thread-local pointers to the current backend's state, so save those and
+	 * restore them afterwards.  Convert the result to fsync()'s convention.
+	 */
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		int			xrc;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_fsync(fd);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return 0;
+	}
+
 retry:
 	rc = fsync(fd);
 
@@ -558,6 +585,25 @@ pg_fdatasync(int fd)
 	if (!enableFsync)
 		return 0;
 
+	/* See pg_fsync_no_writethrough: park the fiber on the async fdatasync
+	 * (the page/WAL flush hot path) rather than blocking the carrier loop. */
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		int			xrc;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_fdatasync(fd);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc < 0)
+		{
+			errno = -xrc;
+			return -1;
+		}
+		return 0;
+	}
+
 retry:
 	rc = fdatasync(fd);
 
@@ -565,6 +611,265 @@ retry:
 		goto retry;
 
 	return rc;
+}
+
+/*
+ * pg_pread_fiber --- pg_pread() that does not block other backends
+ *
+ * On a fiber, first try to read without blocking, which succeeds if the data
+ * is in the page cache.  Otherwise park the fiber until the read is done, so
+ * that other backends can use the thread.  Off a fiber, this is pg_pread().
+ *
+ * This can return a short count, like pg_pread().
+ */
+ssize_t
+pg_pread_fiber(int fd, void *buf, size_t nbytes, off_t offset)
+{
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			struct iovec iov;
+			ssize_t		got;
+
+			iov.iov_base = buf;
+			iov.iov_len = nbytes;
+			got = preadv2(fd, &iov, 1, (int64) offset, RWF_NOWAIT);
+			if (got == (ssize_t) nbytes)
+				return got;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pread(fd, buf, nbytes, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+
+	return pg_pread(fd, buf, nbytes, offset);
+}
+
+/*
+ * pg_pwrite_fiber --- pg_pwrite() that does not block other backends
+ *
+ * On a fiber, first try to write without blocking, which succeeds if the page
+ * cache can take the data.  Parking costs more than such a write, so do it
+ * only if the write would block.  Then other backends can use the thread
+ * meanwhile.  Off a fiber, this is pg_pwrite().
+ *
+ * It is safe to repeat the whole write after the first attempt failed,
+ * because the offset is explicit.  This can return a short count, like
+ * pg_pwrite().
+ */
+ssize_t
+pg_pwrite_fiber(int fd, const void *buf, size_t nbytes, off_t offset)
+{
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		/*
+		 * Non-blocking fast path: if the kernel absorbs the whole write
+		 * without blocking, return it with no fiber park.  A short or EAGAIN
+		 * result falls through to the parking path below.  Fiber-transparent
+		 * (no yield), so no current-work save/restore is needed here.
+		 */
+		{
+			struct iovec iov;
+			ssize_t		put;
+
+			iov.iov_base = unconstify(void *, buf);
+			iov.iov_len = nbytes;
+			put = pwritev2(fd, &iov, 1, (int64) offset, RWF_NOWAIT);
+			if (put == (ssize_t) nbytes)
+				return put;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		/*
+		 * Parking path: xtc_aio_pwrite yields the carrier loop for the
+		 * duration of the write, so save and (lazily) restore PG's
+		 * per-backend current-work thread-locals around it, exactly as the
+		 * fsync seam above does.
+		 */
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pwrite(fd, buf, nbytes, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+
+	return pg_pwrite(fd, buf, nbytes, offset);
+}
+
+#if defined(RWF_NOWAIT)
+/*
+ * iovec total length helper for the fiber vectored-I/O seams.
+ */
+static size_t
+iov_total_len(const struct iovec *iov, int iovcnt)
+{
+	size_t		sum = 0;
+
+	for (int i = 0; i < iovcnt; i++)
+		sum += iov[i].iov_len;
+	return sum;
+}
+#endif
+
+/*
+ * pg_preadv_fiber, pg_pwritev_fiber --- vectored versions of the above
+ *
+ * FileReadV() and FileWriteV() use these for all I/O that does not go through
+ * the AIO subsystem, such as that on temporary files.
+ */
+ssize_t
+pg_preadv_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			ssize_t		got = preadv2(fd, iov, iovcnt, (int64) offset, RWF_NOWAIT);
+
+			if (got == (ssize_t) iov_total_len(iov, iovcnt))
+				return got;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_preadv(fd, iov, iovcnt, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+
+	return pg_preadv(fd, iov, iovcnt, offset);
+}
+
+ssize_t
+pg_pwritev_fiber(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		size_t		n_out;
+		int			xrc;
+
+#if defined(RWF_NOWAIT)
+		{
+			ssize_t		put = pwritev2(fd, iov, iovcnt, (int64) offset, RWF_NOWAIT);
+
+			if (put == (ssize_t) iov_total_len(iov, iovcnt))
+				return put;
+			/* EAGAIN / short / error -> parking path */
+		}
+#endif
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_pwritev(fd, iov, iovcnt, (int64) offset, &n_out);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc != XTC_OK)
+		{
+			errno = xtc_err_errno(xrc);
+			return -1;
+		}
+		return (ssize_t) n_out;
+	}
+
+	return pg_pwritev(fd, iov, iovcnt, offset);
+}
+
+/*
+ * pg_pwrite_zeros_fiber --- pg_pwrite_zeros() through the fiber write path.
+ *
+ * Writes size bytes of zeros at offset and returns the total written, or -1
+ * with errno, like pg_pwrite_zeros().  Relation extension (FileZero) and WAL
+ * segment initialization zero-fill whole ranges, a WAL segment being 16 MB by
+ * default; each pwritev of that fill goes through pg_pwritev_fiber(), so on a
+ * backend fiber a write the kernel would block on parks the fiber instead of
+ * stalling the carrier loop.  Off a fiber pg_pwritev_fiber() is a plain
+ * pg_pwritev(), and this matches pg_pwrite_zeros() exactly.
+ */
+ssize_t
+pg_pwrite_zeros_fiber(int fd, size_t size, pgoff_t offset)
+{
+	static const PGIOAlignedBlock zbuffer = {0};	/* worth BLCKSZ */
+	void	   *zerobuf_addr = unconstify(PGIOAlignedBlock *, &zbuffer)->data;
+	struct iovec iov[PG_IOV_MAX];
+	size_t		remaining_size = size;
+	ssize_t		total_written = 0;
+
+	while (remaining_size > 0)
+	{
+		int			iovcnt = 0;
+		ssize_t		written;
+
+		for (; iovcnt < PG_IOV_MAX && remaining_size > 0; iovcnt++)
+		{
+			size_t		this_iov_size = Min(remaining_size, BLCKSZ);
+
+			iov[iovcnt].iov_base = zerobuf_addr;
+			iov[iovcnt].iov_len = this_iov_size;
+			remaining_size -= this_iov_size;
+		}
+
+		/* Write all of this batch, retrying short writes. */
+		do
+		{
+			written = pg_pwritev_fiber(fd, iov, iovcnt, offset);
+			if (written < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			if (written == 0)
+			{
+				/* no progress and no error: treat as out of space */
+				errno = ENOSPC;
+				return -1;
+			}
+			offset += written;
+			total_written += written;
+			iovcnt = compute_remaining_iovec(iov, iov, iovcnt, written);
+		} while (iovcnt > 0);
+	}
+
+	Assert(total_written == size);
+
+	return total_written;
 }
 
 /*
@@ -619,25 +924,50 @@ pg_flush_data(int fd, pgoff_t offset, pgoff_t nbytes)
 		if (not_implemented_by_kernel)
 			return;
 
-retry:
 
 		/*
-		 * sync_file_range(SYNC_FILE_RANGE_WRITE), currently linux specific,
-		 * tells the OS that writeback for the specified blocks should be
-		 * started, but that we don't want to wait for completion.  Note that
-		 * this call might block if too much dirty data exists in the range.
-		 * This is the preferable method on OSs supporting it, as it works
-		 * reliably when available (contrast to msync()) and doesn't flush out
-		 * clean data (like FADV_DONTNEED).
+		 * On a backend fiber, start the write-back through libxtc so that a
+		 * range with too much dirty data, where sync_file_range() blocks,
+		 * parks this fiber instead of stalling the carrier loop.  The
+		 * checkpointer and bgwriter are fibers too, and their *_flush_after
+		 * hints are exactly such ranges.  Errors are reported as below.
 		 */
-		rc = sync_file_range(fd, offset, nbytes,
-							 SYNC_FILE_RANGE_WRITE);
+		if (xtc_pg_in_backend_fiber())
+		{
+			PgCurrentWorkSnapshot snap;
+
+			PgRuntimeSaveCurrentWork(&snap);
+			rc = xtc_aio_sync_range(fd, (int64) offset, (int64) nbytes, 0);
+			PgRuntimeRestoreCurrentWork(&snap);
+			XtcPgVerifyCurrentWorkIsSelf();
+			if (rc != XTC_OK)
+			{
+				errno = (rc == XTC_E_NOSYS) ? ENOSYS : xtc_err_errno(rc);
+				rc = -1;
+			}
+		}
+		else
+		{
+retry:
+
+			/*
+			 * sync_file_range(SYNC_FILE_RANGE_WRITE), currently linux
+			 * specific, tells the OS that writeback for the specified blocks
+			 * should be started, but that we don't want to wait for
+			 * completion.  Note that this call might block if too much dirty
+			 * data exists in the range.  This is the preferable method on OSs
+			 * supporting it, as it works reliably when available (contrast to
+			 * msync()) and doesn't flush out clean data (like FADV_DONTNEED).
+			 */
+			rc = sync_file_range(fd, offset, nbytes,
+								 SYNC_FILE_RANGE_WRITE);
+			if (rc != 0 && errno == EINTR)
+				goto retry;
+		}
+
 		if (rc != 0)
 		{
 			int			elevel;
-
-			if (errno == EINTR)
-				goto retry;
 
 			/*
 			 * For systems that don't have an implementation of
@@ -1113,6 +1443,55 @@ count_usable_fds(int max_to_probe, int *usable_fds, int *already_open)
 	*already_open = highestfd + 1 - used;
 }
 
+#ifdef HAVE_GETRLIMIT
+/*
+ * set_max_safe_fds_threaded --- set_max_safe_fds() for a threaded server.
+ *
+ * Every backend is a fiber of the one server process, so they all share one
+ * descriptor table, limited by the process's RLIMIT_NOFILE.  max_safe_fds is
+ * the limit each backend's VFD cache enforces on itself (ReleaseLruFiles,
+ * AcquireExternalFD, and the AllocateFile array all compare against it), so
+ * give each backend an even share of the process limit instead of the whole
+ * of it: otherwise a few hundred busy backends, each caching up to
+ * max_files_per_process files, exhaust the shared table and every backend
+ * starts failing with EMFILE.
+ *
+ * The share is what remains of the soft limit after the descriptors the
+ * server holds itself are set aside, divided over MaxBackends, capped at
+ * max_files_per_process, and never below FD_MINFREE.  The set-aside is the
+ * ones already open at startup (listen sockets, shared memory, logs), plus,
+ * per backend, its client socket and the descriptors of its latch and
+ * wait-event sets, plus NUM_RESERVED_FDS for system().  A
+ * share below FD_MINFREE means the limit is too low for max_connections; the
+ * startup WARNING in PostmasterMain names the number to raise it to.
+ */
+static void
+set_max_safe_fds_threaded(void)
+{
+	struct rlimit rlim;
+	int			usable_fds;
+	int			already_open;
+	long		pool;
+	long		share;
+
+	/* Probe only a few FDs: we need already_open, not the full count. */
+	count_usable_fds(FD_MINFREE, &usable_fds, &already_open);
+
+	if (getrlimit(RLIMIT_NOFILE, &rlim) != 0 || rlim.rlim_cur == RLIM_INFINITY)
+		pool = (long) max_files_per_process * Max(MaxBackends, 1);
+	else
+		pool = (long) rlim.rlim_cur;
+
+	pool -= already_open + NUM_RESERVED_FDS + (long) MaxBackends * 4;
+	share = pool / Max(MaxBackends, 1);
+	share = Min(share, (long) max_files_per_process);
+	max_safe_fds = (int) Max(share, (long) FD_MINFREE);
+
+	elog(DEBUG2, "max_safe_fds = %d per backend (threaded), MaxBackends = %d, already_open = %d",
+		 max_safe_fds, MaxBackends, already_open);
+}
+#endif
+
 /*
  * set_max_safe_fds
  *		Determine number of file descriptors that fd.c is allowed to use
@@ -1120,6 +1499,9 @@ count_usable_fds(int max_to_probe, int *usable_fds, int *already_open)
 void
 set_max_safe_fds(void)
 {
+#ifdef HAVE_GETRLIMIT
+	set_max_safe_fds_threaded();
+#else
 	int			usable_fds;
 	int			already_open;
 
@@ -1156,6 +1538,7 @@ set_max_safe_fds(void)
 
 	elog(DEBUG2, "max_safe_fds = %d, usable_fds = %d, already_open = %d",
 		 max_safe_fds, usable_fds, already_open);
+#endif
 }
 
 /*
@@ -2249,7 +2632,7 @@ FileReadV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = pg_preadv(vfdP->fd, iov, iovcnt, offset);
+	returnCode = pg_preadv_fiber(vfdP->fd, iov, iovcnt, offset);
 	pgstat_report_wait_end();
 
 	if (returnCode < 0)
@@ -2359,7 +2742,7 @@ FileWriteV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = pg_pwritev(vfdP->fd, iov, iovcnt, offset);
+	returnCode = pg_pwritev_fiber(vfdP->fd, iov, iovcnt, offset);
 	pgstat_report_wait_end();
 
 	if (returnCode >= 0)
@@ -2458,7 +2841,7 @@ FileZero(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info)
 		return returnCode;
 
 	pgstat_report_wait_start(wait_event_info);
-	written = pg_pwrite_zeros(VfdCache[file].fd, amount, offset);
+	written = pg_pwrite_zeros_fiber(VfdCache[file].fd, amount, offset);
 	pgstat_report_wait_end();
 
 	if (written < 0)
@@ -2504,7 +2887,33 @@ FileFallocate(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info)
 
 retry:
 	pgstat_report_wait_start(wait_event_info);
-	returnCode = posix_fallocate(VfdCache[file].fd, offset, amount);
+
+	/*
+	 * On a backend fiber, allocate through libxtc so that the file system's
+	 * block allocation parks this fiber instead of stalling the carrier loop.
+	 * Map its result onto posix_fallocate's (0 or an errno value), with the
+	 * no-such-call case reported as EOPNOTSUPP so it falls back to FileZero()
+	 * like an unsupported posix_fallocate() does.
+	 */
+	if (xtc_pg_in_backend_fiber())
+	{
+		PgCurrentWorkSnapshot snap;
+		int			xrc;
+
+		PgRuntimeSaveCurrentWork(&snap);
+		xrc = xtc_aio_fallocate(VfdCache[file].fd, (int64) offset,
+								(int64) amount, 0);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		if (xrc == XTC_OK)
+			returnCode = 0;
+		else if (xrc == XTC_E_NOSYS)
+			returnCode = EOPNOTSUPP;
+		else
+			returnCode = xtc_err_errno(xrc);
+	}
+	else
+		returnCode = posix_fallocate(VfdCache[file].fd, offset, amount);
 	pgstat_report_wait_end();
 
 	if (returnCode == 0)
@@ -2808,6 +3217,57 @@ OpenTransientFilePerm(const char *fileName, int fileFlags, mode_t fileMode)
 	}
 
 	return -1;					/* failure */
+}
+
+/*
+ * Run a shell command and wait for it, like system(3).  Returns the wait
+ * status, or -1 with errno set if the command could not be started.
+ *
+ * On a carrier fiber, system() would block the whole loop thread until the
+ * command ends, and its fork() would copy a process whose other threads may
+ * hold locks.  There the command is started through xtc_osproc, which execs
+ * /bin/sh -c in the child before touching anything, and the fiber parks on the
+ * child's pidfd while the loop runs other fibers.  The postmaster reaps only
+ * the children it tracks (see reap_child_process), so the status is ours.
+ *
+ * NB: as with system(), the caller is not interrupted while the command runs;
+ * the startup process's SIGTERM handling around restore_command relies on that.
+ */
+int
+pg_system(const char *command)
+{
+	if (xtc_pg_in_backend_fiber())
+	{
+		char	   *argv[] = {"/bin/sh", "-c", unconstify(char *, command), NULL};
+		xtc_osproc_opts_t opts = XTC_OSPROC_OPTS_INIT;
+		xtc_osproc_t *child = NULL;
+		PgCurrentWorkSnapshot snap;
+		int			status = 0;
+		int			rc;
+
+		opts.name = "pg_system";
+		opts.argv = argv;
+		fflush(NULL);
+		if (xtc_osproc_spawn(&opts, &child) != XTC_OK)
+		{
+			errno = EAGAIN;
+			return -1;
+		}
+
+		PgRuntimeSaveCurrentWork(&snap);
+		rc = xtc_osproc_wait(child, &status, -1);
+		PgRuntimeRestoreCurrentWork(&snap);
+		XtcPgVerifyCurrentWorkIsSelf();
+		xtc_osproc_destroy(child);
+		if (rc != XTC_OK)
+		{
+			errno = ECHILD;
+			return -1;
+		}
+		return status;
+	}
+	fflush(NULL);
+	return system(command);
 }
 
 /*
