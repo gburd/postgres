@@ -62,6 +62,7 @@ tests += {
       't/042_timezone_abbrev_reload.pl',
       't/043_settings_lock_deadlock.pl',
       't/044_busy_loop.pl',
+      't/045_procedural_languages.pl',
     ],
   },
 }

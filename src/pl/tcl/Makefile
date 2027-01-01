@@ -41,9 +41,6 @@ REGRESS = \
 	pltcl_transaction \
 	pltcl_trigger \
 	pltcl_unicode
-# The tested module is not marked thread-safe, so run its sessions in
-# process-fallback backends.
-REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 # Tcl on win32 ships with import libraries only for Microsoft Visual C++,
 # which are not compatible with mingw gcc. Therefore we need to build a

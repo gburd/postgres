@@ -61,6 +61,11 @@
 /* How long a fiber may compute before it yields its loop, in nanoseconds */
 #define XTC_PG_YIELD_BUDGET_NS	(10 * 1000 * 1000)
 
+/* See xtc_pg_register_tick_callback(). */
+#define XTC_MAX_TICK_CALLBACKS 8
+static void (*xtc_tick_callbacks[XTC_MAX_TICK_CALLBACKS]) (void);
+static atomic_int xtc_n_tick_callbacks;
+
 /* See miscadmin.h. */
 pg_atomic_uint32 xtc_pg_tick;
 PG_THREAD_LOCAL uint32 xtc_pg_tick_seen;
@@ -474,8 +479,33 @@ xtc_carrier_ticker_thread(void *arg)
 	{
 		(void) nanosleep(&interval, NULL);
 		pg_atomic_fetch_add_u32(&xtc_pg_tick, 1);
+		for (int i = 0; i < atomic_load(&xtc_n_tick_callbacks); i++)
+			xtc_tick_callbacks[i] ();
 	}
 	return NULL;
+}
+
+/*
+ * Arrange for a function to be called every 10 ms, for the life of the server.
+ *
+ * It is called on a thread of its own, without any backend's state, and must
+ * neither wait nor report errors.  Registering a function again does nothing.
+ * The caller must hold the lock for loading libraries, as _PG_init() does.
+ */
+void
+xtc_pg_register_tick_callback(void (*callback) (void))
+{
+	int			n = atomic_load(&xtc_n_tick_callbacks);
+
+	for (int i = 0; i < n; i++)
+	{
+		if (xtc_tick_callbacks[i] == callback)
+			return;
+	}
+	if (n >= XTC_MAX_TICK_CALLBACKS)
+		elog(ERROR, "too many tick callbacks");
+	xtc_tick_callbacks[n] = callback;
+	atomic_store(&xtc_n_tick_callbacks, n + 1);
 }
 
 /* Main function of a backend fiber.  arg is its BackendThreadStart. */

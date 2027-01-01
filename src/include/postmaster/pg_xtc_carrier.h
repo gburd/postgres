@@ -33,6 +33,9 @@ extern int	xtc_pg_socket_poll(int sock, int for_read, int for_write,
 							   int64 end_time);
 extern void xtc_pg_notify_wait(struct xtc_notify *n);
 extern bool xtc_pg_yield_if_due(void);
+
+/* for interpreters, to get at their running code from time to time */
+extern void xtc_pg_register_tick_callback(void (*callback) (void));
 pg_noreturn extern void xtc_pg_backend_fiber_exit(int code);
 
 /* for tests: send the spawner a message that looks like a crash report */

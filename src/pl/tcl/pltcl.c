@@ -28,6 +28,7 @@
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
 #include "pgstat.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "utils/acl.h"
 #include "utils/backend_runtime.h"
 #include "utils/builtins.h"
@@ -43,15 +44,13 @@
 
 
 /*
- * Backend model: process.  pltcl is not safe on a fiber that can move between
- * OS threads.  In a threaded Tcl build an interpreter may be used only by the
- * OS thread that created it, and a session's fiber may resume on another
- * thread after any wait inside the server.
+ * An interpreter may be used only by the thread that created it.  That holds
+ * for a backend that is a fiber too, because a fiber stays on its thread.
  */
 PG_MODULE_MAGIC_EXT(
 					.name = "pltcl",
 					.version = PG_VERSION,
-					PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS
+					PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 );
 
 #define HAVE_TCL_VERSION(maj,min) \
@@ -259,6 +258,13 @@ typedef struct pltcl_call_state
 	Tuplestorestate *tuple_store;	/* SRFs accumulate result here */
 	MemoryContext tuple_store_cxt;	/* context and resowner for tuplestore */
 	ResourceOwner tuple_store_owner;
+
+	/*
+	 * An error that pltcl_check_interrupts() found, such as a cancel, and the
+	 * interpreter that ran.
+	 */
+	ErrorData  *interrupt;
+	Tcl_Interp *interrupted_interp;
 } pltcl_call_state;
 
 
@@ -266,6 +272,15 @@ typedef struct pltcl_call_state
  * Global data
  **********************************************************************/
 static bool pltcl_pm_init_done = false;
+
+/*
+ * The handlers through which pltcl_tick() reaches the threads that run Tcl,
+ * and the calling thread's own.  See pltcl_check_interrupts().
+ */
+#define PLTCL_MAX_THREADS 1024
+static volatile Tcl_AsyncHandler pltcl_async_handlers[PLTCL_MAX_THREADS];
+static pg_atomic_uint32 pltcl_num_async_handlers;
+static PG_THREAD_LOCAL Tcl_AsyncHandler pltcl_async_handler = NULL;
 
 #define pltcl_start_proc (*PgCurrentPLTclStartProcRef())
 #define pltclu_start_proc (*PgCurrentPLTclUStartProcRef())
@@ -296,6 +311,12 @@ static const TclExceptionNameMap exception_name_map[] = {
 
 static void pltcl_init_interp(pltcl_interp_desc *interp_desc,
 							  Oid prolang, bool pltrusted);
+static void pltcl_tick(void);
+static int	pltcl_async_proc(ClientData cdata, Tcl_Interp *interp, int code);
+static void pltcl_check_interrupts(ClientData cdata, Tcl_Interp *interp);
+static void pltcl_disarm_interrupt_check(Tcl_Interp *interp);
+static void pltcl_release_interrupted_interp(pltcl_call_state *call_state);
+static int	pltcl_eval(Tcl_Interp *interp, Tcl_Obj *cmd);
 static void pltcl_define_custom_gucs(void);
 static void pltcl_ensure_session_state(void);
 static void pltcl_session_reset_callback(void *arg);
@@ -466,6 +487,9 @@ _PG_init(void)
 		notifier.serviceModeHookProc = pltcl_ServiceModeHook;
 		Tcl_SetNotifier(&notifier);
 
+		pg_atomic_init_u32(&pltcl_num_async_handlers, 0);
+		xtc_pg_register_tick_callback(pltcl_tick);
+
 		pltcl_pm_init_done = true;
 	}
 
@@ -496,6 +520,153 @@ pltcl_define_custom_gucs(void)
 
 	MarkGUCPrefixReserved("pltcl");
 	MarkGUCPrefixReserved("pltclu");
+
+	/* If preloaded, this is the only call, so name each session's variables. */
+	if (process_shared_preload_libraries_in_progress)
+	{
+		RegisterCustomGUCSessionAccessorString("pltcl.start_proc",
+											   PgCurrentPLTclStartProcRef);
+		RegisterCustomGUCSessionAccessorString("pltclu.start_proc",
+											   PgCurrentPLTclUStartProcRef);
+	}
+}
+
+/*
+ * Tcl code can run for long without calling the server, and then it has to
+ * let other backends use the thread, and to notice a cancel or a timeout.
+ *
+ * The functions below see to that in three steps.  pltcl_tick() is called every
+ * 10 ms, on a thread that does not run Tcl, and marks a handler in each thread
+ * that does.  Tcl then calls pltcl_async_proc() on that thread, between two
+ * instructions.  But it does not call any such handler for the thread again
+ * until that has returned, so if we waited there, another backend could keep
+ * the thread for good.  Therefore set a time limit that has expired already,
+ * which belongs to the interpreter.  Tcl looks at it next, and calls
+ * pltcl_check_interrupts().
+ *
+ * The limit must not stay in force, because interpreters that the code creates
+ * would inherit it.
+ */
+static void
+pltcl_tick(void)
+{
+	uint32		n = pg_atomic_read_u32(&pltcl_num_async_handlers);
+
+	for (uint32 i = 0; i < n; i++)
+	{
+		Tcl_AsyncHandler handler = pltcl_async_handlers[i];
+
+		/* The thread that took this place may not have filled it in yet. */
+		if (handler != NULL)
+			Tcl_AsyncMark(handler);
+	}
+}
+
+static int
+pltcl_async_proc(ClientData cdata, Tcl_Interp *interp, int code)
+{
+	Tcl_Time	past = {0, 0};
+
+	/* Leave alone a limit that the code has set itself. */
+	if (interp != NULL && !Tcl_InterpDeleted(interp) &&
+		!Tcl_LimitTypeEnabled(interp, TCL_LIMIT_TIME))
+	{
+		Tcl_LimitAddHandler(interp, TCL_LIMIT_TIME, pltcl_check_interrupts,
+							NULL, NULL);
+		Tcl_LimitSetGranularity(interp, TCL_LIMIT_TIME, 1);
+		Tcl_LimitSetTime(interp, &past);
+		Tcl_LimitTypeSet(interp, TCL_LIMIT_TIME);
+	}
+	return code;
+}
+
+static void
+pltcl_check_interrupts(ClientData cdata, Tcl_Interp *interp)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	pltcl_call_state *call_state = pltcl_current_call_state;
+
+	/* This cannot report an error, so leave it to pltcl_eval(). */
+	if (call_state != NULL && call_state->interrupt == NULL)
+	{
+		PG_TRY();
+		{
+			CHECK_FOR_INTERRUPTS();
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(oldcontext);
+			call_state->interrupt = CopyErrorData();
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
+
+	/*
+	 * If there was an error, leave the limit in force.  Each command fails
+	 * then, so the code cannot catch this and go on.  If it caught the error
+	 * outside an interpreter that it created, this is another one.
+	 */
+	if (call_state == NULL || call_state->interrupt == NULL)
+		pltcl_disarm_interrupt_check(interp);
+	else if (call_state->interrupted_interp != interp)
+	{
+		pltcl_release_interrupted_interp(call_state);
+		call_state->interrupted_interp = interp;
+		Tcl_Preserve(interp);
+	}
+}
+
+static void
+pltcl_disarm_interrupt_check(Tcl_Interp *interp)
+{
+	Tcl_Time	future;
+
+	/* A limit in the future also makes Tcl forget that it was exceeded. */
+	Tcl_GetTime(&future);
+	future.sec += 3600;
+	Tcl_LimitSetTime(interp, &future);
+	Tcl_LimitTypeReset(interp, TCL_LIMIT_TIME);
+	Tcl_LimitRemoveHandler(interp, TCL_LIMIT_TIME, pltcl_check_interrupts, NULL);
+}
+
+static void
+pltcl_release_interrupted_interp(pltcl_call_state *call_state)
+{
+	Tcl_Interp *interp = call_state->interrupted_interp;
+
+	if (interp == NULL)
+		return;
+	if (!Tcl_InterpDeleted(interp))
+		pltcl_disarm_interrupt_check(interp);
+	Tcl_Release(interp);
+	call_state->interrupted_interp = NULL;
+}
+
+/*
+ * Evaluate a command that calls a function.  Reports an error that
+ * pltcl_check_interrupts() found, and leaves others to the caller.
+ */
+static int
+pltcl_eval(Tcl_Interp *interp, Tcl_Obj *cmd)
+{
+	pltcl_call_state *call_state = pltcl_current_call_state;
+	int			tcl_rc;
+
+	tcl_rc = Tcl_EvalObjEx(interp, cmd, (TCL_EVAL_DIRECT | TCL_EVAL_GLOBAL));
+
+	/* Release refcount to free cmd (and all subsidiary objects) */
+	Tcl_DecrRefCount(cmd);
+
+	if (call_state->interrupt != NULL)
+	{
+		ErrorData  *edata = call_state->interrupt;
+
+		call_state->interrupt = NULL;
+		pltcl_release_interrupted_interp(call_state);
+		ReThrowError(edata);
+	}
+	return tcl_rc;
 }
 
 static void
@@ -530,6 +701,23 @@ pltcl_ensure_session_state(void)
 			elog(ERROR, "could not create dummy Tcl interpreter");
 		if (Tcl_Init(pltcl_hold_interp) == TCL_ERROR)
 			elog(ERROR, "could not initialize dummy Tcl interpreter");
+
+		/* Let pltcl_tick() reach this thread, now that Tcl is set up in it. */
+		if (pltcl_async_handler == NULL)
+		{
+			uint32		n = pg_atomic_read_u32(&pltcl_num_async_handlers);
+
+			/* Backends on other threads can do the same now. */
+			pltcl_async_handler = Tcl_AsyncCreate(pltcl_async_proc, NULL);
+			do
+			{
+				if (n >= PLTCL_MAX_THREADS)
+					elog(FATAL, "too many threads for PL/Tcl");
+			} while (!pg_atomic_compare_exchange_u32(&pltcl_num_async_handlers,
+													 &n, n + 1));
+			pg_write_barrier();
+			pltcl_async_handlers[n] = pltcl_async_handler;
+		}
 
 		/************************************************************
 		 * Create the hash table for working interpreters.
@@ -1117,10 +1305,7 @@ pltcl_func_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 	 *
 	 * We assume no PG error can be thrown directly from this call.
 	 ************************************************************/
-	tcl_rc = Tcl_EvalObjEx(interp, tcl_cmd, (TCL_EVAL_DIRECT | TCL_EVAL_GLOBAL));
-
-	/* Release refcount to free tcl_cmd (and all subsidiary objects) */
-	Tcl_DecrRefCount(tcl_cmd);
+	tcl_rc = pltcl_eval(interp, tcl_cmd);
 
 	/************************************************************
 	 * Check for errors reported by Tcl.
@@ -1456,10 +1641,7 @@ pltcl_trigger_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 	 *
 	 * We assume no PG error can be thrown directly from this call.
 	 ************************************************************/
-	tcl_rc = Tcl_EvalObjEx(interp, tcl_cmd, (TCL_EVAL_DIRECT | TCL_EVAL_GLOBAL));
-
-	/* Release refcount to free tcl_cmd (and all subsidiary objects) */
-	Tcl_DecrRefCount(tcl_cmd);
+	tcl_rc = pltcl_eval(interp, tcl_cmd);
 
 	/************************************************************
 	 * Check for errors reported by Tcl.
@@ -1539,10 +1721,7 @@ pltcl_event_trigger_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 							 Tcl_NewStringObj(utf_e2u(GetCommandTagName(tdata->tag)),
 											  -1));
 
-	tcl_rc = Tcl_EvalObjEx(interp, tcl_cmd, (TCL_EVAL_DIRECT | TCL_EVAL_GLOBAL));
-
-	/* Release refcount to free tcl_cmd (and all subsidiary objects) */
-	Tcl_DecrRefCount(tcl_cmd);
+	tcl_rc = pltcl_eval(interp, tcl_cmd);
 
 	/* Check for errors reported by Tcl. */
 	if (tcl_rc != TCL_OK)
