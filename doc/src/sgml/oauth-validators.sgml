@@ -226,6 +226,14 @@
        Failure to follow this guidance may result in unresponsive backend
        sessions.
       </para>
+      <para>
+       Most sessions share their thread with others, and while a module blocks
+       in a call, such as a request to a token introspection endpoint made with
+       a synchronous HTTP library, none of them can run.  If such a call cannot
+       be avoided, use <function>xtc_pg_call_on_thread()</function>, declared in
+       <filename>postmaster/pg_xtc_carrier.h</filename>, which makes it on
+       another thread.
+      </para>
      </listitem>
     </varlistentry>
     <varlistentry>
