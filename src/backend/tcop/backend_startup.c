@@ -260,10 +260,10 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac,
 	 */
 	remote_host[0] = '\0';
 	remote_port[0] = '\0';
-	if ((ret = pg_getnameinfo_all(&port->raddr.addr, port->raddr.salen,
-								  remote_host, sizeof(remote_host),
-								  remote_port, sizeof(remote_port),
-								  (log_hostname ? 0 : NI_NUMERICHOST) | NI_NUMERICSERV)) != 0)
+	if ((ret = lookup_host_name(&port->raddr,
+								remote_host, sizeof(remote_host),
+								remote_port, sizeof(remote_port),
+								(log_hostname ? 0 : NI_NUMERICHOST) | NI_NUMERICSERV)) != 0)
 		ereport(WARNING,
 				(errmsg_internal("pg_getnameinfo_all() failed: %s",
 								 gai_strerror(ret))));

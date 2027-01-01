@@ -94,6 +94,14 @@ extern int	pq_putmessage_v2(char msgtype, const char *s, size_t len);
 extern bool pq_check_connection(void);
 
 /*
+ * prototypes for functions in hostlookup.c
+ */
+extern int	lookup_host_name(const SockAddr *addr, char *node, int nodelen,
+							 char *service, int servicelen, int flags);
+extern int	lookup_host_address(const char *hostname,
+								struct addrinfo **result);
+
+/*
  * prototypes for functions in be-secure.c
  */
 extern int	secure_initialize(bool isServerStart);

@@ -2185,9 +2185,8 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 		else
 			flags = NI_NUMERICHOST | NI_NUMERICSERV;
 
-		retval = pg_getnameinfo_all(&port->raddr.addr, port->raddr.salen,
-									hostinfo, sizeof(hostinfo), NULL, 0,
-									flags);
+		retval = lookup_host_name(&port->raddr, hostinfo, sizeof(hostinfo),
+								  NULL, 0, flags);
 		if (retval != 0)
 		{
 			ereport(WARNING,

@@ -1,6 +1,7 @@
 # src/test/modules/test_backend_runtime/Makefile
 
-MODULES = test_backend_runtime_threaded test_backend_runtime_prefix
+# slow_lookup is not for the server to load, but for LD_PRELOAD.
+MODULES = test_backend_runtime_threaded test_backend_runtime_prefix slow_lookup
 EXTRA_INSTALL = contrib/dblink \
 	contrib/pg_stat_statements \
 	contrib/postgres_fdw \
@@ -11,6 +12,8 @@ EXTENSION = test_backend_runtime_threaded
 DATA = test_backend_runtime_threaded--1.0.sql
 
 TAP_TESTS = 1
+
+export SLOW_LOOKUP_LIB = $(CURDIR)/slow_lookup$(DLSUFFIX)
 
 
 ifdef USE_PGXS

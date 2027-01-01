@@ -32,6 +32,7 @@
 #include "common/string.h"
 #include "libpq/hba.h"
 #include "libpq/ifaddr.h"
+#include "libpq/libpq.h"
 #include "libpq/libpq-be.h"
 #include "libpq/oauth.h"
 #include "postmaster/postmaster.h"
@@ -1103,10 +1104,10 @@ check_hostname(Port *port, const char *hostname)
 	{
 		char		remote_hostname[NI_MAXHOST];
 
-		ret = pg_getnameinfo_all(&port->raddr.addr, port->raddr.salen,
-								 remote_hostname, sizeof(remote_hostname),
-								 NULL, 0,
-								 NI_NAMEREQD);
+		ret = lookup_host_name(&port->raddr,
+							   remote_hostname, sizeof(remote_hostname),
+							   NULL, 0,
+							   NI_NAMEREQD);
 		if (ret != 0)
 		{
 			/* remember failure; don't complain in the postmaster log yet */
@@ -1128,7 +1129,7 @@ check_hostname(Port *port, const char *hostname)
 		return true;
 
 	/* Lookup IP from host name and check against original IP */
-	ret = getaddrinfo(port->remote_hostname, NULL, NULL, &gai_result);
+	ret = lookup_host_address(port->remote_hostname, &gai_result);
 	if (ret != 0)
 	{
 		/* remember failure; don't complain in the postmaster log yet */

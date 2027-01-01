@@ -12,6 +12,16 @@ test_backend_runtime_prefix = shared_module('test_backend_runtime_prefix',
 )
 test_install_libs += test_backend_runtime_prefix
 
+# Not a module for the server to load, but for LD_PRELOAD.
+slow_lookup = shared_module('slow_lookup',
+  files('slow_lookup.c'),
+  dependencies: [cc.find_library('dl', required: false)],
+  name_prefix: '',
+  name_suffix: dlsuffix.replace('.', ''),
+  install: false,
+)
+testprep_targets += slow_lookup
+
 test_install_data += files(
   'test_backend_runtime_threaded.control',
   'test_backend_runtime_threaded--1.0.sql',
@@ -24,6 +34,7 @@ tests += {
   'tap': {
     'env': {
        'enable_injection_points': get_option('injection_points') ? 'yes' : 'no',
+       'SLOW_LOOKUP_LIB': slow_lookup.full_path(),
     },
     'tests': [
       't/001_threaded_runtime.pl',
@@ -68,6 +79,7 @@ tests += {
       't/050_login_reload.pl',
       't/051_login_timeout.pl',
       't/052_login_ident.pl',
+      't/053_login_host_lookup.pl',
     ],
   },
 }

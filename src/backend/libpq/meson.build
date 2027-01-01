@@ -12,6 +12,7 @@ backend_sources += files(
   'be-secure.c',
   'crypt.c',
   'hba.c',
+  'hostlookup.c',
   'ifaddr.c',
   'pqcomm.c',
   'pqformat.c',

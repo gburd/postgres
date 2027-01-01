@@ -26,6 +26,7 @@ OBJS = \
 	be-secure.o \
 	crypt.o \
 	hba.o \
+	hostlookup.o \
 	ifaddr.o \
 	pqcomm.o \
 	pqformat.o \

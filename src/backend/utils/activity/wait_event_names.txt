@@ -85,6 +85,7 @@ Section: ClassName - WaitEventClient
 CLIENT_READ	"Waiting to read data from the client."
 CLIENT_WRITE	"Waiting to write data to the client."
 GSS_OPEN_SERVER	"Waiting to read data from the client while establishing a GSSAPI session."
+HOST_LOOKUP	"Waiting for the lookup of a client's host name or address."
 IDENT_SERVER	"Waiting for an Ident server during authentication."
 LIBPQWALRECEIVER_CONNECT	"Waiting in WAL receiver to establish connection to remote server."
 LIBPQWALRECEIVER_RECEIVE	"Waiting in WAL receiver to receive data from remote server."

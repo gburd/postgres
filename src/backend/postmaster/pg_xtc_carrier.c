@@ -29,6 +29,7 @@
 #include "postgres.h"
 
 
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -42,6 +43,7 @@
 #include "miscadmin.h"
 #include "postmaster/pg_xtc_carrier.h"
 #include "postmaster/postmaster.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/waiteventset.h"
 #include "utils/backend_runtime.h"
@@ -872,6 +874,149 @@ xtc_pg_socket_poll(int sock, int for_read, int for_write, int64 end_time)
 			return rc;
 		(void) xtc_pg_wait_fd(sock, interest, timeout_ms);
 	}
+}
+
+/* A call that xtc_pg_call_on_thread() makes. */
+typedef struct ThreadCall
+{
+	void		(*fn) (void *arg);
+	void		(*cleanup) (void *arg);
+	void	   *arg;
+	int			wait_fd;		/* becomes readable when done_fd is closed */
+	int			done_fd;		/* closed when fn has returned */
+	pg_atomic_uint32 released;	/* has the thread or the fiber let go? */
+} ThreadCall;
+
+static void *
+thread_call_main(void *ptr)
+{
+	ThreadCall *call = (ThreadCall *) ptr;
+	int			done_fd = call->done_fd;
+
+#ifdef __linux__
+	/* Don't stay on the CPU that the loop we come from is pinned to. */
+	if (g_xtc_n_allowed_cpus > 0)
+		(void) pthread_setaffinity_np(pthread_self(),
+									  sizeof(g_xtc_allowed_cpus),
+									  &g_xtc_allowed_cpus);
+#endif
+
+	call->fn(call->arg);
+
+	/* The fiber can free "call" once we have let go of it. */
+	if (pg_atomic_exchange_u32(&call->released, 1) != 0)
+	{
+		call->cleanup(call->arg);
+		free(call);
+	}
+	close(done_fd);
+	return NULL;
+}
+
+/* The session ends, or the query is canceled, while the call goes on. */
+static void
+thread_call_abandon(int code, Datum arg)
+{
+	ThreadCall *call = (ThreadCall *) DatumGetPointer(arg);
+
+	close(call->wait_fd);
+	if (pg_atomic_exchange_u32(&call->released, 1) != 0)
+	{
+		call->cleanup(call->arg);
+		free(call);
+	}
+}
+
+/*
+ * Call fn(arg), which can block for long, without blocking other backends.
+ *
+ * On a fiber, fn runs on a thread of its own.  It must not use any backend
+ * state, so no palloc() or ereport().  This function responds to interrupts.
+ * If it throws an error, fn can still be running, so "arg" must be malloc'd
+ * and hold all that fn uses.  cleanup(arg) is then called when fn is done, on
+ * either thread, under the same rules.  Otherwise, freeing it is up to the
+ * caller.
+ *
+ * libxtc's pool of threads for such calls is not used, because it is small and
+ * also serves file I/O, which a few dozen slow calls would then hold up.
+ */
+void
+xtc_pg_call_on_thread(void (*fn) (void *arg), void (*cleanup) (void *arg),
+					  void *arg, uint32 wait_event_info)
+{
+	ThreadCall *call;
+	pthread_t	thread;
+	int			fds[2];
+	int			rc;
+	char		c;
+
+	if (!xtc_pg_in_backend_fiber())
+	{
+		fn(arg);
+		return;
+	}
+
+	call = (ThreadCall *) malloc(sizeof(ThreadCall));
+#ifdef __darwin__
+	if (call == NULL || pipe(fds) < 0)
+#else
+	if (call == NULL || pipe2(fds, O_CLOEXEC) < 0)
+#endif
+	{
+		int			save_errno = errno;
+
+		free(call);
+		cleanup(arg);
+		errno = save_errno;
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				 errmsg("could not start a thread: %m")));
+	}
+#ifdef __darwin__
+	(void) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void) fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+	(void) pg_set_noblock(fds[0]);
+
+	call->fn = fn;
+	call->cleanup = cleanup;
+	call->arg = arg;
+	call->wait_fd = fds[0];
+	call->done_fd = fds[1];
+	pg_atomic_init_u32(&call->released, 0);
+
+	/* Like all threads but the postmaster's, it inherits blocked signals. */
+	rc = pthread_create(&thread, NULL, thread_call_main, call);
+	if (rc != 0)
+	{
+		close(fds[0]);
+		close(fds[1]);
+		free(call);
+		cleanup(arg);
+		errno = rc;
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				 errmsg("could not start a thread: %m")));
+	}
+	(void) pthread_detach(thread);
+
+	PG_ENSURE_ERROR_CLEANUP(thread_call_abandon, PointerGetDatum(call));
+	{
+		/* The wait can end for other reasons than the end of the call. */
+		while (read(fds[0], &c, 1) != 0)
+		{
+			if (WaitLatchOrSocket(MyLatch,
+								  WL_LATCH_SET | WL_SOCKET_READABLE |
+								  WL_EXIT_ON_PM_DEATH,
+								  fds[0], 0, wait_event_info) & WL_LATCH_SET)
+				ResetLatch(MyLatch);
+			CHECK_FOR_INTERRUPTS();
+		}
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(thread_call_abandon, PointerGetDatum(call));
+
+	close(fds[0]);
+	free(call);
 }
 
 /*
