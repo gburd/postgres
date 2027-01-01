@@ -65,6 +65,7 @@ tests += {
       't/046_locale_settings.pl',
       't/047_config_reload.pl',
       't/048_replication_sessions.pl',
+      't/050_login_reload.pl',
     ],
   },
 }

@@ -166,8 +166,10 @@ typedef struct Port
 
 	/*
 	 * Information that needs to be held during the authentication cycle.
+	 * auth_files is private to hba.c, and keeps what hba points to.
 	 */
 	HbaLine    *hba;
+	struct PortAuthFiles *auth_files;
 
 	/*
 	 * TCP keepalive and user timeout settings.

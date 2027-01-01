@@ -24,6 +24,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "catalog/pg_collation.h"
@@ -80,18 +81,33 @@ typedef struct
 static MemoryContext tokenize_context = NULL;
 
 /*
- * pre-parsed content of HBA config file: list of HbaLine structs.
- * parsed_hba_context is the memory context where it lives.
+ * Pre-parsed content of a configuration file: a list of HbaLine or IdentLine
+ * structs, and the memory context where it lives.
+ *
+ * Backends that are fibers use the postmaster's copy, and a login can wait
+ * for a client or another server while it does.  So a reload leaves a copy
+ * alone that a connection still refers to.  Only the postmaster adds and frees
+ * copies.  The mutex protects the lists of copies and the reference counts.
  */
-static List *parsed_hba_lines = NIL;
-static MemoryContext parsed_hba_context = NULL;
+typedef struct ParsedAuthFile
+{
+	List	   *lines;
+	MemoryContext context;
+	int			refcount;		/* number of connections that use it */
+	struct ParsedAuthFile *older;	/* the copy that this one replaced */
+} ParsedAuthFile;
 
-/*
- * pre-parsed content of ident mapping file: list of IdentLine structs.
- * parsed_ident_context is the memory context where it lives.
- */
-static List *parsed_ident_lines = NIL;
-static MemoryContext parsed_ident_context = NULL;
+static ParsedAuthFile *parsed_hba = NULL;
+static ParsedAuthFile *parsed_ident = NULL;
+static pthread_mutex_t parsed_files_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The copies that a connection uses. */
+typedef struct PortAuthFiles
+{
+	ParsedAuthFile *hba;
+	ParsedAuthFile *ident;
+	MemoryContextCallback callback;
+} PortAuthFiles;
 
 /*
  * The following character array represents the names of the authentication
@@ -2345,7 +2361,7 @@ check_hba(Port *port)
 	/* Get the target role's OID.  Note we do not error out for bad role. */
 	roleid = get_role_oid(port->user_name, true);
 
-	foreach(line, parsed_hba_lines)
+	foreach(line, port->auth_files->hba->lines)
 	{
 		hba = (HbaLine *) lfirst(line);
 
@@ -2436,6 +2452,81 @@ check_hba(Port *port)
 	hba = MemoryContextAllocZero(GetMemoryChunkContext(port), sizeof(HbaLine));
 	hba->auth_method = uaImplicitReject;
 	port->hba = hba;
+}
+
+/*
+ * Make "lines" the current content of a configuration file, and free the
+ * previous contents that no connection uses any more.
+ */
+static void
+install_auth_file(ParsedAuthFile **current, List *lines, MemoryContext context)
+{
+	ParsedAuthFile *file;
+	ParsedAuthFile **link;
+
+	file = MemoryContextAlloc(TopMemoryContext, sizeof(ParsedAuthFile));
+	file->lines = lines;
+	file->context = context;
+	file->refcount = 0;
+
+	pthread_mutex_lock(&parsed_files_mutex);
+	file->older = *current;
+	*current = file;
+
+	link = &file->older;
+	while (*link != NULL)
+	{
+		ParsedAuthFile *old = *link;
+
+		if (old->refcount == 0)
+		{
+			*link = old->older;
+			MemoryContextDelete(old->context);
+			pfree(old);
+		}
+		else
+			link = &old->older;
+	}
+	pthread_mutex_unlock(&parsed_files_mutex);
+}
+
+/* Memory context callback: the connection is closed. */
+static void
+release_auth_files(void *arg)
+{
+	PortAuthFiles *files = (PortAuthFiles *) arg;
+
+	pthread_mutex_lock(&parsed_files_mutex);
+	files->hba->refcount--;
+	if (files->ident)
+		files->ident->refcount--;
+	pthread_mutex_unlock(&parsed_files_mutex);
+}
+
+/*
+ * Have a connection use the current contents of the configuration files for as
+ * long as it exists, since port->hba will point into them.
+ */
+static void
+acquire_auth_files(Port *port)
+{
+	MemoryContext context = GetMemoryChunkContext(port);
+	PortAuthFiles *files;
+
+	files = MemoryContextAlloc(context, sizeof(PortAuthFiles));
+	files->callback.func = release_auth_files;
+	files->callback.arg = files;
+
+	pthread_mutex_lock(&parsed_files_mutex);
+	files->hba = parsed_hba;
+	files->hba->refcount++;
+	files->ident = parsed_ident;
+	if (files->ident)
+		files->ident->refcount++;
+	pthread_mutex_unlock(&parsed_files_mutex);
+
+	MemoryContextRegisterResetCallback(context, &files->callback);
+	port->auth_files = files;
 }
 
 /*
@@ -2532,10 +2623,7 @@ load_hba(void)
 	}
 
 	/* Loaded new file successfully, replace the one we use */
-	if (parsed_hba_context != NULL)
-		MemoryContextDelete(parsed_hba_context);
-	parsed_hba_context = hbacxt;
-	parsed_hba_lines = new_parsed_lines;
+	install_auth_file(&parsed_hba, new_parsed_lines, hbacxt);
 
 	return true;
 }
@@ -2816,9 +2904,10 @@ check_usermap(const char *usermap_name,
 	}
 	else
 	{
+		ParsedAuthFile *ident = MyProcPort->auth_files->ident;
 		ListCell   *line_cell;
 
-		foreach(line_cell, parsed_ident_lines)
+		foreach(line_cell, ident ? ident->lines : NIL)
 		{
 			check_ident_usermap(lfirst(line_cell), usermap_name,
 								pg_user, system_user, case_insensitive,
@@ -2913,11 +3002,7 @@ load_ident(void)
 	}
 
 	/* Loaded new file successfully, replace the one we use */
-	if (parsed_ident_context != NULL)
-		MemoryContextDelete(parsed_ident_context);
-
-	parsed_ident_context = ident_context;
-	parsed_ident_lines = new_parsed_lines;
+	install_auth_file(&parsed_ident, new_parsed_lines, ident_context);
 
 	return true;
 }
@@ -2935,6 +3020,7 @@ load_ident(void)
 void
 hba_getauthmethod(Port *port)
 {
+	acquire_auth_files(port);
 	check_hba(port);
 }
 
