@@ -380,7 +380,10 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
      <para>
       <literal>zstd_dict</literal> is <literal>zstd</literal> with a
       compression dictionary trained for the column by
-      <function>pg_train_toast_dictionary</function>; until one is trained,
+      <function>pg_train_toast_dictionary</function>, or by
+      <command>ANALYZE</command> if the column has the
+      <link linkend="sql-altertable-desc-set-attribute-option"><literal>dictionary_evolution</literal></link>
+      option; until one is trained,
       and the transaction that trained it has committed, it behaves like
       <literal>zstd</literal>, and it is available only if
       <literal>zstd</literal> is.  A value compressed with a dictionary is

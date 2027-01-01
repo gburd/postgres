@@ -409,9 +409,14 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
     <term><literal>RESET ( <replaceable class="parameter">attribute_option</replaceable> [, ... ] )</literal></term>
     <listitem>
      <para>
-      This form sets or resets per-attribute options.  Currently, the only
-      defined per-attribute options are <literal>n_distinct</literal> and
-      <literal>n_distinct_inherited</literal>, which override the
+      This form sets or resets per-attribute options.  Currently, the
+      defined per-attribute options are <literal>n_distinct</literal>,
+      <literal>n_distinct_inherited</literal>, and
+      <literal>dictionary_evolution</literal>.
+     </para>
+     <para>
+      <literal>n_distinct</literal> and
+      <literal>n_distinct_inherited</literal> override the
       number-of-distinct-values estimates made by subsequent
       <link linkend="sql-analyze"><command>ANALYZE</command></link>
       operations. <literal>n_distinct</literal> affects the statistics for the
@@ -430,6 +435,39 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       time.  For more information on the use of statistics by the
       <productname>PostgreSQL</productname> query planner, refer to
       <xref linkend="planner-stats"/>.
+     </para>
+     <para>
+      <literal>dictionary_evolution</literal> is a boolean option, off by
+      default, for columns whose compression method is
+      <literal>zstd_dict</literal> or <literal>lz4_dict</literal>; it has no
+      effect on others.  If it is on, each <command>ANALYZE</command> of the
+      column, including those that autovacuum runs, trains a compression
+      dictionary of at most 64kB from the rows it has sampled.  It compresses
+      other sampled values with that dictionary, and makes it the column's
+      current one if that makes them more than 5% smaller than the previous
+      dictionary does, or than compression without a dictionary does if the
+      column has none.  Existing values stay as they are.  Rewriting the
+      table, for example with <command>VACUUM FULL</command>, recompresses
+      those that were compressed with an earlier dictionary, but not those
+      that were compressed without one; to recompress these, store them
+      again, for a <type>text</type> column for example with
+      <literal>UPDATE ... SET col = col || ''</literal>.
+     </para>
+     <para>
+      Training adds a fraction of a second of CPU time to each
+      <command>ANALYZE</command>, for each such column, and reads up to 8MB
+      of values.  Only sampled values that are stored compressed or out of
+      line and are no longer than 64kB before compression are used, and there
+      must be at least 2000 of them, or about 8MB before compression.  When
+      <command>ANALYZE VERBOSE</command> trains a dictionary, it reports the
+      outcome.  The column's statistics target does not matter, except that
+      the largest target in the table determines how many rows are sampled.
+      No dictionary is trained when <command>ANALYZE</command> runs in a
+      transaction block or as part of <command>REPACK</command>, nor while
+      the column has eight
+      dictionaries that are not retired; rewriting the table retires all but
+      the current one (see <xref linkend="catalog-pg-dictionary"/>).  The
+      option is not inherited by partitions, so set it on each partition.
      </para>
      <para>
       Changing per-attribute options acquires a

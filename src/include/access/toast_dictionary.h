@@ -12,6 +12,8 @@
 #ifndef TOAST_DICTIONARY_H
 #define TOAST_DICTIONARY_H
 
+#include "access/htup.h"
+#include "nodes/pg_list.h"
 #include "utils/relcache.h"
 #include "varatt.h"
 
@@ -40,6 +42,8 @@ extern varlena *lz4_dict_decompress_datum(const varlena *value);
 
 extern void RemoveToastDictionaries(Oid relid);
 extern void toast_dictionary_prune(Oid relid);
+extern void toast_dictionary_evolve(Relation rel, List *va_cols,
+									HeapTuple *rows, int numrows, int elevel);
 extern void toast_dictionary_restore(Oid relid, AttrNumber attnum, Oid dictid,
 									 bool current, bool retired, bytea *dict);
 
