@@ -67,6 +67,7 @@ tests += {
       't/048_replication_sessions.pl',
       't/050_login_reload.pl',
       't/051_login_timeout.pl',
+      't/052_login_ident.pl',
     ],
   },
 }

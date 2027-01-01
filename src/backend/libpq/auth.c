@@ -38,8 +38,10 @@
 #include "postmaster/postmaster.h"
 #include "replication/walsender.h"
 #include "storage/ipc.h"
+#include "storage/waiteventset.h"
 #include "tcop/backend_startup.h"
 #include "utils/memutils.h"
+#include "utils/wait_event.h"
 
 /*----------------------------------------------------------------
  * Global authentication functions
@@ -1706,13 +1708,79 @@ interpret_ident_response(const char *ident_response,
 }
 
 
+/* Close the socket if the session ends while it waits for the ident server. */
+static void
+ident_close_socket(int code, Datum arg)
+{
+	closesocket((pgsocket) DatumGetInt32(arg));
+}
+
+/*
+ *	Finish connecting to the ident server, send the query, and receive the
+ *	response.  The socket is nonblocking, because other backends can share this
+ *	thread.  Returns the length of the response, or -1 if an error was logged.
+ */
+static int
+ident_exchange(pgsocket sock_fd, const char *query,
+			   char *response, size_t response_size,
+			   const char *remote_addr_s, const char *ident_port)
+{
+	int			rc;
+	int			err;
+	struct sockaddr_storage peer;
+	socklen_t	len;
+
+	/* A wait can end early, so go on until there is a peer or an error. */
+	do
+	{
+		secure_startup_wait(sock_fd, WL_SOCKET_CONNECTED,
+							WAIT_EVENT_IDENT_SERVER);
+		len = sizeof(err);
+		if (getsockopt(sock_fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+			err = errno;
+		len = sizeof(peer);
+	} while (err == 0 &&
+			 getpeername(sock_fd, (struct sockaddr *) &peer, &len) < 0);
+	if (err != 0)
+	{
+		errno = err;
+		ereport(LOG,
+				(errcode_for_socket_access(),
+				 errmsg("could not connect to Ident server at address \"%s\", port %s: %m",
+						remote_addr_s, ident_port)));
+		return -1;
+	}
+
+	while ((rc = send(sock_fd, query, strlen(query), 0)) < 0 &&
+		   (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+		secure_startup_wait(sock_fd, WL_SOCKET_WRITEABLE,
+							WAIT_EVENT_IDENT_SERVER);
+	if (rc < 0)
+	{
+		ereport(LOG,
+				(errcode_for_socket_access(),
+				 errmsg("could not send query to Ident server at address \"%s\", port %s: %m",
+						remote_addr_s, ident_port)));
+		return -1;
+	}
+
+	while ((rc = recv(sock_fd, response, response_size, 0)) < 0 &&
+		   (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+		secure_startup_wait(sock_fd, WL_SOCKET_READABLE,
+							WAIT_EVENT_IDENT_SERVER);
+	if (rc < 0)
+		ereport(LOG,
+				(errcode_for_socket_access(),
+				 errmsg("could not receive response from Ident server at address \"%s\", port %s: %m",
+						remote_addr_s, ident_port)));
+	return rc;
+}
+
+
 /*
  *	Talk to the ident server on "remote_addr" and find out who
  *	owns the tcp connection to "local_addr"
  *	If the username is successfully retrieved, check the usermap.
- *
- *	XXX: Using WaitLatchOrSocket() and doing a CHECK_FOR_INTERRUPTS() if the
- *	latch was set would improve the responsiveness to timeouts/cancellations.
  */
 static int
 ident_inet(Port *port)
@@ -1807,9 +1875,12 @@ ident_inet(Port *port)
 		goto ident_inet_done;
 	}
 
-	rc = connect(sock_fd, ident_serv->ai_addr,
-				 ident_serv->ai_addrlen);
-	if (rc != 0)
+	if (!pg_set_noblock(sock_fd))
+		rc = -1;
+	else
+		rc = connect(sock_fd, ident_serv->ai_addr,
+					 ident_serv->ai_addrlen);
+	if (rc != 0 && errno != EINPROGRESS && errno != EINTR)
 	{
 		ereport(LOG,
 				(errcode_for_socket_access(),
@@ -1823,37 +1894,22 @@ ident_inet(Port *port)
 	snprintf(ident_query, sizeof(ident_query), "%s,%s\r\n",
 			 remote_port, local_port);
 
-	/* loop in case send is interrupted */
-	do
-	{
-		CHECK_FOR_INTERRUPTS();
+	/* We might not come back from the exchange, so free these now. */
+	pg_freeaddrinfo_all(remote_addr.addr.ss_family, ident_serv);
+	ident_serv = NULL;
+	pg_freeaddrinfo_all(local_addr.addr.ss_family, la);
+	la = NULL;
 
-		rc = send(sock_fd, ident_query, strlen(ident_query), 0);
-	} while (rc < 0 && errno == EINTR);
-
-	if (rc < 0)
+	PG_ENSURE_ERROR_CLEANUP(ident_close_socket, Int32GetDatum(sock_fd));
 	{
-		ereport(LOG,
-				(errcode_for_socket_access(),
-				 errmsg("could not send query to Ident server at address \"%s\", port %s: %m",
-						remote_addr_s, ident_port)));
-		ident_return = false;
-		goto ident_inet_done;
+		rc = ident_exchange(sock_fd, ident_query,
+							ident_response, sizeof(ident_response) - 1,
+							remote_addr_s, ident_port);
 	}
-
-	do
-	{
-		CHECK_FOR_INTERRUPTS();
-
-		rc = recv(sock_fd, ident_response, sizeof(ident_response) - 1, 0);
-	} while (rc < 0 && errno == EINTR);
+	PG_END_ENSURE_ERROR_CLEANUP(ident_close_socket, Int32GetDatum(sock_fd));
 
 	if (rc < 0)
 	{
-		ereport(LOG,
-				(errcode_for_socket_access(),
-				 errmsg("could not receive response from Ident server at address \"%s\", port %s: %m",
-						remote_addr_s, ident_port)));
 		ident_return = false;
 		goto ident_inet_done;
 	}

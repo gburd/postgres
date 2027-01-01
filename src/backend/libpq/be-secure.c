@@ -29,7 +29,6 @@
 
 #include "libpq/libpq.h"
 #include "miscadmin.h"
-#include "postmaster/pg_xtc_carrier.h"
 #include "storage/proc.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
@@ -108,21 +107,12 @@ secure_loaded_verify_locations(void)
 }
 
 /*
- * Wait for a socket while a connection is being set up.
- *
- * In a backend that is a process, a request to end the session or a timeout at
- * this point is a signal, whose handler exits.  A fiber has to look for them.
+ * Wait for a socket while a connection is being set up, and respond to a
+ * timeout or a request to end the session.
  */
 void
 secure_startup_wait(pgsocket sock, int events, uint32 wait_event_info)
 {
-	if (!xtc_pg_in_backend_fiber())
-	{
-		(void) WaitLatchOrSocket(NULL, events | WL_EXIT_ON_PM_DEATH, sock, 0,
-								 wait_event_info);
-		return;
-	}
-
 	if (WaitLatchOrSocket(MyLatch, events | WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
 						  sock, 0, wait_event_info) & WL_LATCH_SET)
 		ResetLatch(MyLatch);
