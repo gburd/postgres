@@ -611,6 +611,37 @@ $node->connect_fails(
 	"host: 'example.net', ca: 'root+server_ca.crt': connect with sslcert, client certificate sent",
 	expected_stderr => qr/unknown ca/);
 
+# Connections to hosts with different CAs must not affect each other when they
+# are made at the same time, nor may a reload disturb them.
+my $client_cert =
+  "sslcertmode=require sslcert=ssl/client.crt "
+  . $ssl_server->sslkey('client.key');
+append_to_file($node->basedir . '/select.sql', "SELECT 1;\n");
+my @wrong_ca = map {
+	IPC::Run::start(
+		[
+			'pgbench', '--no-vacuum', '--connect', '--client=1',
+			'--transactions=1', '--file' => $node->basedir . '/select.sql',
+			"$connstr host=example.net $client_cert"
+		],
+		'>' => \my $out,
+		'2>' => \my $err)
+} 1 .. 20;
+my $right_ca = IPC::Run::start(
+	[
+		'pgbench', '--no-vacuum', '--connect', '--client=8',
+		'--transactions=40', '--file' => $node->basedir . '/select.sql',
+		"$connstr host=example.com $client_cert"
+	],
+	'>' => \my $right_out,
+	'2>' => \my $right_err);
+$node->reload for 1 .. 20;
+$_->finish for @wrong_ca;
+$right_ca->finish;
+like($right_out, qr/processed: 320\/320/,
+	'connections to hosts with different CAs at the same time');
+is($right_err, '', 'and without errors');
+
 # Make sure the global CRL dir interacts properly with per-host trust.
 $ssl_server->switch_server_cert(
 	$node,

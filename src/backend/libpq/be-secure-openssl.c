@@ -17,6 +17,7 @@
 #include "postgres.h"
 
 #include <sys/stat.h>
+#include <pthread.h>
 #include <signal.h>
 #include <fcntl.h>
 #include <ctype.h>
@@ -106,10 +107,22 @@ static int	sni_clienthello_cb(SSL *ssl, int *al, void *arg);
 
 static char *X509_NAME_to_cstring(const X509_NAME *name);
 
-static SSL_CTX *SSL_context = NULL;
-static MemoryContext SSL_hosts_memcxt = NULL;
-static struct hosts
+/*
+ * A loaded configuration: the context that drives the handshakes, and the
+ * settings for each host.
+ *
+ * Backends that are fibers use the postmaster's, and a handshake waits for its
+ * client.  So a reload leaves alone a configuration that a handshake uses.
+ * Only the postmaster adds and frees them.  The mutex protects the lists and
+ * the reference counts.
+ */
+typedef struct hosts
 {
+	int			refcount;		/* number of handshakes that use it */
+	struct hosts *older;		/* next in SSL_old_hosts */
+	MemoryContext memcxt;		/* holds this struct and the HostsLines */
+	SSL_CTX    *context;
+
 	/*
 	 * List of HostsLine structures containing SSL configurations for
 	 * connections with hostnames defined in the SNI extension.
@@ -129,7 +142,22 @@ static struct hosts
 	 * Whether the configuration was loaded with ssl_sni enabled.
 	 */
 	bool		sni_enabled;
-}		   *SSL_hosts;
+} hosts;
+
+static hosts *SSL_hosts = NULL;
+static hosts *SSL_old_hosts = NULL; /* replaced, but maybe in use */
+static pthread_mutex_t SSL_hosts_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The configuration that the handshake of a connection uses. */
+typedef struct HandshakeHosts
+{
+	hosts	   *config;			/* NULL once it is released */
+	MemoryContextCallback callback;
+} HandshakeHosts;
+
+static void replace_hosts(hosts *new_hosts);
+static void release_hosts(void *arg);
+static int	open_server(Port *port, hosts *config);
 
 static bool dummy_ssl_passwd_cb_called = false;
 static bool ssl_is_server_start;
@@ -160,7 +188,7 @@ be_tls_init(bool isServerStart)
 	MemoryContextCallback *host_memcxt_cb;
 	char	   *err_msg = NULL;
 	HostsFileLoadResult res;
-	struct hosts *new_hosts;
+	hosts	   *new_hosts;
 	SSL_CTX    *context = NULL;
 	int			ssl_ver_min = -1;
 	int			ssl_ver_max = -1;
@@ -181,7 +209,8 @@ be_tls_init(bool isServerStart)
 	oldcxt = MemoryContextSwitchTo(host_memcxt);
 
 	/* Allocate a tentative replacement for SSL_hosts. */
-	new_hosts = palloc0_object(struct hosts);
+	new_hosts = palloc0_object(hosts);
+	new_hosts->memcxt = host_memcxt;
 	new_hosts->sni_enabled = ssl_sni;
 
 	/*
@@ -570,23 +599,19 @@ be_tls_init(bool isServerStart)
 	if (SSLPreferServerCiphers)
 		SSL_CTX_set_options(context, SSL_OP_CIPHER_SERVER_PREFERENCE);
 
+	SSL_CTX_set_info_callback(context, info_cb);
+	SSL_CTX_set_alpn_select_cb(context, alpn_cb, NULL);
+#ifdef HAVE_SSL_CTX_SET_CLIENT_HELLO_CB
+	SSL_CTX_set_client_hello_cb(context, sni_clienthello_cb, NULL);
+#endif
+
 	/*
-	 * Success!  Replace any existing SSL_context and host configurations.
+	 * Success!  Replace any existing configuration.
 	 */
-	if (SSL_context)
-	{
-		SSL_CTX_free(SSL_context);
-		SSL_context = NULL;
-	}
-
 	MemoryContextSwitchTo(oldcxt);
-
-	if (SSL_hosts_memcxt)
-		MemoryContextDelete(SSL_hosts_memcxt);
-
-	SSL_hosts_memcxt = host_memcxt;
-	SSL_hosts = new_hosts;
-	SSL_context = context;
+	SSL_CTX_set_app_data(context, new_hosts);
+	new_hosts->context = context;
+	replace_hosts(new_hosts);
 
 	return 0;
 
@@ -605,7 +630,7 @@ error:
 	 * issue a WARNING to indicate that the ssl_sni setting won't match the
 	 * SSL configuration in use.
 	 */
-	if (SSL_context && SSL_hosts && SSL_hosts->sni_enabled != ssl_sni)
+	if (SSL_hosts && SSL_hosts->sni_enabled != ssl_sni)
 	{
 		ereport(WARNING,
 				errcode(ERRCODE_CONFIG_FILE_ERROR),
@@ -631,19 +656,69 @@ error:
 static void
 host_context_cleanup_cb(void *arg)
 {
-	struct hosts *hosts = arg;
+	hosts	   *old = arg;
 
-	foreach_ptr(HostsLine, host, hosts->sni)
+	if (old->context)
+		SSL_CTX_free(old->context);
+
+	foreach_ptr(HostsLine, host, old->sni)
 	{
 		if (host->ssl_ctx != NULL)
 			SSL_CTX_free(host->ssl_ctx);
 	}
 
-	if (hosts->no_sni && hosts->no_sni->ssl_ctx)
-		SSL_CTX_free(hosts->no_sni->ssl_ctx);
+	if (old->no_sni && old->no_sni->ssl_ctx)
+		SSL_CTX_free(old->no_sni->ssl_ctx);
 
-	if (hosts->default_host && hosts->default_host->ssl_ctx)
-		SSL_CTX_free(hosts->default_host->ssl_ctx);
+	if (old->default_host && old->default_host->ssl_ctx)
+		SSL_CTX_free(old->default_host->ssl_ctx);
+}
+
+/*
+ * Make a configuration, or NULL, the one for new connections.  Free the
+ * previous ones that no handshake uses anymore.
+ */
+static void
+replace_hosts(hosts *new_hosts)
+{
+	hosts	  **link;
+
+	pthread_mutex_lock(&SSL_hosts_mutex);
+	if (SSL_hosts != NULL)
+	{
+		SSL_hosts->older = SSL_old_hosts;
+		SSL_old_hosts = SSL_hosts;
+	}
+	SSL_hosts = new_hosts;
+
+	link = &SSL_old_hosts;
+	while (*link != NULL)
+	{
+		hosts	   *old = *link;
+
+		if (old->refcount == 0)
+		{
+			*link = old->older;
+			MemoryContextDelete(old->memcxt);
+		}
+		else
+			link = &old->older;
+	}
+	pthread_mutex_unlock(&SSL_hosts_mutex);
+}
+
+/* Memory context callback, also called directly: the handshake is over. */
+static void
+release_hosts(void *arg)
+{
+	HandshakeHosts *handshake = (HandshakeHosts *) arg;
+
+	if (handshake->config == NULL)
+		return;
+	pthread_mutex_lock(&SSL_hosts_mutex);
+	handshake->config->refcount--;
+	pthread_mutex_unlock(&SSL_hosts_mutex);
+	handshake->config = NULL;
 }
 
 
@@ -873,21 +948,49 @@ error:
 void
 be_tls_destroy(void)
 {
-	if (SSL_context)
-		SSL_CTX_free(SSL_context);
-	SSL_context = NULL;
 	ssl_loaded_verify_locations = false;
-
-	if (SSL_hosts_memcxt)
-	{
-		MemoryContextDelete(SSL_hosts_memcxt);
-		SSL_hosts_memcxt = NULL;
-		SSL_hosts = NULL;
-	}
+	replace_hosts(NULL);
 }
 
 int
 be_tls_open_server(Port *port)
+{
+	MemoryContext context = GetMemoryChunkContext(port);
+	HandshakeHosts *handshake;
+	int			result;
+
+	Assert(!port->ssl);
+	Assert(!port->peer);
+
+	handshake = MemoryContextAllocZero(context, sizeof(HandshakeHosts));
+	pthread_mutex_lock(&SSL_hosts_mutex);
+	handshake->config = SSL_hosts;
+	if (handshake->config != NULL)
+		handshake->config->refcount++;
+	pthread_mutex_unlock(&SSL_hosts_mutex);
+
+	if (handshake->config == NULL)
+	{
+		ereport(COMMERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("could not initialize SSL connection: SSL context not set up")));
+		return -1;
+	}
+
+	/* A timeout can end the session during the handshake. */
+	handshake->callback.func = release_hosts;
+	handshake->callback.arg = handshake;
+	MemoryContextRegisterResetCallback(context, &handshake->callback);
+
+	result = open_server(port, handshake->config);
+	release_hosts(handshake);
+
+	return result;
+}
+
+/* Do the handshake.  The caller keeps the configuration from being freed. */
+static int
+open_server(Port *port, hosts *config)
 {
 	int			r;
 	int			err;
@@ -896,24 +999,7 @@ be_tls_open_server(Port *port)
 	bool		give_proto_hint;
 	struct CallbackErr err_context;
 
-	Assert(!port->ssl);
-	Assert(!port->peer);
-
-	if (!SSL_context)
-	{
-		ereport(COMMERROR,
-				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("could not initialize SSL connection: SSL context not set up")));
-		return -1;
-	}
-
-	/* set up debugging/info callback */
-	SSL_CTX_set_info_callback(SSL_context, info_cb);
-
-	/* enable ALPN */
-	SSL_CTX_set_alpn_select_cb(SSL_context, alpn_cb, port);
-
-	if (!(port->ssl = SSL_new(SSL_context)))
+	if (!(port->ssl = SSL_new(config->context)))
 	{
 		ereport(COMMERROR,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
@@ -944,10 +1030,8 @@ be_tls_open_server(Port *port)
 	 * verification callback here (if the user configured a CA) since we
 	 * cannot use the OpenSSL context update functionality.
 	 */
-#ifdef HAVE_SSL_CTX_SET_CLIENT_HELLO_CB
-	SSL_CTX_set_client_hello_cb(SSL_context, sni_clienthello_cb, NULL);
-#else
-	if (SSL_hosts->default_host->ssl_ca && SSL_hosts->default_host->ssl_ca[0])
+#ifndef HAVE_SSL_CTX_SET_CLIENT_HELLO_CB
+	if (config->default_host->ssl_ca && config->default_host->ssl_ca[0])
 	{
 		/*
 		 * Always ask for SSL client cert, but don't fail if it's not
@@ -1826,7 +1910,6 @@ alpn_cb(SSL *ssl,
 	 */
 	int			retval;
 
-	Assert(userdata != NULL);
 	Assert(out != NULL);
 	Assert(outlen != NULL);
 	Assert(in != NULL);
@@ -1906,12 +1989,10 @@ ssl_update_ssl(SSL *ssl, HostsLine *host_config)
 		STACK_OF(X509_NAME) * roots;
 
 		/*
-		 * The trust store appears to be the only setting that this function
-		 * can't override via the (SSL *) pointer directly. Instead, share it
-		 * with the active SSL_CTX (this should always be SSL_context).
+		 * Use the trust store for this connection only.  Other connections
+		 * share the SSL_CTX, and can be for another host.
 		 */
-		Assert(SSL_context == SSL_get_SSL_CTX(ssl));
-		SSL_CTX_set1_cert_store(SSL_context, ca_store);
+		SSL_set1_verify_cert_store(ssl, ca_store);
 
 		/*
 		 * SSL_set_client_CA_list() will take ownership of its argument, so we
@@ -1960,11 +2041,12 @@ sni_clienthello_cb(SSL *ssl, int *al, void *arg)
 	size_t		left,
 				len;
 	HostsLine  *install_config = NULL;
+	hosts	   *config = (hosts *) SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
 
-	if (!SSL_hosts->sni_enabled)
+	if (!config->sni_enabled)
 	{
 		/* A configuration loaded without SNI must have a default host */
-		install_config = SSL_hosts->default_host;
+		install_config = config->default_host;
 		Assert(install_config != NULL);
 		goto found;
 	}
@@ -2018,7 +2100,7 @@ sni_clienthello_cb(SSL *ssl, int *al, void *arg)
 		 * entries in the pg_hosts configuration and attempt to find a match.
 		 * Matching is done case insensitive as per RFC 952 and RFC 921.
 		 */
-		foreach_ptr(HostsLine, host, SSL_hosts->sni)
+		foreach_ptr(HostsLine, host, config->sni)
 		{
 			foreach_ptr(char, hostname, host->hostnames)
 			{
@@ -2035,8 +2117,8 @@ sni_clienthello_cb(SSL *ssl, int *al, void *arg)
 		 * If no host specific match was found, and there is a default config,
 		 * then fall back to using that.
 		 */
-		if (!install_config && SSL_hosts->default_host)
-			install_config = SSL_hosts->default_host;
+		if (!install_config && config->default_host)
+			install_config = config->default_host;
 	}
 
 	/*
@@ -2047,10 +2129,10 @@ sni_clienthello_cb(SSL *ssl, int *al, void *arg)
 	{
 		tlsext_hostname = NULL;
 
-		if (SSL_hosts->no_sni)
-			install_config = SSL_hosts->no_sni;
-		else if (SSL_hosts->default_host)
-			install_config = SSL_hosts->default_host;
+		if (config->no_sni)
+			install_config = config->no_sni;
+		else if (config->default_host)
+			install_config = config->default_host;
 		else
 		{
 			/*
