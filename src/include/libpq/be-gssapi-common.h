@@ -16,12 +16,15 @@
 
 #ifdef ENABLE_GSS
 
+#include "libpq/libpq-be.h"
 #include "libpq/pg-gssapi.h"
 
 extern void pg_GSS_error(const char *errmsg,
 						 OM_uint32 maj_stat, OM_uint32 min_stat);
 
-extern void pg_store_delegated_credential(gss_cred_id_t cred);
+extern void pg_gss_use_keytab(void);
+extern void pg_store_delegated_credential(Port *port, gss_cred_id_t cred);
+extern bool pg_copy_delegated_credential(gss_cred_id_t *copy);
 #endif							/* ENABLE_GSS */
 
 #endif							/* BE_GSSAPI_COMMON_H */

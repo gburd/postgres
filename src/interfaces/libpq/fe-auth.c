@@ -101,6 +101,23 @@ pg_GSS_continue(PGconn *conn, int payloadlen)
 	if (conn->Pfdebug)
 		pqTraceOutputMessage(conn, conn->inBuffer + conn->inStart, false);
 
+	/*
+	 * If the application should provide a credential but fails to, don't go on
+	 * with the default one, which can belong to someone else.
+	 */
+	if (pg_gss_credential_handler && conn->gcred == GSS_C_NO_CREDENTIAL)
+	{
+		void	   *app_cred = NULL;
+
+		if (!pg_gss_credential_handler(&app_cred))
+		{
+			libpq_append_conn_error(conn, "could not get GSSAPI credential from the application");
+			free(ginbuf.value);
+			return STATUS_ERROR;
+		}
+		conn->gcred = (gss_cred_id_t) app_cred;
+	}
+
 	/* Only try to acquire credentials if GSS delegation isn't disabled. */
 	if (conn->gssdelegation && conn->gssdelegation[0] == '1')
 	{

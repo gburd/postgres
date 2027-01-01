@@ -14,7 +14,15 @@
 
 #include "postgres.h"
 
+#ifdef HAVE_GSSAPI_H
+#include <gssapi_krb5.h>
+#else
+#include <gssapi/gssapi_krb5.h>
+#endif
+
+#include "libpq/auth.h"
 #include "libpq/be-gssapi-common.h"
+#include "miscadmin.h"
 
 /*
  * Fetch all errors of a specific type and append to "s" (buffer of size len).
@@ -94,54 +102,64 @@ pg_GSS_error(const char *errmsg,
 }
 
 /*
- * Store the credentials passed in into the memory cache for later usage.
- *
- * This allows credentials to be delegated to us for us to use to connect
- * to other systems with, using, e.g. postgres_fdw or dblink.
+ * Have the library accept connections with the configured keytab, if there is
+ * one.  This is a setting of the library for the whole process, like the
+ * parameter that it comes from.  Don't set KRB5_KTNAME instead, because other
+ * threads can be reading the environment.
  */
-#define GSS_MEMORY_CACHE "MEMORY:"
 void
-pg_store_delegated_credential(gss_cred_id_t cred)
+pg_gss_use_keytab(void)
 {
+	const char *keytab = pg_krb_server_keyfile;
+
+	if (keytab != NULL && keytab[0] == '\0')
+		keytab = NULL;
+	if (krb5_gss_register_acceptor_identity(keytab) != GSS_S_COMPLETE)
+		ereport(FATAL,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("could not set the Kerberos keytab")));
+}
+
+/*
+ * Keep a credential that the client has delegated to us, for connections that
+ * this session makes to other systems with, e.g., postgres_fdw or dblink.
+ *
+ * It must not become the default credential of the process, which other
+ * sessions use too.  It is released when the session ends.
+ */
+void
+pg_store_delegated_credential(Port *port, gss_cred_id_t cred)
+{
+	OM_uint32	minor;
+
+	if (port->gss->delegated_cred != GSS_C_NO_CREDENTIAL)
+		(void) gss_release_cred(&minor, &port->gss->delegated_cred);
+	port->gss->delegated_cred = cred;
+	port->gss->delegated_creds = true;
+}
+
+/*
+ * Make a copy of the credential that the client delegated to this session, or
+ * set *copy to GSS_C_NO_CREDENTIAL if there is none.  Returns false on failure.
+ */
+bool
+pg_copy_delegated_credential(gss_cred_id_t *copy)
+{
+	gss_buffer_desc token = GSS_C_EMPTY_BUFFER;
 	OM_uint32	major,
 				minor;
-	gss_OID_set mech;
-	gss_cred_usage_t usage;
-	gss_key_value_element_desc cc;
-	gss_key_value_set_desc ccset;
 
-	cc.key = "ccache";
-	cc.value = GSS_MEMORY_CACHE;
-	ccset.count = 1;
-	ccset.elements = &cc;
+	*copy = GSS_C_NO_CREDENTIAL;
+	if (MyProcPort == NULL || MyProcPort->gss == NULL ||
+		MyProcPort->gss->delegated_cred == GSS_C_NO_CREDENTIAL)
+		return true;
 
-	/* Make the delegated credential only available to current process */
-	major = gss_store_cred_into(&minor,
-								cred,
-								GSS_C_INITIATE, /* credential only used for
-												 * starting libpq connection */
-								GSS_C_NULL_OID, /* store all */
-								true,	/* overwrite */
-								true,	/* make default */
-								&ccset,
-								&mech,
-								&usage);
-
-	if (major != GSS_S_COMPLETE)
+	major = gss_export_cred(&minor, MyProcPort->gss->delegated_cred, &token);
+	if (major == GSS_S_COMPLETE)
 	{
-		pg_GSS_error("gss_store_cred", major, minor);
+		major = gss_import_cred(&minor, &token, copy);
+		explicit_bzero(token.value, token.length);
+		(void) gss_release_buffer(&minor, &token);
 	}
-
-	/* Credential stored, so we can release our credential handle. */
-	major = gss_release_cred(&minor, &cred);
-	if (major != GSS_S_COMPLETE)
-	{
-		pg_GSS_error("gss_release_cred", major, minor);
-	}
-
-	/*
-	 * Set KRB5CCNAME for this backend, so that later calls to
-	 * gss_acquire_cred will find the delegated credentials we stored.
-	 */
-	setenv("KRB5CCNAME", GSS_MEMORY_CACHE, 1);
+	return major == GSS_S_COMPLETE;
 }

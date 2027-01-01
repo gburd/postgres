@@ -212,3 +212,4 @@ PQfullProtocolVersion     209
 appendPQExpBufferVA       210
 PQgetThreadLock           211
 PQregisterSocketPoll      212
+PQregisterGSSCredential   213

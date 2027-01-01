@@ -495,6 +495,15 @@ typedef int (*PQsocketPollFn) (int sock, int forRead, int forWrite,
 
 extern PQsocketPollFn PQregisterSocketPoll(PQsocketPollFn newhandler);
 
+/*
+ * Used to set a function that provides the GSSAPI credential for a connection.
+ * It stores a gss_cred_id_t, which libpq will release, or NULL for the default
+ * credential.  It returns 1 on success and 0 on failure.
+ */
+typedef int (*PQgssCredentialFn) (void **credential);
+
+extern PQgssCredentialFn PQregisterGSSCredential(PQgssCredentialFn newhandler);
+
 /* === in fe-trace.c === */
 extern void PQtrace(PGconn *conn, FILE *debug_port);
 extern void PQuntrace(PGconn *conn);

@@ -72,6 +72,7 @@ typedef struct
 	bool		auth;			/* GSSAPI Authentication used */
 	bool		enc;			/* GSSAPI encryption in use */
 	bool		delegated_creds;	/* GSSAPI Delegated credentials */
+	gss_cred_id_t delegated_cred;	/* the credential itself */
 #endif
 } pg_gssinfo;
 #endif

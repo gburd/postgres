@@ -56,6 +56,7 @@ my $krb = PostgreSQL::Test::Kerberos->new($host, $hostaddr, $realm);
 
 my $test1_password = 'secret1';
 $krb->create_principal('test1', $test1_password);
+$krb->create_principal('test3', 'secret3');
 
 note "setting up PostgreSQL instance";
 
@@ -76,6 +77,7 @@ my $port = $node->port();
 $node->safe_psql('postgres', 'CREATE USER test1;');
 $node->safe_psql('postgres',
 	"CREATE USER test2 WITH ENCRYPTED PASSWORD 'abc123';");
+$node->safe_psql('postgres', 'CREATE USER test3;');
 $node->safe_psql('postgres', 'CREATE EXTENSION postgres_fdw;');
 $node->safe_psql('postgres', 'CREATE EXTENSION dblink;');
 $node->safe_psql('postgres',
@@ -627,6 +629,39 @@ test_query(
 	$node, 'test1', "TABLE tf1;", qr/^1$/s,
 	'gssencmode=require gssdelegation=1',
 	'postgres_fdw works encrypted');
+
+# Two sessions, each with a credential delegated by another user.  Each must use
+# its own for its connections, and must not be able to use the other's.
+my %session;
+foreach my $user ('test1', 'test3')
+{
+	local $ENV{KRB5CCNAME} =
+	  "${PostgreSQL::Test::Utils::tmp_check}/krb5cc_$user";
+	$krb->create_ticket($user, $user eq 'test1' ? $test1_password : 'secret3',
+		forwardable => 1);
+	$session{$user} = $node->background_psql(
+		'postgres',
+		on_error_stop => 0,
+		connstr => $node->connstr('postgres')
+		  . " user=$user host=$host hostaddr=$hostaddr gssencmode=prefer gssdelegation=1"
+	);
+}
+foreach my $user ('test1', 'test3')
+{
+	foreach my $remote_user ('test1', 'test3')
+	{
+		foreach my $gssencmode ('disable', 'require')
+		{
+			my $result = $session{$user}->query(
+				"SELECT * FROM dblink('user=$remote_user dbname=$dbname host=$host hostaddr=$hostaddr port=$port gssencmode=$gssencmode', 'SELECT session_user::text') AS t (u text);"
+			);
+			is($result, $user eq $remote_user ? $user : '',
+				"dblink by $user as $remote_user, gssencmode=$gssencmode");
+			$session{$user}->{stderr} = '';
+		}
+	}
+}
+$_->quit foreach values %session;
 
 # Reset pg_hba.conf, and cause a usermap failure with an authentication
 # that has passed.

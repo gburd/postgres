@@ -515,6 +515,8 @@ static bool pqParseProtocolVersion(const char *value, ProtocolVersion *result, P
 /* global variable because fe-auth.c needs to access it */
 pgthreadlock_t pg_g_threadlock = default_threadlock;
 
+PQgssCredentialFn pg_gss_credential_handler = NULL;
+
 
 /*
  *		pqDropConnection
@@ -8365,4 +8367,18 @@ PQgetThreadLock(void)
 {
 	Assert(pg_g_threadlock);
 	return pg_g_threadlock;
+}
+
+/*
+ * Set the function that provides GSSAPI credentials, or NULL to use the default
+ * ones.  Returns the previous one.  As with PQregisterSocketPoll(), this
+ * affects all connections in the process.
+ */
+PQgssCredentialFn
+PQregisterGSSCredential(PQgssCredentialFn newhandler)
+{
+	PQgssCredentialFn prev = pg_gss_credential_handler;
+
+	pg_gss_credential_handler = newhandler;
+	return prev;
 }

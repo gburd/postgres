@@ -40,6 +40,7 @@
 
 
 extern bool libpqsrv_is_valid_proxy_option(const char *keyword);
+extern int	libpqsrv_get_gss_credential(void **credential);
 
 static inline void libpqsrv_connect_prepare(void);
 static inline void libpqsrv_connect_complete(PGconn *conn, uint32 wait_event_info);
@@ -223,8 +224,9 @@ libpqsrv_disconnect(PGconn *conn)
 static inline void
 libpqsrv_connect_prepare(void)
 {
-	/* Every caller sets the same function, so doing it again is harmless. */
+	/* Every caller sets the same functions, so doing it again is harmless. */
 	PQregisterSocketPoll(xtc_pg_socket_poll);
+	PQregisterGSSCredential(libpqsrv_get_gss_credential);
 
 	/*
 	 * We must obey fd.c's limit on non-virtual file descriptors.  Assume that

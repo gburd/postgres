@@ -467,6 +467,9 @@ socket_close(int code, Datum arg)
 
 			if (MyProcPort->gss->cred != GSS_C_NO_CREDENTIAL)
 				gss_release_cred(&min_s, &MyProcPort->gss->cred);
+
+			if (MyProcPort->gss->delegated_cred != GSS_C_NO_CREDENTIAL)
+				gss_release_cred(&min_s, &MyProcPort->gss->delegated_cred);
 		}
 #endif							/* ENABLE_GSS */
 

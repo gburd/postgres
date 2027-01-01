@@ -11,12 +11,15 @@
 
 #include "postgres.h"
 
+#include "libpq/be-gssapi-common.h"
+
 /*
- * XXX: This is duplicated from libpq-be-fe-helpers.h, because including that
+ * XXX: These are duplicated from libpq-be-fe-helpers.h, because including that
  * header in backend source files is prohibited. Be sure to update its copy if
- * this signature changes.
+ * a signature changes.
  */
 extern bool libpqsrv_is_valid_proxy_option(const char *keyword);
+extern int	libpqsrv_get_gss_credential(void **credential);
 
 /*
  * Is the named libpq connection option known to be safe for an otherwise-
@@ -195,4 +198,19 @@ libpqsrv_is_valid_proxy_option(const char *keyword)
 
 	/* Unknown or disallowed option. */
 	return false;
+}
+
+/*
+ * Give libpq the credential for a connection of this session, which is the one
+ * that our client delegated to us, if any; see PQregisterGSSCredential().
+ */
+int
+libpqsrv_get_gss_credential(void **credential)
+{
+#ifdef ENABLE_GSS
+	return pg_copy_delegated_credential((gss_cred_id_t *) credential);
+#else
+	*credential = NULL;
+	return 1;
+#endif
 }

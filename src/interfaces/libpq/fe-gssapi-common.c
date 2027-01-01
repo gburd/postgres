@@ -65,6 +65,16 @@ pg_GSS_get_cred_cache(void)
 				minor;
 	gss_cred_id_t cred = GSS_C_NO_CREDENTIAL;
 
+	if (pg_gss_credential_handler)
+	{
+		void	   *app_cred = NULL;
+
+		if (!pg_gss_credential_handler(&app_cred))
+			return GSS_C_NO_CREDENTIAL;
+		if (app_cred)
+			return (gss_cred_id_t) app_cred;
+	}
+
 	major = gss_acquire_cred(&minor, GSS_C_NO_NAME, 0, GSS_C_NO_OID_SET,
 							 GSS_C_INITIATE, &cred, NULL, NULL);
 	if (major != GSS_S_COMPLETE)

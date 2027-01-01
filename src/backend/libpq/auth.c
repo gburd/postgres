@@ -959,21 +959,7 @@ pg_GSS_recvauth(Port *port)
 	gss_buffer_desc gbuf;
 	gss_cred_id_t delegated_creds;
 
-	/*
-	 * Use the configured keytab, if there is one.  As we now require MIT
-	 * Kerberos, we might consider using the credential store extensions in
-	 * the future instead of the environment variable.
-	 */
-	if (pg_krb_server_keyfile != NULL && pg_krb_server_keyfile[0] != '\0')
-	{
-		if (setenv("KRB5_KTNAME", pg_krb_server_keyfile, 1) != 0)
-		{
-			/* The only likely failure cause is OOM, so use that errcode */
-			ereport(FATAL,
-					(errcode(ERRCODE_OUT_OF_MEMORY),
-					 errmsg("could not set environment: %m")));
-		}
-	}
+	pg_gss_use_keytab();
 
 	/*
 	 * We accept any service principal that's present in our keytab. This
@@ -1055,8 +1041,7 @@ pg_GSS_recvauth(Port *port)
 
 		if (delegated_creds != GSS_C_NO_CREDENTIAL && gflags & GSS_C_DELEG_FLAG)
 		{
-			pg_store_delegated_credential(delegated_creds);
-			port->gss->delegated_creds = true;
+			pg_store_delegated_credential(port, delegated_creds);
 		}
 
 		if (port->gss->outbuf.length != 0)

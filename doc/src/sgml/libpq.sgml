@@ -10698,6 +10698,17 @@ int PQisthreadsafe();
   </para>
 
   <para>
+   An application that makes connections for several users can choose the
+   GSSAPI credential for each with
+   <function>PQregisterGSSCredential</function>.  Its argument is a function
+   that stores a <type>gss_cred_id_t</type> at the address it is passed, or
+   <symbol>NULL</symbol> to use the default credential, and returns 1, or 0 on
+   failure.  <application>libpq</application> calls it in the thread that makes
+   the connection, and releases the credential.  This also applies to all
+   connections.
+  </para>
+
+  <para>
    Similarly, if you are using <productname>Curl</productname> inside your application,
    <emphasis>and</emphasis> you do not already
    <ulink url="https://curl.se/libcurl/c/curl_global_init.html">initialize
