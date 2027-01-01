@@ -2391,7 +2391,8 @@ handle_pm_shutdown_request_signal(SIGNAL_ARGS)
  * Process-directed signals can be delivered to any unmasked carrier thread in
  * a threaded runtime.  The pending postmaster flags are process-global, but
  * waking a carrier-local MyLatch would leave the postmaster asleep, so route
- * wakeups through the latch recorded by ServerLoop() once available.
+ * wakeups through the latch that PostmasterMain() records before it starts
+ * any thread.
  */
 static void
 set_postmaster_signal_latch(void)
