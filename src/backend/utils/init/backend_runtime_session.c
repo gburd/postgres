@@ -1523,14 +1523,13 @@ PgSessionInitializeExtensionModuleState(PgSessionExtensionModuleState *extension
 	extension_modules->plperl_interp_hash = NULL;
 	extension_modules->plperl_proc_hash = NULL;
 	extension_modules->plperl_active_interp = NULL;
-	extension_modules->plperl_held_interp = NULL;
 	extension_modules->plperl_use_strict = false;
 	extension_modules->plperl_on_init = NULL;
 	extension_modules->plperl_on_plperl_init = NULL;
 	extension_modules->plperl_on_plperlu_init = NULL;
 	extension_modules->plperl_ending = false;
 	extension_modules->plperl_current_call_data = NULL;
-	extension_modules->plperl_reset_registered = false;
+	extension_modules->plperl_session_state = NULL;
 	extension_modules->pltcl_memory_context = NULL;
 	extension_modules->pltcl_start_proc = NULL;
 	extension_modules->pltclu_start_proc = NULL;
@@ -3199,12 +3198,6 @@ PgCurrentPLperlActiveInterpRef(void)
 	return &PgCurrentSessionExtensionModuleState()->plperl_active_interp;
 }
 
-void **
-PgCurrentPLperlHeldInterpRef(void)
-{
-	return &PgCurrentSessionExtensionModuleState()->plperl_held_interp;
-}
-
 bool *
 PgCurrentPLperlUseStrictRef(void)
 {
@@ -3253,10 +3246,10 @@ PgCurrentPLperlCurrentCallDataRef(void)
 	return &PgCurrentSessionExtensionModuleState()->plperl_current_call_data;
 }
 
-bool *
-PgCurrentPLperlResetRegisteredRef(void)
+void **
+PgCurrentPLperlSessionStateRef(void)
 {
-	return &PgCurrentSessionExtensionModuleState()->plperl_reset_registered;
+	return &PgCurrentSessionExtensionModuleState()->plperl_session_state;
 }
 
 MemoryContext *

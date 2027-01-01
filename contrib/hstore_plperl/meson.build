@@ -47,9 +47,5 @@ tests += {
       'hstore_plperlu',
       'create_transform',
     ],
-    'regress_args': ['--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf')],
-    # Process-only modules need the fallback config, which a
-    # running server does not have.
-    'runningcheck': false,
   },
 }

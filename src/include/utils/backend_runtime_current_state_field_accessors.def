@@ -152,8 +152,6 @@
 	(&PgCurrentSessionExtensionModuleState()->plperl_proc_hash)
 #define PgCurrentPLperlActiveInterpRef() \
 	(&PgCurrentSessionExtensionModuleState()->plperl_active_interp)
-#define PgCurrentPLperlHeldInterpRef() \
-	(&PgCurrentSessionExtensionModuleState()->plperl_held_interp)
 #define PgCurrentPLperlUseStrictRef() \
 	(&PgCurrentSessionExtensionModuleState()->plperl_use_strict)
 #define PgCurrentPLperlOnInitRef() \
@@ -170,8 +168,8 @@
 	(&PgCurrentSessionExtensionModuleState()->plperl_ending)
 #define PgCurrentPLperlCurrentCallDataRef() \
 	(&PgCurrentSessionExtensionModuleState()->plperl_current_call_data)
-#define PgCurrentPLperlResetRegisteredRef() \
-	(&PgCurrentSessionExtensionModuleState()->plperl_reset_registered)
+#define PgCurrentPLperlSessionStateRef() \
+	(&PgCurrentSessionExtensionModuleState()->plperl_session_state)
 #define PgCurrentPLTclMemoryContextRef() \
 	(&PgCurrentSessionExtensionModuleState()->pltcl_memory_context)
 #define PgCurrentPLTclStartProcRef() \

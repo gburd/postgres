@@ -12,9 +12,6 @@ EXTENSION = jsonb_plperlu jsonb_plperl
 DATA = jsonb_plperlu--1.0.sql jsonb_plperl--1.0.sql
 
 REGRESS = jsonb_plperl jsonb_plperlu
-# The tested module is not marked thread-safe, so run its sessions in
-# process-fallback backends.
-REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
 
 SHLIB_LINK += $(filter -lm, $(LIBS))
 

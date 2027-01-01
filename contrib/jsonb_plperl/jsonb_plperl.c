@@ -10,7 +10,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "jsonb_plperl",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PLPERL_MODULE_BACKEND_MODEL
 );
 
 static SV  *Jsonb_to_SV(JsonbContainer *jsonb);

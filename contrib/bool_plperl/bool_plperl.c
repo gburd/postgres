@@ -6,7 +6,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "bool_plperl",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PLPERL_MODULE_BACKEND_MODEL
 );
 
 PG_FUNCTION_INFO_V1(bool_to_plperl);

@@ -8,7 +8,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "hstore_plperl",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PLPERL_MODULE_BACKEND_MODEL
 );
 
 /* Linkage to functions in hstore module */

@@ -735,9 +735,15 @@ void
 pg_thread_locale_set_messages(const char *name)
 {
 #if defined(HAVE_USELOCALE) && defined(LC_MESSAGES)
-	if (PgCurrentLocaleState()->thread_locale == NULL)
+	PgSessionLocaleState *state = PgCurrentLocaleState();
+	bool		installed;
+
+	if (state->thread_locale == NULL)
 		return;
-	if (pg_thread_locale_apply(LC_MESSAGES_MASK, name))
+
+	/* libperl has a locale of its own in place while it runs.  Leave that. */
+	installed = (uselocale((locale_t) 0) == (locale_t) state->thread_locale);
+	if (pg_thread_locale_apply(LC_MESSAGES_MASK, name) && installed)
 		pg_thread_locale_install();
 #endif
 }

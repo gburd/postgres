@@ -11,11 +11,15 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <locale.h>
+#include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 
 /* postgreSQL stuff */
 #include "access/htup_details.h"
 #include "access/xact.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -25,6 +29,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "parser/parse_type.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "storage/ipc.h"
 #include "tcop/tcopprot.h"
 #include "utils/backend_runtime.h"
@@ -34,6 +39,7 @@
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
@@ -54,18 +60,10 @@ EXTERN_C void boot_DynaLoader(pTHX_ CV *cv);
 EXTERN_C void boot_PostgreSQL__InServer__Util(pTHX_ CV *cv);
 EXTERN_C void boot_PostgreSQL__InServer__SPI(pTHX_ CV *cv);
 
-/*
- * Backend model: process.  plperl is not safe on a fiber that can move between
- * OS threads.  Perl keeps the current interpreter (my_perl) in OS-thread-local
- * storage.  activate_interpreter() sets it only on entry, and the SPI
- * functions cache it (dTHX) before calling into the server, which can wait.
- * After a wait, another session on the same thread may have changed my_perl,
- * or the fiber may resume on a thread whose my_perl belongs to another session.
- */
 PG_MODULE_MAGIC_EXT(
 					.name = "plperl",
 					.version = PG_VERSION,
-					PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS
+					PLPERL_MODULE_BACKEND_MODEL
 );
 
 /**********************************************************************
@@ -77,28 +75,48 @@ PG_MODULE_MAGIC_EXT(
  *
  * The plperl_interp_desc structs are kept in a Postgres hash table indexed
  * by userid OID, with OID 0 used for the single untrusted interpreter.
- * Once created, an interpreter is kept for the life of the process.
+ * Once created, an interpreter is kept for the life of the session.  If the
+ * Perl build doesn't support multiple interpreters, we fail if we need more
+ * than one.
  *
- * We start out by creating a "held" interpreter, which we initialize
- * only as far as we can do without deciding if it will be trusted or
- * untrusted.  Later, when we first need to run a plperl or plperlu
- * function, we complete the initialization appropriately and move the
- * PerlInterpreter pointer into the plperl_interp_hash hashtable.  If after
- * that we need more interpreters, we create them as needed if we can, or
- * fail if the Perl build doesn't support multiple interpreters.
- *
- * The reason for all the dancing about with a held interpreter is to make
- * it possible for people to preload a lot of Perl code at postmaster startup
- * (using plperl.on_init) and then use that code in backends.  Of course this
- * will only work for the first interpreter created in any backend, but it's
- * still useful with that restriction.
+ * Backends that are fibers share a thread, and Perl keeps two things per
+ * thread: which interpreter is the current one, and the locale, of which each
+ * interpreter has its own.  So we put those in place when we enter Perl, and
+ * again after a wait, and restore the session's own locale when we leave.
  **********************************************************************/
 typedef struct plperl_interp_desc
 {
 	Oid			user_id;		/* Hash key (must be first!) */
 	PerlInterpreter *interp;	/* The interpreter */
 	HTAB	   *query_hash;		/* plperl_query_entry structs */
+	bool		locked_down;	/* redirect "require" in new code? */
+	char	   *embedding[3 + 2];	/* arguments, which Perl keeps using */
+#ifdef USE_POSIX_2008_LOCALE
+	locale_t	locale;			/* its locale, while not in place */
+#endif
 } plperl_interp_desc;
+
+/* Other state of a session */
+typedef struct plperl_session_data
+{
+	bool		is_thread;		/* is the backend a fiber? */
+
+	/*
+	 * An error that plperl_check_interrupts() found, such as a cancel, until
+	 * plperl_report_interrupt() reports it.
+	 */
+	ErrorData  *interrupt;
+} plperl_session_data;
+
+/*
+ * A thread that runs Perl, with the address of PL_sig_pending of the
+ * interpreter that ran there last.  See plperl_check_interrupts().
+ */
+typedef struct plperl_thread
+{
+	pthread_mutex_t lock;
+	int		   *sig_pending;
+} plperl_thread;
 
 
 /**********************************************************************
@@ -239,9 +257,8 @@ typedef struct plperl_array_info
 #define plperl_active_interp \
 	(*(plperl_interp_desc **) PgCurrentPLperlActiveInterpRef())
 
-/* If we have an unassigned "held" interpreter, it's stored here */
-#define plperl_held_interp \
-	(*(PerlInterpreter **) PgCurrentPLperlHeldInterpRef())
+#define plperl_session \
+	(*(plperl_session_data **) PgCurrentPLperlSessionStateRef())
 
 /* GUC variables */
 #define plperl_use_strict (*PgCurrentPLperlUseStrictRef())
@@ -250,31 +267,50 @@ typedef struct plperl_array_info
 #define plperl_on_plperlu_init (*PgCurrentPLperlOnPLperluInitRef())
 
 #define plperl_ending (*PgCurrentPLperlEndingRef())
-static OP  *(*pp_require_orig) (pTHX) = NULL;
-static char plperl_opmask[MAXO];
 
 /* this is saved and restored by plperl_call_handler */
 #define current_call_data \
 	(*(plperl_call_data **) PgCurrentPLperlCurrentCallDataRef())
-#define plperl_reset_registered (*PgCurrentPLperlResetRegisteredRef())
+
+/* The rest belongs to the process. */
+static char plperl_opmask[MAXO];
+
+/*
+ * pg_locale_lock() protects the next three.  It also has to be held while an
+ * interpreter is created, because Perl looks at the global locale and at the
+ * environment then.
+ */
+static Perl_check_t ck_require_orig = NULL;
+static Perl_check_t ck_dofile_orig = NULL;
+static PerlInterpreter *plperl_parent_interp = NULL;
+
+#define PLPERL_MAX_THREADS 1024
+static plperl_thread plperl_threads[PLPERL_MAX_THREADS];
+static pg_atomic_uint32 plperl_num_threads;
+static PG_THREAD_LOCAL plperl_thread *plperl_this_thread = NULL;
 
 /**********************************************************************
  * Forward declarations
  **********************************************************************/
 
-static PerlInterpreter *plperl_init_interp(void);
-static void plperl_destroy_interp(PerlInterpreter **interp);
+static void plperl_ensure_session(void);
+static void plperl_join_thread(void);
+static void plperl_sys_init(void);
+static void plperl_init_interp(plperl_interp_desc *interp_desc);
+static void plperl_run_end_blocks(void);
+static void plperl_free_interp(plperl_interp_desc *interp_desc);
 static void plperl_fini(int code, Datum arg);
-static void plperl_destroy_session_state(void);
-static void plperl_session_reset_callback(void *arg);
-static void set_interp_require(bool trusted);
+
+static void plperl_tick(void);
+static void plperl_check_interrupts(pTHX);
+static bool plperl_park_hook(void);
+static void plperl_resume_hook(void);
 
 static Datum plperl_func_handler(plperl_proc_desc *prodesc, PG_FUNCTION_ARGS);
 static Datum plperl_trigger_handler(plperl_proc_desc *prodesc, PG_FUNCTION_ARGS);
 static void plperl_event_trigger_handler(plperl_proc_desc *prodesc, PG_FUNCTION_ARGS);
 
 static void free_plperl_function(plperl_proc_desc *prodesc);
-static void free_plperl_query_desc(plperl_query_desc *qdesc);
 
 static plperl_proc_desc *compile_plperl_function(Oid fn_oid,
 												 bool is_trigger,
@@ -317,6 +353,7 @@ static void plperl_exec_callback(void *arg);
 static void plperl_inline_callback(void *arg);
 static char *strip_trailing_ws(const char *msg);
 static OP  *pp_require_safe(pTHX);
+static OP  *plperl_ck_require(pTHX_ OP *o);
 static void activate_interpreter(plperl_interp_desc *interp_desc);
 
 #if defined(WIN32) && PERL_VERSION_LT(5, 28, 0)
@@ -353,14 +390,13 @@ _PG_init(void)
 	 *
 	 * If initialization fails, we'll return here on the next usage and the
 	 * user will get a rather cryptic: ERROR: attempt to redefine parameter
-	 * "plperl.use_strict".  We minimize the risk of that by not treating
-	 * plperl_init_interp() as part of required initialization.
+	 * "plperl.use_strict".
 	 *
 	 * The guard is session-owned rather than process-static so a threaded
 	 * session can re-run _PG_init() for an already loaded module and bind its
 	 * custom GUC variables to that session's runtime object.
 	 */
-	HASHCTL		hash_ctl;
+	static bool process_inited = false;
 
 	if (plperl_inited)
 		return;
@@ -381,12 +417,6 @@ _PG_init(void)
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 
-	/*
-	 * plperl.on_init is marked PGC_SIGHUP to support the idea that it might
-	 * be executed in the postmaster (if plperl is loaded into the postmaster
-	 * via shared_preload_libraries).  This isn't really right either way,
-	 * though.
-	 */
 	DefineCustomStringVariable("plperl.on_init",
 							   gettext_noop("Perl initialization code to execute when a Perl interpreter is initialized."),
 							   NULL,
@@ -427,9 +457,51 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("plperl");
 
-	/*
-	 * Create hash tables.
-	 */
+	/* If preloaded, this is the only call, so name each session's variables. */
+	if (process_shared_preload_libraries_in_progress)
+	{
+		RegisterCustomGUCSessionAccessor("plperl.use_strict",
+										 PgCurrentPLperlUseStrictRef);
+		RegisterCustomGUCSessionAccessorString("plperl.on_init",
+											   PgCurrentPLperlOnInitRef);
+		RegisterCustomGUCSessionAccessorString("plperl.on_plperl_init",
+											   PgCurrentPLperlOnPLperlInitRef);
+		RegisterCustomGUCSessionAccessorString("plperl.on_plperlu_init",
+											   PgCurrentPLperlOnPLperluInitRef);
+	}
+
+	if (!process_inited)
+	{
+		/* Save the default opmask. */
+		PLPERL_SET_OPMASK(plperl_opmask);
+
+		pg_atomic_init_u32(&plperl_num_threads, 0);
+		xtc_pg_register_tick_callback(plperl_tick);
+		process_inited = true;
+	}
+
+	plperl_inited = true;
+}
+
+/*
+ * Set up what a session needs before it can use Perl.  Each entry point that
+ * the server calls has to do this first.
+ */
+static void
+plperl_ensure_session(void)
+{
+	HASHCTL		hash_ctl;
+	plperl_session_data *session;
+
+	if (plperl_session != NULL)
+		return;
+
+	session = MemoryContextAllocZero(TopMemoryContext,
+									 sizeof(plperl_session_data));
+	session->is_thread = PgRuntimeIsThreadBacked(CurrentPgRuntime);
+	if (session->is_thread)
+		plperl_join_thread();
+
 	hash_ctl.keysize = sizeof(Oid);
 	hash_ctl.entrysize = sizeof(plperl_interp_desc);
 	plperl_interp_hash = hash_create("PL/Perl interpreters",
@@ -444,56 +516,262 @@ _PG_init(void)
 								   &hash_ctl,
 								   HASH_ELEM | HASH_BLOBS);
 
-	/*
-	 * Save the default opmask.
-	 */
-	PLPERL_SET_OPMASK(plperl_opmask);
-
 	/* Once the hash tables are made, we can arrange for cleanup */
 	on_proc_exit(plperl_fini, 0);
 
-	if (!plperl_reset_registered)
-	{
-		PgSessionRegisterResetCallback(plperl_session_reset_callback, NULL);
-		plperl_reset_registered = true;
-	}
-
-	/*
-	 * We can now consider initialization complete.  If plperl_init_interp
-	 * fails, we'll leave plperl_held_interp NULL; but we can recover from
-	 * that later (if MULTIPLICITY is set, which it is on most builds).
-	 */
-	plperl_inited = true;
-
-	/*
-	 * Create the first Perl interpreter, but only partially initialize it.
-	 */
-	plperl_held_interp = plperl_init_interp();
+	plperl_session = session;
 }
 
+/*
+ * Prepare the calling thread, and first of all the process, to run Perl in
+ * backends that are fibers.
+ */
+static void
+plperl_join_thread(void)
+{
+	uint32		n;
+	bool		locked;
+
+	if (plperl_this_thread != NULL)
+		return;
+
+	/* Nothing in here waits for another fiber. */
+	locked = pg_locale_lock();
+
+	/*
+	 * Perl lets only the first interpreter of a process change the process's
+	 * environment and signal handlers.  Make that one that no session uses.
+	 * It is never freed.
+	 */
+	if (plperl_parent_interp == NULL)
+	{
+		plperl_sys_init();
+#ifdef USE_POSIX_2008_LOCALE
+		uselocale(LC_GLOBAL_LOCALE);
+#endif
+		plperl_parent_interp = perl_alloc();
+		if (plperl_parent_interp != NULL)
+		{
+			PERL_SET_CONTEXT(plperl_parent_interp);
+			perl_construct(plperl_parent_interp);
+		}
+		pg_thread_locale_install();
+	}
+
+	n = pg_atomic_read_u32(&plperl_num_threads);
+	if (plperl_parent_interp != NULL && n < PLPERL_MAX_THREADS)
+	{
+		pthread_mutex_init(&plperl_threads[n].lock, NULL);
+		plperl_this_thread = &plperl_threads[n];
+		pg_write_barrier();
+		pg_atomic_write_u32(&plperl_num_threads, n + 1);
+	}
+	pg_locale_unlock(locked);
+
+	if (plperl_this_thread == NULL)
+		elog(ERROR, "could not set up a thread for Perl");
+
+	PgRuntimeRegisterWaitHooks(plperl_park_hook, plperl_resume_hook);
+}
+
+/*
+ * Set up what Perl has once per process.  The caller must hold
+ * pg_locale_lock().
+ */
+static void
+plperl_sys_init(void)
+{
+	static bool done = false;
+
+	if (done)
+		return;
+	done = true;
+
+	/*
+	 * The perl API docs state that PERL_SYS_INIT3 should be called before
+	 * allocating interpreters. Unfortunately, on some platforms this fails in
+	 * the Perl_do_taint() routine, which is called when the platform is using
+	 * the system's malloc() instead of perl's own. Other platforms, notably
+	 * Windows, fail if PERL_SYS_INIT3 is not called. So we call it if it's
+	 * available, unless perl is using the system malloc(), which is true when
+	 * MYMALLOC is set.
+	 */
+#if defined(PERL_SYS_INIT3) && !defined(MYMALLOC)
+	{
+		int			argc = 0;
+		char	   *dummy[1] = {NULL};
+		char	  **argv = dummy;
+		char	  **env = dummy;
+		struct sigaction sigfpe;
+
+		/*
+		 * For unclear reasons, PERL_SYS_INIT3 sets the SIGFPE handler to
+		 * SIG_IGN.  Aside from being extremely unfriendly behavior for a
+		 * library, this is dumb on the grounds that the results of a SIGFPE
+		 * in this state are undefined according to POSIX, and in fact you get
+		 * a forced process kill at least on Linux.  Hence, restore the SIGFPE
+		 * handler.  (See Perl bug 114574 for more information.)
+		 */
+		sigaction(SIGFPE, NULL, &sigfpe);
+		PERL_SYS_INIT3(&argc, &argv, &env);
+		sigaction(SIGFPE, &sigfpe, NULL);
+	}
+#endif
+
+	ck_require_orig = PL_check[OP_REQUIRE];
+	ck_dofile_orig = PL_check[OP_DOFILE];
+	PL_check[OP_REQUIRE] = plperl_ck_require;
+	PL_check[OP_DOFILE] = plperl_ck_require;
+}
+
+/*
+ * Perl code can run for long without calling the server, and then it has to
+ * let other backends use the thread, and to notice a cancel or a timeout.
+ *
+ * Perl looks at PL_sig_pending at many places where it is safe to run other
+ * code, among them every iteration of a loop, and calls PL_signalhook if it is
+ * set.  plperl_tick(), which another thread calls every 10 ms, sets it for the
+ * interpreters in use, and the hook is plperl_check_interrupts().  This works
+ * only in a backend that is a fiber.
+ */
+static void
+plperl_tick(void)
+{
+	uint32		n = pg_atomic_read_u32(&plperl_num_threads);
+
+	pg_read_barrier();
+	for (uint32 i = 0; i < n; i++)
+	{
+		plperl_thread *thread = &plperl_threads[i];
+
+		pthread_mutex_lock(&thread->lock);
+		if (thread->sig_pending != NULL)
+			*(volatile int *) thread->sig_pending = 1;
+		pthread_mutex_unlock(&thread->lock);
+	}
+}
 
 static void
-set_interp_require(bool trusted)
+plperl_set_tick_target(int *sig_pending)
 {
-	if (trusted)
+	pthread_mutex_lock(&plperl_this_thread->lock);
+	plperl_this_thread->sig_pending = sig_pending;
+	pthread_mutex_unlock(&plperl_this_thread->lock);
+}
+
+static void
+plperl_check_interrupts(pTHX)
+{
+	plperl_session_data *session = plperl_session;
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	PL_sig_pending = 0;
+
+	/* END blocks cannot be canceled, but must not keep the thread. */
+	if (plperl_ending)
 	{
-		PL_ppaddr[OP_REQUIRE] = pp_require_safe;
-		PL_ppaddr[OP_DOFILE] = pp_require_safe;
+		pg_usleep(1000);
+		return;
 	}
-	else
+
+	if (session->interrupt == NULL)
 	{
-		PL_ppaddr[OP_REQUIRE] = pp_require_orig;
-		PL_ppaddr[OP_DOFILE] = pp_require_orig;
+		PG_TRY();
+		{
+			CHECK_FOR_INTERRUPTS();
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			session->interrupt = CopyErrorData();
+			MemoryContextSwitchTo(oldcontext);
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
+
+	/*
+	 * Code can catch this, but the next check will throw it again, until
+	 * there is no code left to run.
+	 */
+	if (session->interrupt != NULL)
+	{
+		PL_sig_pending = 1;
+		croak_cstr(session->interrupt->message);
 	}
 }
 
 /*
+ * Report an error that plperl_check_interrupts() found, if any.  This has to
+ * be called after each call of Perl code that the user wrote.
+ */
+void
+plperl_report_interrupt(void)
+{
+	dTHX;
+	ErrorData  *edata = plperl_session->interrupt;
+
+	if (edata == NULL)
+		return;
+	plperl_session->interrupt = NULL;
+	PL_sig_pending = 0;
+	ReThrowError(edata);
+}
+
+/*
+ * Put the thread-local state of an interpreter in place.  NULL means that of
+ * the server.
+ */
+static void
+plperl_enter_interp(plperl_interp_desc *interp_desc)
+{
+	if (interp_desc == NULL)
+	{
+		pg_thread_locale_install();
+		return;
+	}
+
+	if (PERL_GET_CONTEXT != interp_desc->interp)
+		PERL_SET_CONTEXT(interp_desc->interp);
+#ifdef USE_POSIX_2008_LOCALE
+	uselocale(interp_desc->locale);
+#endif
+
+	{
+		dTHX;
+
+		if (plperl_this_thread->sig_pending != &PL_sig_pending)
+			plperl_set_tick_target(&PL_sig_pending);
+	}
+}
+
+/* Called before and after this backend waits, see PgRuntimeRegisterWaitHooks() */
+static bool
+plperl_park_hook(void)
+{
+#ifdef USE_POSIX_2008_LOCALE
+	if (plperl_active_interp != NULL)
+		plperl_active_interp->locale = uselocale((locale_t) 0);
+#endif
+	return false;
+}
+
+static void
+plperl_resume_hook(void)
+{
+	if (plperl_active_interp != NULL)
+		plperl_enter_interp(plperl_active_interp);
+}
+
+/*
  * Cleanup perl interpreters, including running END blocks.
- * Does not fully undo the actions of _PG_init() nor make it callable again.
  */
 static void
 plperl_fini(int code, Datum arg)
 {
+	HASH_SEQ_STATUS hash_seq;
+	plperl_interp_desc *interp_desc;
+
 	elog(DEBUG3, "plperl_fini");
 
 	/*
@@ -504,104 +782,47 @@ plperl_fini(int code, Datum arg)
 	 */
 	plperl_ending = true;
 
-	/* Only perform perl cleanup if we're exiting cleanly */
-	if (code)
+	hash_seq_init(&hash_seq, plperl_interp_hash);
+	while ((interp_desc = hash_seq_search(&hash_seq)) != NULL)
 	{
-		elog(DEBUG3, "plperl_fini: skipped");
-		return;
-	}
+		if (interp_desc->interp == NULL)
+			continue;
 
-	plperl_destroy_session_state();
+		/* Only run END blocks if we're exiting cleanly */
+		if (code == 0)
+		{
+			activate_interpreter(interp_desc);
+			plperl_run_end_blocks();
+		}
+
+		/* The memory of a process goes away by itself. */
+		if (plperl_session->is_thread)
+			plperl_free_interp(interp_desc);
+	}
 
 	elog(DEBUG3, "plperl_fini: done");
 }
 
+
+/*
+ * Give up an interpreter whose initialization failed, and go back to the
+ * previous one.
+ */
 static void
-free_plperl_query_desc(plperl_query_desc *qdesc)
+plperl_abandon_interp(plperl_interp_desc *interp_desc,
+					  plperl_interp_desc *oldinterp)
 {
-	SPIPlanPtr	plan;
-
-	if (qdesc == NULL)
-		return;
-
-	plan = qdesc->plan;
-	if (qdesc->plan_cxt != NULL)
-		MemoryContextDelete(qdesc->plan_cxt);
-	if (plan != NULL)
-		SPI_freeplan(plan);
-}
-
-static void
-plperl_destroy_session_state(void)
-{
-	HASH_SEQ_STATUS hash_seq;
-	plperl_proc_ptr *proc_ptr;
-	plperl_interp_desc *interp_desc;
-
-	if (plperl_proc_hash != NULL)
+	if (plperl_session->is_thread)
+		plperl_free_interp(interp_desc);
+	else
 	{
-		hash_seq_init(&hash_seq, plperl_proc_hash);
-		while ((proc_ptr = hash_seq_search(&hash_seq)) != NULL)
-		{
-			if (proc_ptr->proc_ptr != NULL)
-			{
-				decrement_prodesc_refcount(proc_ptr->proc_ptr);
-				proc_ptr->proc_ptr = NULL;
-			}
-		}
-		hash_destroy(plperl_proc_hash);
-		plperl_proc_hash = NULL;
+		/* We leak it; not clear if it's worth trying to clean it up. */
+		interp_desc->interp = NULL;
+		plperl_active_interp = NULL;
+		PERL_SET_CONTEXT(NULL);
 	}
-
-	/* Zap the "held" interpreter, if we still have it. */
-	plperl_destroy_interp(&plperl_held_interp);
-
-	if (plperl_interp_hash != NULL)
-	{
-		hash_seq_init(&hash_seq, plperl_interp_hash);
-		while ((interp_desc = hash_seq_search(&hash_seq)) != NULL)
-		{
-			if (interp_desc->query_hash != NULL)
-			{
-				HASH_SEQ_STATUS query_seq;
-				plperl_query_entry *query_entry;
-
-				hash_seq_init(&query_seq, interp_desc->query_hash);
-				while ((query_entry = hash_seq_search(&query_seq)) != NULL)
-				{
-					free_plperl_query_desc(query_entry->query_data);
-					query_entry->query_data = NULL;
-				}
-				hash_destroy(interp_desc->query_hash);
-				interp_desc->query_hash = NULL;
-			}
-
-			if (interp_desc->interp)
-			{
-				activate_interpreter(interp_desc);
-				plperl_destroy_interp(&interp_desc->interp);
-			}
-		}
-		hash_destroy(plperl_interp_hash);
-		plperl_interp_hash = NULL;
-	}
-
-	plperl_active_interp = NULL;
-	current_call_data = NULL;
-	plperl_ending = false;
-	plperl_inited = false;
-	plperl_reset_registered = false;
+	activate_interpreter(oldinterp);
 }
-
-static void
-plperl_session_reset_callback(void *arg)
-{
-	(void) arg;
-
-	plperl_ending = true;
-	plperl_destroy_session_state();
-}
-
 
 /*
  * Select and activate an appropriate Perl interpreter.
@@ -617,8 +838,7 @@ select_perl_context(bool trusted)
 	Oid			user_id;
 	plperl_interp_desc *interp_desc;
 	bool		found;
-	PerlInterpreter *interp = NULL;
-	void	   *old_perl_context = PERL_GET_CONTEXT;
+	plperl_interp_desc *oldinterp = plperl_active_interp;
 
 	/* Find or create the interpreter hashtable entry for this userid */
 	if (trusted)
@@ -658,38 +878,13 @@ select_perl_context(bool trusted)
 		return;
 	}
 
-	/*
-	 * adopt held interp if free, else create new one if possible
-	 */
-	if (plperl_held_interp != NULL)
-	{
-		/* first actual use of a perl interpreter */
-		interp = plperl_held_interp;
-
-		/*
-		 * Reset the plperl_held_interp pointer now; if we fail during init we
-		 * don't want to try again with the partially-initialized interp.
-		 */
-		plperl_held_interp = NULL;
-	}
-	else
-	{
-#ifdef MULTIPLICITY
-		/* Build the new interpreter */
-		interp = plperl_init_interp();
-#else
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot allocate multiple Perl interpreters on this platform")));
-#endif
-	}
+	/* Build the new interpreter */
+	plperl_init_interp(interp_desc);
 
 	/*
 	 * Now we have an active Perl interpreter.  If any error occurs while
 	 * finishing its initialization, we need to restore Perl's previous
-	 * interpreter setting, just as in plperl_init_interp().  Note that we'll
-	 * then leak the partially-initialized interpreter; not clear if it's
-	 * worth trying to clean it up.
+	 * interpreter setting, just as in plperl_init_interp().
 	 */
 	{
 		dTHX;
@@ -701,8 +896,6 @@ select_perl_context(bool trusted)
 				plperl_trusted_init();
 			else
 				plperl_untrusted_init();
-
-			set_interp_require(trusted);
 
 			/*
 			 * Since the timing of first use of PL/Perl can't be predicted,
@@ -728,71 +921,80 @@ select_perl_context(bool trusted)
 		}
 		PG_PERL_CATCH();
 		{
-			PERL_SET_CONTEXT(old_perl_context);
+			plperl_abandon_interp(interp_desc, oldinterp);
 			PG_RE_THROW();
 		}
 		PG_PERL_END_TRY();
 	}
-
-	/* Fully initialized, so mark the hashtable entry valid */
-	interp_desc->interp = interp;
-
-	/* And mark this as the active interpreter */
-	plperl_active_interp = interp_desc;
 }
 
 /*
  * Make the specified interpreter the active one
  *
- * A call with NULL does nothing.  This is so that "restoring" to a previously
- * null state of plperl_active_interp doesn't result in useless thrashing.
+ * NULL means to leave Perl.  In a process that does nothing, to avoid useless
+ * thrashing.  But in a fiber, Perl's locale must not stay in place.
  *
  * We assume this cannot fail.
  */
 static void
 activate_interpreter(plperl_interp_desc *interp_desc)
 {
-	/*
-	 * Re-assert the thread's current Perl interpreter when either our
-	 * per-session view of the active interpreter changed, OR the OS thread's
-	 * actual current interpreter (my_perl, what PERL_GET_CONTEXT returns) does
-	 * not match the one we want.  The second case covers several sessions
-	 * entering plperl on the same OS thread.  It does not make plperl safe
-	 * across a wait inside the server; see the backend model note above.
-	 */
-	if (interp_desc &&
-		(plperl_active_interp != interp_desc ||
-		 PERL_GET_CONTEXT != interp_desc->interp))
+	plperl_session_data *session = plperl_session;
+
+	if (plperl_active_interp == interp_desc)
+		return;
+
+	if (!session->is_thread)
 	{
-		Assert(interp_desc->interp);
-		PERL_SET_CONTEXT(interp_desc->interp);
-		/* trusted iff user_id isn't InvalidOid */
-		set_interp_require(OidIsValid(interp_desc->user_id));
-		plperl_active_interp = interp_desc;
+		if (interp_desc != NULL)
+		{
+			Assert(interp_desc->interp);
+			PERL_SET_CONTEXT(interp_desc->interp);
+			plperl_active_interp = interp_desc;
+		}
+		return;
+	}
+
+	(void) plperl_park_hook();
+	plperl_enter_interp(interp_desc);
+	plperl_active_interp = interp_desc;
+
+	/*
+	 * Perl ignores errors in a DESTROY method, so a cancel can be left over
+	 * if we called Perl only to free something.  Have it noticed again.
+	 */
+	if (interp_desc == NULL && session->interrupt != NULL)
+	{
+		FreeErrorData(session->interrupt);
+		session->interrupt = NULL;
+		QueryCancelPending = true;
+		InterruptPending = true;
 	}
 }
 
 /*
  * Create a new Perl interpreter.
  *
- * On success, the new interpreter is Perl's active interpreter.  On failure,
- * we'll throw a Postgres error and preserve Perl's interpreter setting.
- * Either way, this doesn't change plperl_active_interp.
+ * On success, the new interpreter is the active one, in Perl and in
+ * plperl_active_interp.  On failure, we'll throw a Postgres error and go back
+ * to the previous one.
  *
  * We initialize the interpreter as far as we can without knowing whether
  * it will become a trusted or untrusted interpreter; in particular, the
  * plperl.on_init code will get executed.  Later, either plperl_trusted_init
  * or plperl_untrusted_init must be called to complete the initialization.
  */
-static PerlInterpreter *
-plperl_init_interp(void)
+static void
+plperl_init_interp(plperl_interp_desc *interp_desc)
 {
 	PerlInterpreter *plperl;
-	void	   *old_perl_context = PERL_GET_CONTEXT;
-	static char *embedding[3 + 2] = {
-		"", "-e", PLC_PERLBOOT
-	};
-	int			nargs = 3;
+	plperl_interp_desc *oldinterp = plperl_active_interp;
+	bool		is_thread = plperl_session->is_thread;
+	bool		locked;
+	char	  **embedding = interp_desc->embedding;
+	int			nargs = 0;
+	char	   *collate = NULL;
+	char	   *ctype = NULL;
 
 #ifdef WIN32
 
@@ -840,86 +1042,104 @@ plperl_init_interp(void)
 	} STMT_END
 #endif							/* WIN32 */
 
-	if (plperl_on_init && *plperl_on_init)
+#ifndef MULTIPLICITY
 	{
-		embedding[nargs++] = "-e";
-		embedding[nargs++] = plperl_on_init;
-	}
+		static bool created = false;
 
-	/*
-	 * The perl API docs state that PERL_SYS_INIT3 should be called before
-	 * allocating interpreters. Unfortunately, on some platforms this fails in
-	 * the Perl_do_taint() routine, which is called when the platform is using
-	 * the system's malloc() instead of perl's own. Other platforms, notably
-	 * Windows, fail if PERL_SYS_INIT3 is not called. So we call it if it's
-	 * available, unless perl is using the system malloc(), which is true when
-	 * MYMALLOC is set.
-	 */
-#if defined(PERL_SYS_INIT3) && !defined(MYMALLOC)
-	{
-		static int	perl_sys_init_done;
-
-		/* only call this the first time through, as per perlembed man page */
-		if (!perl_sys_init_done)
-		{
-			char	   *dummy_env[1] = {NULL};
-
-			PERL_SYS_INIT3(&nargs, (char ***) &embedding, (char ***) &dummy_env);
-
-			/*
-			 * For unclear reasons, PERL_SYS_INIT3 sets the SIGFPE handler to
-			 * SIG_IGN.  Aside from being extremely unfriendly behavior for a
-			 * library, this is dumb on the grounds that the results of a
-			 * SIGFPE in this state are undefined according to POSIX, and in
-			 * fact you get a forced process kill at least on Linux.  Hence,
-			 * restore the SIGFPE handler to the backend's standard setting.
-			 * (See Perl bug 114574 for more information.)
-			 */
-			pqsignal(SIGFPE, FloatExceptionHandler);
-
-			perl_sys_init_done = 1;
-			/* quiet warning if PERL_SYS_INIT3 doesn't use the third argument */
-			dummy_env[0] = NULL;
-		}
+		if (created)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot allocate multiple Perl interpreters on this platform")));
+		created = true;
 	}
 #endif
 
-	plperl = perl_alloc();
-	if (!plperl)
-		elog(ERROR, "could not allocate Perl interpreter");
+	memset(interp_desc->embedding, 0, sizeof(interp_desc->embedding));
 
-	/* Establish the new interpreter as Perl's active interpreter */
-	PERL_SET_CONTEXT(plperl);
+	/* Assigning to $0 writes here if "-e" follows directly in memory. */
+	embedding[nargs++] = MemoryContextStrdup(TopMemoryContext, "");
+	embedding[nargs++] = "-e";
+	embedding[nargs++] = PLC_PERLBOOT;
+	if (plperl_on_init && *plperl_on_init)
+	{
+		embedding[nargs++] = "-e";
+		embedding[nargs++] = MemoryContextStrdup(TopMemoryContext,
+												 plperl_on_init);
+	}
+	interp_desc->locked_down = false;
+
+	/* The environment, where Perl looks, has the locale of a process only. */
+	if (is_thread)
+	{
+		HeapTuple	tup = SearchSysCache1(DATABASEOID,
+										  ObjectIdGetDatum(MyDatabaseId));
+
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for database %u", MyDatabaseId);
+		collate = TextDatumGetCString(SysCacheGetAttrNotNull(DATABASEOID, tup,
+															 Anum_pg_database_datcollate));
+		ctype = TextDatumGetCString(SysCacheGetAttrNotNull(DATABASEOID, tup,
+														   Anum_pg_database_datctype));
+		ReleaseSysCache(tup);
+	}
 
 	/*
-	 * Use a PG_TRY block to ensure that PERL_SET_CONTEXT() gets undone on
-	 * failure.  Ideally we'd use PG_PERL_TRY, but that doesn't quite work
-	 * because perl_construct() overwrites PL_top_env.  So instead we must
-	 * trust that these Perl functions won't longjmp.  Also note that we can't
-	 * set up dTHX any earlier than here, because it gets its pointer to the
-	 * current interpreter from PERL_GET_CONTEXT.
+	 * Establish the new interpreter as Perl's active interpreter.  Its locale
+	 * starts as a copy of the global one.
+	 */
+	if (is_thread)
+		(void) plperl_park_hook();
+	locked = pg_locale_lock();
+	plperl_sys_init();
+#ifdef USE_POSIX_2008_LOCALE
+	if (is_thread)
+		uselocale(LC_GLOBAL_LOCALE);
+#endif
+	plperl = perl_alloc();
+	if (plperl != NULL)
+	{
+		PERL_SET_CONTEXT(plperl);
+		perl_construct(plperl);
+	}
+	pg_locale_unlock(locked);
+
+	if (plperl == NULL)
+	{
+		if (is_thread)
+			plperl_enter_interp(oldinterp);
+		elog(ERROR, "could not allocate Perl interpreter");
+	}
+	interp_desc->interp = plperl;
+#ifdef USE_POSIX_2008_LOCALE
+	interp_desc->locale = uselocale((locale_t) 0);
+#endif
+	plperl_active_interp = interp_desc;
+
+	/*
+	 * Use a PG_TRY block to ensure that this gets undone on failure.  We trust
+	 * that these Perl functions won't longjmp.  Note that we can't set up dTHX
+	 * any earlier than here, because it gets its pointer to the current
+	 * interpreter from PERL_GET_CONTEXT.
 	 */
 	PG_TRY();
 	{
 		dTHX;
 
-		/* Finish constructing the interpreter */
-		perl_construct(plperl);
-
 		/* Run END blocks in perl_destruct instead of perl_run */
 		PL_exit_flags |= PERL_EXIT_DESTRUCT_END;
 
-		/*
-		 * Record the original function for the 'require' and 'dofile'
-		 * opcodes.  (They share the same implementation.)  Ensure it's used
-		 * for new interpreters.
-		 */
-		if (!pp_require_orig)
-			pp_require_orig = PL_ppaddr[OP_REQUIRE];
-		else
+		if (is_thread)
 		{
-			PL_ppaddr[OP_REQUIRE] = pp_require_orig;
-			PL_ppaddr[OP_DOFILE] = pp_require_orig;
+#ifdef USE_POSIX_2008_LOCALE
+			Perl_setlocale(LC_COLLATE, collate);
+			Perl_setlocale(LC_CTYPE, ctype);
+#ifdef LC_MESSAGES
+			if (locale_messages != NULL && locale_messages[0] != '\0')
+				Perl_setlocale(LC_MESSAGES, locale_messages);
+#endif
+#endif
+			PL_signalhook = plperl_check_interrupts;
+			plperl_set_tick_target(&PL_sig_pending);
 		}
 
 #ifdef PLPERL_ENABLE_OPMASK_EARLY
@@ -937,8 +1157,10 @@ plperl_init_interp(void)
 		if (perl_parse(plperl, plperl_init_shared_libs,
 					   nargs, embedding, NULL) != 0)
 		{
-			const char *errmessage = strip_trailing_ws(sv2cstr(ERRSV));
+			const char *errmessage;
 
+			plperl_report_interrupt();
+			errmessage = strip_trailing_ws(sv2cstr(ERRSV));
 			ereport(ERROR,
 					(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 					 errmsg_internal("%s", errmessage),
@@ -947,8 +1169,10 @@ plperl_init_interp(void)
 
 		if (perl_run(plperl) != 0)
 		{
-			const char *errmessage = strip_trailing_ws(sv2cstr(ERRSV));
+			const char *errmessage;
 
+			plperl_report_interrupt();
+			errmessage = strip_trailing_ws(sv2cstr(ERRSV));
 			ereport(ERROR,
 					(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 					 errmsg_internal("%s", errmessage),
@@ -965,7 +1189,7 @@ plperl_init_interp(void)
 	}
 	PG_CATCH();
 	{
-		PERL_SET_CONTEXT(old_perl_context);
+		plperl_abandon_interp(interp_desc, oldinterp);
 #ifdef PLPERL_RESTORE_LOCALE
 		PLPERL_RESTORE_LOCALE(LC_COLLATE, save_collate);
 		PLPERL_RESTORE_LOCALE(LC_CTYPE, save_ctype);
@@ -976,8 +1200,6 @@ plperl_init_interp(void)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-
-	return plperl;
 }
 
 
@@ -1022,44 +1244,115 @@ pp_require_safe(pTHX)
 
 
 /*
- * Destroy one Perl interpreter ... actually we just run END blocks.
+ * Make "require" and "do FILE" safe in code that is compiled after the
+ * interpreter has been locked down.
  *
- * Caller must have ensured this interpreter is the active one.
+ * Code that was compiled before that, such as a module that plperl.on_init
+ * loads, can still load others.  Perl calls this for each such operation that
+ * it compiles, in all interpreters.
+ */
+static OP  *
+plperl_ck_require(pTHX_ OP *o)
+{
+	plperl_interp_desc *interp_desc = plperl_active_interp;
+
+	if (o->op_type == OP_REQUIRE)
+		o = ck_require_orig(aTHX_ o);
+	else
+		o = ck_dofile_orig(aTHX_ o);
+
+	/* This is another operation if a function overrides the built-in one. */
+	if ((o->op_type == OP_REQUIRE || o->op_type == OP_DOFILE) &&
+		(interp_desc == NULL || interp_desc->locked_down))
+		o->op_ppaddr = pp_require_safe;
+	return o;
+}
+
+
+/*
+ * Run the END blocks of the active interpreter.
  */
 static void
-plperl_destroy_interp(PerlInterpreter **interp)
+plperl_run_end_blocks(void)
 {
-	if (interp && *interp)
+	dTHX;
+
+	/* based on perl's perl_destruct() */
+	if (PL_exit_flags & PERL_EXIT_DESTRUCT_END)
 	{
-		/*
-		 * Only a very minimal destruction is performed: - just call END
-		 * blocks.
-		 *
-		 * We could call perl_destruct() but we'd need to audit its actions
-		 * very carefully and work-around any that impact us. (Calling
-		 * sv_clean_objs() isn't an option because it's not part of perl's
-		 * public API so isn't portably available.) Meanwhile END blocks can
-		 * be used to perform manual cleanup.
-		 */
-		dTHX;
+		dJMPENV;
+		int			x = 0;
 
-		/* Run END blocks - based on perl's perl_destruct() */
-		if (PL_exit_flags & PERL_EXIT_DESTRUCT_END)
-		{
-			dJMPENV;
-			int			x = 0;
+		JMPENV_PUSH(x);
+		PERL_UNUSED_VAR(x);
+		if (PL_endav && !PL_minus_c)
+			call_list(PL_scopestack_ix, PL_endav);
+		JMPENV_POP;
+	}
 
-			JMPENV_PUSH(x);
-			PERL_UNUSED_VAR(x);
-			if (PL_endav && !PL_minus_c)
-				call_list(PL_scopestack_ix, PL_endav);
-			JMPENV_POP;
-		}
+	/* Of the rest of perl_destruct(), a process does only this. */
+	if (!plperl_session->is_thread)
+	{
 		LEAVE;
 		FREETMPS;
-
-		*interp = NULL;
 	}
+}
+
+static bool
+plperl_never_destroy(pTHX_ SV *sv)
+{
+	return false;
+}
+
+/*
+ * Free an interpreter of a backend that is a fiber, without running any more
+ * Perl code.
+ */
+static void
+plperl_free_interp(plperl_interp_desc *interp_desc)
+{
+	PerlInterpreter *interp = interp_desc->interp;
+
+	activate_interpreter(interp_desc);
+	{
+		dTHX;
+		dJMPENV;
+		int			ret;
+		volatile bool unwound = false;
+
+		/* A process does not call DESTROY methods at its end either. */
+		PL_destroyhook = plperl_never_destroy;
+		PL_signalhook = plperl_no_signals;
+		PL_exit_flags &= ~PERL_EXIT_DESTRUCT_END;
+
+		/* perl_destruct() would pass this to free(). */
+		PL_op_mask = NULL;
+
+		/*
+		 * A fatal error can end the session while Perl code runs.  my_exit()
+		 * unwinds that, and then jumps to here.
+		 */
+		JMPENV_PUSH(ret);
+		if (ret == 0)
+			my_exit(0);
+		else if (!unwound)
+		{
+			unwound = true;
+			while (PL_scopestack_ix > 1)
+				LEAVE;
+			FREETMPS;
+			perl_destruct(interp);
+		}
+		JMPENV_POP;
+	}
+
+	plperl_set_tick_target(NULL);
+	PERL_SET_CONTEXT(NULL);
+	perl_free(interp);
+	pg_thread_locale_install();
+
+	interp_desc->interp = NULL;
+	plperl_active_interp = NULL;
 }
 
 /*
@@ -1073,10 +1366,6 @@ plperl_trusted_init(void)
 	SV		   *sv;
 	char	   *key;
 	I32			klen;
-
-	/* use original require while we set up */
-	PL_ppaddr[OP_REQUIRE] = pp_require_orig;
-	PL_ppaddr[OP_DOFILE] = pp_require_orig;
 
 	eval_pv(PLC_TRUSTED, FALSE);
 	if (errsv_is_true(ERRSV))
@@ -1110,8 +1399,7 @@ plperl_trusted_init(void)
 	 */
 
 	/* switch to the safe require/dofile opcode for future code */
-	PL_ppaddr[OP_REQUIRE] = pp_require_safe;
-	PL_ppaddr[OP_DOFILE] = pp_require_safe;
+	plperl_active_interp->locked_down = true;
 
 	/*
 	 * prevent (any more) unsafe opcodes being compiled PL_op_mask is per
@@ -1141,6 +1429,7 @@ plperl_trusted_init(void)
 	if (plperl_on_plperl_init && *plperl_on_plperl_init)
 	{
 		eval_pv(plperl_on_plperl_init, FALSE);
+		plperl_report_interrupt();
 		/* XXX need to find a way to determine a better errcode here */
 		if (errsv_is_true(ERRSV))
 		{
@@ -1169,6 +1458,7 @@ plperl_untrusted_init(void)
 	if (plperl_on_plperlu_init && *plperl_on_plperlu_init)
 	{
 		eval_pv(plperl_on_plperlu_init, FALSE);
+		plperl_report_interrupt();
 		if (errsv_is_true(ERRSV))
 		{
 			const char *errmessage = strip_trailing_ws(sv2cstr(ERRSV));
@@ -2135,6 +2425,8 @@ plperl_call_handler(PG_FUNCTION_ARGS)
 	plperl_interp_desc *volatile oldinterp = plperl_active_interp;
 	plperl_call_data this_call_data;
 
+	plperl_ensure_session();
+
 	/* Initialize current-call status record */
 	MemSet(&this_call_data, 0, sizeof(this_call_data));
 	this_call_data.fcinfo = fcinfo;
@@ -2225,6 +2517,8 @@ plperl_inline_handler(PG_FUNCTION_ARGS)
 	plperl_interp_desc *volatile oldinterp = plperl_active_interp;
 	plperl_call_data this_call_data;
 	ErrorContextCallback pl_error_context;
+
+	plperl_ensure_session();
 
 	/* Initialize current-call status record */
 	MemSet(&this_call_data, 0, sizeof(this_call_data));
@@ -2374,6 +2668,7 @@ plperl_validator(PG_FUNCTION_ARGS)
 	/* Postpone body checks if !check_function_bodies */
 	if (check_function_bodies)
 	{
+		plperl_ensure_session();
 		(void) compile_plperl_function(funcoid, is_trigger, is_event_trigger);
 	}
 
@@ -2458,6 +2753,7 @@ plperl_create_sub(plperl_proc_desc *prodesc, const char *s, Oid fn_oid)
 	 */
 	count = call_pv("PostgreSQL::InServer::mkfunc",
 					G_SCALAR | G_EVAL | G_KEEPERR);
+	plperl_report_interrupt();
 	SPAGAIN;
 
 	if (count == 1)
@@ -2567,6 +2863,7 @@ plperl_call_perl_func(plperl_proc_desc *desc, FunctionCallInfo fcinfo)
 
 	/* Do NOT use G_KEEPERR here */
 	count = call_sv(desc->reference, G_SCALAR | G_EVAL);
+	plperl_report_interrupt();
 
 	SPAGAIN;
 
@@ -2638,6 +2935,7 @@ plperl_call_perl_trigger_func(plperl_proc_desc *desc, FunctionCallInfo fcinfo,
 
 	/* Do NOT use G_KEEPERR here */
 	count = call_sv(desc->reference, G_SCALAR | G_EVAL);
+	plperl_report_interrupt();
 
 	SPAGAIN;
 
@@ -2704,6 +3002,7 @@ plperl_call_perl_event_trigger_func(plperl_proc_desc *desc,
 
 	/* Do NOT use G_KEEPERR here */
 	count = call_sv(desc->reference, G_SCALAR | G_EVAL);
+	plperl_report_interrupt();
 
 	SPAGAIN;
 

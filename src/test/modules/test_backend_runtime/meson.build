@@ -30,7 +30,6 @@ tests += {
       't/002_threaded_bgworker_crash.pl',
       't/010_fiber_crash.pl',
       't/011_plan_cache_teardown.pl',
-      't/012_threaded_plperl_refused.pl',
       't/013_process_fallback_crash.pl',
       't/015_concurrent_startup.pl',
       't/016_carrier_loop_count.pl',

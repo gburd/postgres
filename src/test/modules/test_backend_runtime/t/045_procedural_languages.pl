@@ -15,6 +15,19 @@ use Time::HiRes qw(time usleep);
 # For each language: an endless loop, one that catches errors, and a function
 # that keeps its argument in a variable of the session while it waits 20 times.
 my %languages = (
+	plperl => {
+		forever => 'while (1) {}',
+		stubborn => 'while (1) { eval { while (1) { $x++ } } }',
+		interleave => q{
+$_SHARED{v} = $_[0];
+for (1 .. 20)
+{
+	spi_exec_query('select pg_sleep(0.005)');
+	elog(ERROR, "saw $_SHARED{v}") if $_SHARED{v} != $_[0];
+}
+return $_SHARED{v};
+},
+	},
 	pltcl => {
 		forever => 'while {1} {}',
 		stubborn => 'while {1} {catch {while {1} {incr x}}}',

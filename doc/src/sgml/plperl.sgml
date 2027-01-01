@@ -1469,21 +1469,11 @@ DO 'elog(WARNING, join ", ", sort keys %INC)' LANGUAGE plperl;
 </programlisting>
        </para>
        <para>
-        Initialization will happen in the postmaster if the <literal>plperl</literal> library is
-        included in <xref linkend="guc-shared-preload-libraries"/>, in which
-        case extra consideration should be given to the risk of destabilizing
-        the postmaster.  The principal reason for making use of this feature
-        is that Perl modules loaded by <literal>plperl.on_init</literal> need be
-        loaded only at postmaster start, and will be instantly available
-        without loading overhead in individual database sessions.  However,
-        keep in mind that the overhead is avoided only for the first Perl
-        interpreter used by a database session &mdash; either PL/PerlU, or
-        PL/Perl for the first SQL role that calls a PL/Perl function.  Any
-        additional Perl interpreters created in a database session will have
-        to execute <literal>plperl.on_init</literal> afresh.  Also, on Windows there
-        will be no savings whatsoever from preloading, since the Perl
-        interpreter created in the postmaster process does not propagate to
-        child processes.
+        This happens in each database session, for each Perl interpreter that
+        it uses: one for PL/PerlU, and one for each SQL role that calls a
+        PL/Perl function.  Listing <literal>plperl</literal> in <xref
+        linkend="guc-shared-preload-libraries"/> does not avoid that, because
+        sessions do not share interpreters.
        </para>
        <para>
        This parameter can only be set in the <filename>postgresql.conf</filename> file or on the server command line.

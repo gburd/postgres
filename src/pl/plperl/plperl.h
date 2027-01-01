@@ -24,6 +24,17 @@
  */
 #include "plperl_system.h"
 
+/*
+ * Only a Perl that was built with threads keeps track of the interpreter that
+ * each thread uses.  With any other, PL/Perl needs a process per session, and
+ * so does a module that works on its data.
+ */
+#ifdef USE_ITHREADS
+#define PLPERL_MODULE_BACKEND_MODEL PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
+#else
+#define PLPERL_MODULE_BACKEND_MODEL PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS
+#endif
+
 /* declare routines from plperl.c for access by .xs files */
 HV		   *plperl_spi_exec(char *, int);
 void		plperl_return_next(SV *);
@@ -38,6 +49,9 @@ void		plperl_spi_commit(void);
 void		plperl_spi_rollback(void);
 char	   *plperl_sv_to_literal(SV *, char *);
 void		plperl_util_elog(int level, SV *msg);
+
+/* also in plperl.c, for the macros below */
+void		plperl_report_interrupt(void);
 
 
 /* helper functions */
@@ -506,6 +520,7 @@ croak_cstr(const char *str)
 		 * that, provide a way to break out of such a loop, just in case. \
 		 */ \
 		CHECK_FOR_INTERRUPTS(); \
+		plperl_report_interrupt(); \
 		/* \
 		 * If we already failed while converting Perl's error to a string, \
 		 * don't try again.  The conversion runs user-supplied Perl code \
@@ -569,6 +584,11 @@ plperl_do_entertry(pTHX)
 	GvSV(PL_errgv) = old_errsv;
 }
 
+static inline void
+plperl_no_signals(pTHX)
+{
+}
+
 /*
  * Helper function: invoke OP_LEAVETRY to pop that context again
  *
@@ -581,7 +601,14 @@ static inline void
 plperl_do_leavetry(pTHX)
 {
 	SV		   *old_errsv = GvSV(PL_errgv);
+	despatch_signals_proc_t old_signalhook = PL_signalhook;
 	OP			lt_op;
+
+	/*
+	 * LEAVETRY calls the signal hook if that is due.  Put that off, because
+	 * it could throw an error, and nothing may be left here to catch it.
+	 */
+	PL_signalhook = plperl_no_signals;
 
 	/* Replace ERRSV with a dummy SV, which LEAVETRY will clear */
 	GvSV(PL_errgv) = newSV(0);
@@ -589,6 +616,7 @@ plperl_do_leavetry(pTHX)
 	memset(&lt_op, 0, sizeof(lt_op));
 	PL_op = &lt_op;
 	(void) (PL_ppaddr[OP_LEAVETRY]) (aTHX);
+	PL_signalhook = old_signalhook;
 
 	/* Release the dummy SV's one and only refcnt */
 	SvREFCNT_dec(GvSV(PL_errgv));
