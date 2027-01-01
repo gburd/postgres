@@ -9260,6 +9260,14 @@ UpdateFullPageWrites(void)
 {
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	bool		recoveryInProgress;
+	bool		newval;
+
+	/*
+	 * Another reload can change the variable at any time if we are a fiber, so
+	 * look at it once.  The WAL record must not change while we insert it, and
+	 * has to agree with what we do to the shared flag.
+	 */
+	newval = fullPageWrites;
 
 	/*
 	 * Do nothing if full_page_writes has not been changed.
@@ -9268,7 +9276,7 @@ UpdateFullPageWrites(void)
 	 * because we assume that there is no concurrently running process which
 	 * can update it.
 	 */
-	if (fullPageWrites == Insert->fullPageWrites)
+	if (newval == Insert->fullPageWrites)
 		return;
 
 	/*
@@ -9287,7 +9295,7 @@ UpdateFullPageWrites(void)
 	 * record. If we're setting it to false, first write the WAL record and
 	 * then set the global flag.
 	 */
-	if (fullPageWrites)
+	if (newval)
 	{
 		WALInsertLockAcquireExclusive();
 		Insert->fullPageWrites = true;
@@ -9301,12 +9309,12 @@ UpdateFullPageWrites(void)
 	if (XLogStandbyInfoActive() && !recoveryInProgress)
 	{
 		XLogBeginInsert();
-		XLogRegisterData(&fullPageWrites, sizeof(bool));
+		XLogRegisterData(&newval, sizeof(bool));
 
 		XLogInsert(RM_XLOG_ID, XLOG_FPW_CHANGE);
 	}
 
-	if (!fullPageWrites)
+	if (!newval)
 	{
 		WALInsertLockAcquireExclusive();
 		Insert->fullPageWrites = false;
