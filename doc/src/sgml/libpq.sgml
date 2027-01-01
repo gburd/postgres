@@ -10709,6 +10709,17 @@ int PQisthreadsafe();
   </para>
 
   <para>
+   Some functions of other libraries that <application>libpq</application>
+   uses can block for long when it opens a connection.  They look up a host
+   name, ask for a Kerberos ticket, or look up a service in LDAP.  With
+   <function>PQregisterBlockingCall</function>, an application can have them
+   called in another thread.  Its argument is a function that receives a
+   function and an argument for it, makes that call, and returns when it is
+   done, or <symbol>NULL</symbol> to restore the default.  This also applies to
+   all connections.
+  </para>
+
+  <para>
    Similarly, if you are using <productname>Curl</productname> inside your application,
    <emphasis>and</emphasis> you do not already
    <ulink url="https://curl.se/libcurl/c/curl_global_init.html">initialize

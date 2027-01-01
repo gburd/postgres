@@ -82,6 +82,7 @@ tests += {
       't/053_login_host_lookup.pl',
       't/054_login_ldap.pl',
       't/055_login_pam.pl',
+      't/056_libpq_blocking_call.pl',
     ],
   },
 }

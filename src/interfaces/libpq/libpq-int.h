@@ -743,6 +743,9 @@ extern pgthreadlock_t pg_g_threadlock;
 /* set by PQregisterGSSCredential(), or NULL */
 extern PQgssCredentialFn pg_gss_credential_handler;
 
+/* see PQregisterBlockingCall() */
+extern PQblockingCallFn pg_blocking_call;
+
 #define pglock_thread()		pg_g_threadlock(true)
 #define pgunlock_thread()	pg_g_threadlock(false)
 

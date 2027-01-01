@@ -21,6 +21,9 @@
 void		pg_GSS_error(const char *mprefix, PGconn *conn,
 						 OM_uint32 maj_stat, OM_uint32 min_stat);
 gss_cred_id_t pg_GSS_get_cred_cache(void);
+OM_uint32	pg_GSS_init_sec_context(PGconn *conn, const char *mprefix,
+									OM_uint32 gss_flags, gss_buffer_t input,
+									gss_buffer_t output);
 int			pg_GSS_load_servicename(PGconn *conn);
 
 #endif

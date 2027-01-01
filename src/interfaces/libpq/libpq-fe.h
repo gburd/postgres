@@ -504,6 +504,15 @@ typedef int (*PQgssCredentialFn) (void **credential);
 
 extern PQgssCredentialFn PQregisterGSSCredential(PQgssCredentialFn newhandler);
 
+/*
+ * Used to set a function that makes the calls of other libraries that can wait
+ * for a server and that PQsocketPoll() has no part in, such as getaddrinfo().
+ * It must call fn(arg) once, in any thread, and return when that is done.
+ */
+typedef void (*PQblockingCallFn) (void (*fn) (void *arg), void *arg);
+
+extern PQblockingCallFn PQregisterBlockingCall(PQblockingCallFn newhandler);
+
 /* === in fe-trace.c === */
 extern void PQtrace(PGconn *conn, FILE *debug_port);
 extern void PQuntrace(PGconn *conn);

@@ -663,6 +663,38 @@ foreach my $user ('test1', 'test3')
 }
 $_->quit foreach values %session;
 
+# A session that waits for the KDC must not block others on the same thread.
+# It has a ticket delegated by the client, but not one for this service yet.
+$node->append_conf('postgresql.conf', 'carrier_loops = 1');
+$node->restart;
+{
+	local $ENV{PGPASSWORD} = 'abc123';
+	my ($kdc_pid) = slurp_file($krb->{pidfile}) =~ /(\d+)/;
+	my $session = $node->background_psql(
+		'postgres',
+		on_error_stop => 0,
+		connstr => $node->connstr('postgres')
+		  . " user=test1 host=$host hostaddr=$hostaddr gssencmode=prefer gssdelegation=1"
+	);
+	my $timed_out;
+
+	kill('STOP', $kdc_pid);
+	$session->query_until(
+		qr/start/, qq{
+\\echo start
+SELECT * FROM dblink('user=test1 dbname=$dbname host=$host hostaddr=$hostaddr port=$port', 'SELECT 42') AS t (a int);
+});
+	$node->psql(
+		'postgres', 'SELECT 1',
+		extra_params => [ '-U', 'test2' ],
+		timeout => $PostgreSQL::Test::Utils::timeout_default,
+		timed_out => \$timed_out);
+	kill('CONT', $kdc_pid);
+	ok(!$timed_out, 'a session runs while another waits for the KDC');
+	like($session->query('SELECT 5'), qr/^42\n5$/, 'and then dblink connects');
+	$session->quit;
+}
+
 # Reset pg_hba.conf, and cause a usermap failure with an authentication
 # that has passed.
 unlink($node->data_dir . '/pg_hba.conf');

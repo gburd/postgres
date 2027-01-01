@@ -201,6 +201,7 @@ $realm = {
 
 	my $self = {};
 	$self->{keytab} = $keytab;
+	$self->{pidfile} = $kdc_pidfile;
 
 	bless $self, $class;
 

@@ -73,6 +73,17 @@ typedef struct timeval LDAP_TIMEVAL;
 #endif
 static int	ldapServiceLookup(const char *purl, PQconninfoOption *options,
 							  PQExpBuffer errorMessage);
+
+/* Arguments and result of an ldapServiceLookup() call */
+typedef struct
+{
+	const char *url;
+	PQconninfoOption *options;
+	PQExpBuffer errorMessage;
+	int			rc;
+} LdapServiceCall;
+
+static void call_ldapServiceLookup(void *arg);
 #endif
 
 #ifndef WIN32
@@ -516,6 +527,21 @@ static bool pqParseProtocolVersion(const char *value, ProtocolVersion *result, P
 pgthreadlock_t pg_g_threadlock = default_threadlock;
 
 PQgssCredentialFn pg_gss_credential_handler = NULL;
+
+static void default_blocking_call(void (*fn) (void *arg), void *arg);
+PQblockingCallFn pg_blocking_call = default_blocking_call;
+
+/* Arguments and result of a getaddrinfo() call */
+typedef struct
+{
+	const char *host;
+	const char *port;
+	const struct addrinfo *hint;
+	struct addrinfo *addrlist;
+	int			ret;
+} AddrInfoCall;
+
+static void call_getaddrinfo(void *arg);
 
 
 /*
@@ -3071,8 +3097,13 @@ keep_going:						/* We will come back to here until there is
 		switch (ch->type)
 		{
 			case CHT_HOST_NAME:
-				ret = pg_getaddrinfo_all(ch->host, portstr, &hint,
-										 &addrlist);
+				{
+					AddrInfoCall call = {ch->host, portstr, &hint, NULL, 0};
+
+					pg_blocking_call(call_getaddrinfo, &call);
+					ret = call.ret;
+					addrlist = call.addrlist;
+				}
 				if (ret || !addrlist)
 				{
 					libpq_append_conn_error(conn, "could not translate host name \"%s\" to address: %s",
@@ -5470,6 +5501,14 @@ pqPacketSend(PGconn *conn, char pack_type,
 #define LDAP_DEF_PORT	389
 #define PGLDAP_TIMEOUT 2
 
+static void
+call_ldapServiceLookup(void *arg)
+{
+	LdapServiceCall *call = (LdapServiceCall *) arg;
+
+	call->rc = ldapServiceLookup(call->url, call->options, call->errorMessage);
+}
+
 #define ld_is_sp_tab(x) ((x) == ' ' || (x) == '\t')
 #define ld_is_nl_cr(x) ((x) == '\r' || (x) == '\n')
 
@@ -6120,10 +6159,12 @@ parseServiceFile(const char *serviceFile,
 #ifdef USE_LDAP
 				if (strncmp(line, "ldap", 4) == 0)
 				{
-					int			rc = ldapServiceLookup(line, options, errorMessage);
+					LdapServiceCall call = {line, options, errorMessage, 0};
+
+					pg_blocking_call(call_ldapServiceLookup, &call);
 
 					/* if rc = 2, go on reading for fallback */
-					switch (rc)
+					switch (call.rc)
 					{
 						case 0:
 							goto exit;
@@ -8380,5 +8421,34 @@ PQregisterGSSCredential(PQgssCredentialFn newhandler)
 	PQgssCredentialFn prev = pg_gss_credential_handler;
 
 	pg_gss_credential_handler = newhandler;
+	return prev;
+}
+
+static void
+default_blocking_call(void (*fn) (void *arg), void *arg)
+{
+	fn(arg);
+}
+
+static void
+call_getaddrinfo(void *arg)
+{
+	AddrInfoCall *call = (AddrInfoCall *) arg;
+
+	call->ret = pg_getaddrinfo_all(call->host, call->port, call->hint,
+								   &call->addrlist);
+}
+
+/*
+ * Set the function that makes calls which can block for long, or restore the
+ * default if newhandler is NULL.  Returns the previous one.  As with
+ * PQregisterSocketPoll(), this affects all connections in the process.
+ */
+PQblockingCallFn
+PQregisterBlockingCall(PQblockingCallFn newhandler)
+{
+	PQblockingCallFn prev = pg_blocking_call;
+
+	pg_blocking_call = newhandler ? newhandler : default_blocking_call;
 	return prev;
 }

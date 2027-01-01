@@ -227,6 +227,7 @@ libpqsrv_connect_prepare(void)
 	/* Every caller sets the same functions, so doing it again is harmless. */
 	PQregisterSocketPoll(xtc_pg_socket_poll);
 	PQregisterGSSCredential(libpqsrv_get_gss_credential);
+	PQregisterBlockingCall(xtc_pg_blocking_call);
 
 	/*
 	 * We must obey fd.c's limit on non-virtual file descriptors.  Assume that

@@ -61,7 +61,6 @@ static int
 pg_GSS_continue(PGconn *conn, int payloadlen)
 {
 	OM_uint32	maj_stat,
-				min_stat,
 				lmin_s,
 				gss_flags = GSS_C_MUTUAL_FLAG;
 	gss_buffer_desc ginbuf;
@@ -127,19 +126,11 @@ pg_GSS_continue(PGconn *conn, int payloadlen)
 			gss_flags |= GSS_C_DELEG_FLAG;
 	}
 
-	maj_stat = gss_init_sec_context(&min_stat,
-									conn->gcred,
-									&conn->gctx,
-									conn->gtarg_nam,
-									GSS_C_NO_OID,
-									gss_flags,
-									0,
-									GSS_C_NO_CHANNEL_BINDINGS,
-									(ginbuf.value == NULL) ? GSS_C_NO_BUFFER : &ginbuf,
-									NULL,
-									&goutbuf,
-									NULL,
-									NULL);
+	maj_stat = pg_GSS_init_sec_context(conn,
+									   libpq_gettext("GSSAPI continuation error"),
+									   gss_flags,
+									   (ginbuf.value == NULL) ? GSS_C_NO_BUFFER : &ginbuf,
+									   &goutbuf);
 
 	free(ginbuf.value);
 
@@ -162,9 +153,6 @@ pg_GSS_continue(PGconn *conn, int payloadlen)
 
 	if (maj_stat != GSS_S_COMPLETE && maj_stat != GSS_S_CONTINUE_NEEDED)
 	{
-		pg_GSS_error(libpq_gettext("GSSAPI continuation error"),
-					 conn,
-					 maj_stat, min_stat);
 		gss_release_name(&lmin_s, &conn->gtarg_nam);
 		if (conn->gctx)
 			gss_delete_sec_context(&lmin_s, &conn->gctx, GSS_C_NO_BUFFER);

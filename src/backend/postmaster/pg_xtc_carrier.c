@@ -876,6 +876,92 @@ xtc_pg_socket_poll(int sock, int for_read, int for_write, int64 end_time)
 	}
 }
 
+/* Let the calling thread leave the CPU that the loop it comes from is on. */
+static void
+leave_loop_cpu(void)
+{
+#ifdef __linux__
+	if (g_xtc_n_allowed_cpus > 0)
+		(void) pthread_setaffinity_np(pthread_self(),
+									  sizeof(g_xtc_allowed_cpus),
+									  &g_xtc_allowed_cpus);
+#endif
+}
+
+/*
+ * Make a pipe whose first end becomes readable when a thread closes the other.
+ */
+static bool
+open_done_pipe(int fds[2])
+{
+#ifdef __darwin__
+	if (pipe(fds) < 0)
+		return false;
+	(void) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void) fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#else
+	if (pipe2(fds, O_CLOEXEC) < 0)
+		return false;
+#endif
+	(void) pg_set_noblock(fds[0]);
+	return true;
+}
+
+/* A call that xtc_pg_blocking_call() makes. */
+typedef struct BlockingCall
+{
+	void		(*fn) (void *arg);
+	void	   *arg;
+	int			done_fd;		/* closed when fn has returned */
+} BlockingCall;
+
+static void *
+blocking_call_main(void *ptr)
+{
+	BlockingCall *call = (BlockingCall *) ptr;
+	int			done_fd = call->done_fd;
+
+	leave_loop_cpu();
+	call->fn(call->arg);
+	/* "call" is gone once the fiber notices this. */
+	close(done_fd);
+	return NULL;
+}
+
+/*
+ * Make a call for libpq in the server that can block for long; see
+ * PQregisterBlockingCall().  On a fiber, another thread makes it, so that other
+ * backends can run.
+ *
+ * Like the call itself, this does not respond to interrupts, and it does not
+ * throw errors, because libpq could not clean up.
+ */
+void
+xtc_pg_blocking_call(void (*fn) (void *arg), void *arg)
+{
+	BlockingCall call = {.fn = fn,.arg = arg};
+	pthread_t	thread;
+	int			fds[2];
+
+	if (!xtc_pg_in_backend_fiber() || !open_done_pipe(fds))
+	{
+		fn(arg);
+		return;
+	}
+	call.done_fd = fds[1];
+	if (pthread_create(&thread, NULL, blocking_call_main, &call) == 0)
+	{
+		(void) pthread_detach(thread);
+		(void) xtc_pg_socket_poll(fds[0], 1, 0, -1);
+	}
+	else
+	{
+		close(fds[1]);
+		fn(arg);
+	}
+	close(fds[0]);
+}
+
 /* A call that xtc_pg_call_on_thread() makes. */
 typedef struct ThreadCall
 {
@@ -893,14 +979,7 @@ thread_call_main(void *ptr)
 	ThreadCall *call = (ThreadCall *) ptr;
 	int			done_fd = call->done_fd;
 
-#ifdef __linux__
-	/* Don't stay on the CPU that the loop we come from is pinned to. */
-	if (g_xtc_n_allowed_cpus > 0)
-		(void) pthread_setaffinity_np(pthread_self(),
-									  sizeof(g_xtc_allowed_cpus),
-									  &g_xtc_allowed_cpus);
-#endif
-
+	leave_loop_cpu();
 	call->fn(call->arg);
 
 	/* The fiber can free "call" once we have let go of it. */
@@ -957,11 +1036,7 @@ xtc_pg_call_on_thread(void (*fn) (void *arg), void (*cleanup) (void *arg),
 	}
 
 	call = (ThreadCall *) malloc(sizeof(ThreadCall));
-#ifdef __darwin__
-	if (call == NULL || pipe(fds) < 0)
-#else
-	if (call == NULL || pipe2(fds, O_CLOEXEC) < 0)
-#endif
+	if (call == NULL || !open_done_pipe(fds))
 	{
 		int			save_errno = errno;
 
@@ -972,11 +1047,6 @@ xtc_pg_call_on_thread(void (*fn) (void *arg), void (*cleanup) (void *arg),
 				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
 				 errmsg("could not start a thread: %m")));
 	}
-#ifdef __darwin__
-	(void) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-	(void) fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-#endif
-	(void) pg_set_noblock(fds[0]);
 
 	call->fn = fn;
 	call->cleanup = cleanup;

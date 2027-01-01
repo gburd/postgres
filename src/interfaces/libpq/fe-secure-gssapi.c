@@ -659,20 +659,15 @@ pqsecure_open_gss(PGconn *conn)
 	 * Call GSS init context, either with an empty input, or with a complete
 	 * packet from the server.
 	 */
-	major = gss_init_sec_context(&minor, conn->gcred, &conn->gctx,
-								 conn->gtarg_nam, GSS_C_NO_OID,
-								 gss_flags, 0, 0, &input, NULL,
-								 &output, NULL, NULL);
+	major = pg_GSS_init_sec_context(conn,
+									libpq_gettext("could not initiate GSSAPI security context"),
+									gss_flags, &input, &output);
 
 	/* GSS Init Sec Context uses the whole packet, so clear it */
 	PqGSSRecvLength = 0;
 
 	if (GSS_ERROR(major))
-	{
-		pg_GSS_error(libpq_gettext("could not initiate GSSAPI security context"),
-					 conn, major, minor);
 		return PGRES_POLLING_FAILED;
-	}
 
 	if (output.length == 0)
 	{

@@ -40,6 +40,7 @@ extern int	xtc_pg_socket_poll(int sock, int for_read, int for_write,
 extern void xtc_pg_call_on_thread(void (*fn) (void *arg),
 								  void (*cleanup) (void *arg),
 								  void *arg, uint32 wait_event_info);
+extern void xtc_pg_blocking_call(void (*fn) (void *arg), void *arg);
 extern void xtc_pg_notify_wait(struct xtc_notify *n);
 extern bool xtc_pg_yield_if_due(void);
 

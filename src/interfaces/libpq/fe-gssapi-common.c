@@ -54,6 +54,62 @@ pg_GSS_error(const char *mprefix, PGconn *conn,
 	appendPQExpBufferChar(&conn->errorMessage, '\n');
 }
 
+static void
+call_acquire_cred(void *arg)
+{
+	gss_cred_id_t *cred = (gss_cred_id_t *) arg;
+	OM_uint32	minor;
+
+	if (gss_acquire_cred(&minor, GSS_C_NO_NAME, 0, GSS_C_NO_OID_SET,
+						 GSS_C_INITIATE, cred, NULL, NULL) != GSS_S_COMPLETE)
+		*cred = GSS_C_NO_CREDENTIAL;
+}
+
+/* Arguments and result of a gss_init_sec_context() call */
+typedef struct
+{
+	PGconn	   *conn;
+	const char *mprefix;
+	OM_uint32	gss_flags;
+	gss_buffer_t input;
+	gss_buffer_t output;
+	OM_uint32	major;
+} InitSecContextCall;
+
+static void
+call_init_sec_context(void *arg)
+{
+	InitSecContextCall *call = (InitSecContextCall *) arg;
+	PGconn	   *conn = call->conn;
+	OM_uint32	minor;
+
+	call->major = gss_init_sec_context(&minor, conn->gcred, &conn->gctx,
+									   conn->gtarg_nam, GSS_C_NO_OID,
+									   call->gss_flags, 0,
+									   GSS_C_NO_CHANNEL_BINDINGS,
+									   call->input, NULL,
+									   call->output, NULL, NULL);
+
+	/* The library keeps the details of an error for this thread only. */
+	if (GSS_ERROR(call->major))
+		pg_GSS_error(call->mprefix, conn, call->major, minor);
+}
+
+/*
+ * Call gss_init_sec_context(), which can ask a KDC for a ticket, and return its
+ * major status.  Errors are added to conn->errorMessage, after mprefix.
+ */
+OM_uint32
+pg_GSS_init_sec_context(PGconn *conn, const char *mprefix,
+						OM_uint32 gss_flags, gss_buffer_t input,
+						gss_buffer_t output)
+{
+	InitSecContextCall call = {conn, mprefix, gss_flags, input, output, 0};
+
+	pg_blocking_call(call_init_sec_context, &call);
+	return call.major;
+}
+
 /*
  * Attempt to acquire credentials, and return the token if successful.
  * Return GSS_C_NO_CREDENTIAL if not.
@@ -61,8 +117,6 @@ pg_GSS_error(const char *mprefix, PGconn *conn,
 gss_cred_id_t
 pg_GSS_get_cred_cache(void)
 {
-	OM_uint32	major,
-				minor;
 	gss_cred_id_t cred = GSS_C_NO_CREDENTIAL;
 
 	if (pg_gss_credential_handler)
@@ -75,10 +129,7 @@ pg_GSS_get_cred_cache(void)
 			return (gss_cred_id_t) app_cred;
 	}
 
-	major = gss_acquire_cred(&minor, GSS_C_NO_NAME, 0, GSS_C_NO_OID_SET,
-							 GSS_C_INITIATE, &cred, NULL, NULL);
-	if (major != GSS_S_COMPLETE)
-		return GSS_C_NO_CREDENTIAL;
+	pg_blocking_call(call_acquire_cred, &cred);
 	return cred;
 }
 
