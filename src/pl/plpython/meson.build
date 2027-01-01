@@ -13,6 +13,7 @@ plpython_sources = files(
   'plpy_plpymodule.c',
   'plpy_procedure.c',
   'plpy_resultobject.c',
+  'plpy_session.c',
   'plpy_spi.c',
   'plpy_subxactobject.c',
   'plpy_typeio.c',
@@ -64,6 +65,7 @@ install_headers(
   'plpy_plpymodule.h',
   'plpy_procedure.h',
   'plpy_resultobject.h',
+  'plpy_session.h',
   'plpy_spi.h',
   'plpy_subxactobject.h',
   'plpy_typeio.h',
@@ -105,10 +107,8 @@ tests += {
   'bd': meson.current_build_dir(),
   'regress': {
     'sql': plpython_regress,
-    'regress_args': ['--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf')],
-    # Process-only modules need the fallback config, which a
-    # running server does not have.
-    'runningcheck': false,
+    'regress_args': plpython_regress_args,
+    'runningcheck': plpython_thread_safe,
   },
 }
 

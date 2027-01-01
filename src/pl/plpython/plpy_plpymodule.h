@@ -6,11 +6,8 @@
 #define PLPY_PLPYMODULE_H
 
 #include "plpython.h"
-#include "utils/hsearch.h"
 
-/* A hash table mapping sqlstates to exceptions, for speedy lookup */
-extern HTAB *PLy_spi_exceptions;
-
+extern PyObject *PLy_get_spi_exception(int sqlstate);
 
 PyMODINIT_FUNC PyInit_plpy(void);
 

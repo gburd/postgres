@@ -40,9 +40,7 @@ tests += {
   'bd': meson.current_build_dir(),
   'regress': {
     'sql': jsonb_plpython_regress,
-    'regress_args': ['--temp-config', files(meson.project_source_root() / 'src/test/regress/process_fallback.conf')],
-    # Process-only modules need the fallback config, which a
-    # running server does not have.
-    'runningcheck': false,
+    'regress_args': plpython_regress_args,
+    'runningcheck': plpython_thread_safe,
   },
 }

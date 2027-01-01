@@ -130,18 +130,10 @@
 	(&PgCurrentSessionTextSearchState()->last_used_config)
 #define PgCurrentPLpgSQLSessionStateRef() \
 	(&PgCurrentSessionExtensionModuleState()->plpgsql_state)
-#define PgCurrentPLpythonProcedureCacheRef() \
-	(&PgCurrentSessionExtensionModuleState()->plpython_procedure_cache)
+#define PgCurrentPLpythonSessionRef() \
+	(&PgCurrentSessionExtensionModuleState()->plpython_session)
 #define PgCurrentPLpythonMemoryContextRef() \
 	(&PgCurrentSessionExtensionModuleState()->plpython_memory_context)
-#define PgCurrentPLpythonResetRegisteredRef() \
-	(&PgCurrentSessionExtensionModuleState()->plpython_reset_registered)
-#define PgCurrentPLpythonExecutionContextsRef() \
-	(&PgCurrentSessionExtensionModuleState()->plpython_execution_contexts)
-#define PgCurrentPLpythonExplicitSubxactsRef() \
-	(&PgCurrentSessionExtensionModuleState()->plpython_explicit_subxacts)
-#define PgCurrentPLpythonGDRef() \
-	(&PgCurrentSessionExtensionModuleState()->plpython_gd)
 #define PgCurrentPLperlMemoryContextRef() \
 	(&PgCurrentSessionExtensionModuleState()->plperl_memory_context)
 #define PgCurrentPLperlInitedRef() \

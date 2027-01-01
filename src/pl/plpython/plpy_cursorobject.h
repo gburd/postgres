@@ -5,16 +5,16 @@
 #ifndef PLPY_CURSOROBJECT_H
 #define PLPY_CURSOROBJECT_H
 
+#include "plpy_session.h"
 #include "plpy_typeio.h"
 
 
 typedef struct PLyCursorObject
 {
 	PyObject_HEAD
-	char	   *portalname;
+	PLyResource *resource;		/* the portal; see PLy_resource_check() */
 	PLyDatumToOb result;
 	bool		closed;
-	MemoryContext mcxt;
 } PLyCursorObject;
 
 extern void PLy_cursor_init_type(void);

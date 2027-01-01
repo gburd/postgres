@@ -15,6 +15,7 @@
 #include "plpy_exec.h"
 #include "plpy_main.h"
 #include "plpy_procedure.h"
+#include "plpy_session.h"
 #include "utils/backend_runtime.h"
 #include "plpy_util.h"
 #include "utils/builtins.h"
@@ -39,8 +40,6 @@ typedef struct PLyStaticsEntry
 	PyObject   *statics;		/* the SD dictionary */
 } PLyStaticsEntry;
 
-static HTAB *PLy_statics_hash = NULL;
-
 static void PLy_procedure_create(PLyProcedure *proc,
 								 HeapTuple procTup,
 								 Oid fn_oid,
@@ -57,26 +56,20 @@ static void PLy_delete_callback(CachedFunction *cfunc);
 static void RemovePLyProcedureCache(void *arg);
 
 /*
- * Return this session's GD dict, creating it lazily on first use.  GD is
- * documented session-global (shared by all functions in a session); under the
- * threaded affine model each session owns its own GD so concurrent sessions on
- * a shared carrier do not clobber one another.  Must be called with the GIL
- * held (all PL entry points hold it -- see plpython3_call_handler).  Py_DECREF'd
- * at session reset (plpython_session_reset_callback).
+ * Get this session's GD dictionary.
  */
 static PyObject *
 PLy_session_gd(void)
 {
-	PyObject  **gdref = (PyObject **) PgCurrentPLpythonGDRef();
+	PLySession *session = PLy_session;
 
-	if (*gdref == NULL)
+	if (session->gd == NULL)
 	{
-		PLy_ensure_session_reset_callback();	/* register before the GD exists */
-		*gdref = PyDict_New();
-		if (*gdref == NULL)
+		session->gd = PyDict_New();
+		if (session->gd == NULL)
 			PLy_elog(ERROR, NULL);
 	}
-	return *gdref;
+	return session->gd;
 }
 
 
@@ -219,13 +212,18 @@ PLy_procedure_create(PLyProcedure *proc,
 	}
 
 	/* Create long-lived context that all procedure info will live in */
-	cxt = AllocSetContextCreate(TopMemoryContext,
-								"PL/Python function",
-								ALLOCSET_DEFAULT_SIZES);
+	cxt = AllocSetContextCreate(
+		PgRuntimeGetOwnedMemoryContextWithSizes(
+			PgCurrentPLpythonMemoryContextRef(),
+			"PL/Python session",
+			ALLOCSET_DEFAULT_SIZES),
+		"PL/Python function",
+		ALLOCSET_DEFAULT_SIZES);
 
 	oldcxt = MemoryContextSwitchTo(cxt);
 
 	proc->mcxt = cxt;
+	dlist_push_tail(&PLy_session->procedures, &proc->node);
 
 	PG_TRY();
 	{
@@ -382,12 +380,7 @@ PLy_procedure_compile(PLyProcedure *proc, const char *src)
 	if (proc->globals == NULL)
 		PLy_elog(ERROR, NULL);
 
-	/*
-	 * PyDict_Copy is shallow, so proc->globals["GD"] still references the ONE
-	 * process-global GD template dict from _PG_init.  Overwrite it with THIS
-	 * session's GD so GD is session-global, not process-global (SetItemString
-	 * INCREFs the session GD and DECREFs the previously-referenced template GD).
-	 */
+	/* The copy has the GD of the interpreter.  Each session has its own. */
 	PyDict_SetItemString(proc->globals, "GD", PLy_session_gd());
 
 	/*
@@ -436,17 +429,45 @@ PLy_procedure_compile(PLyProcedure *proc, const char *src)
 void
 PLy_procedure_delete(PLyProcedure *proc)
 {
-	/*
-	 * Take the GIL.  This also runs at transaction abort and when a session
-	 * ends, outside any call handler, where nobody has taken it yet.
-	 */
-	PyGILState_STATE gilstate = PyGILState_Ensure();
+	bool		entered;
 
-	Py_XDECREF(proc->code);
-	Py_XDECREF(proc->statics);
-	Py_XDECREF(proc->globals);
-	PyGILState_Release(gilstate);
+	/*
+	 * Nothing is left to do if the session has ended.  The memory context is
+	 * gone as well then.
+	 */
+	if (dlist_node_is_detached(&proc->node))
+		return;
+
+	entered = PLy_enter();
+	PLy_procedure_forget(proc);
+	PLy_leave(entered);
 	MemoryContextDelete(proc->mcxt);
+}
+
+/*
+ * Release the Python objects of a procedure.  The caller holds the GIL.
+ */
+void
+PLy_procedure_forget(PLyProcedure *proc)
+{
+	dlist_delete_thoroughly(&proc->node);
+	Py_CLEAR(proc->code);
+	Py_CLEAR(proc->statics);
+	Py_CLEAR(proc->globals);
+}
+
+/*
+ * Release all SD dictionaries of a session.
+ */
+void
+PLy_procedure_forget_statics(HTAB *statics_hash)
+{
+	HASH_SEQ_STATUS status;
+	PLyStaticsEntry *entry;
+
+	hash_seq_init(&status, statics_hash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+		Py_CLEAR(entry->statics);
 }
 
 static char *
@@ -543,19 +564,19 @@ PLy_procedure_get_statics(Oid fn_oid, Oid fn_rel)
 	PLyStaticsEntry *entry;
 	bool		found;
 
-	if (PLy_statics_hash == NULL)
+	if (PLy_session->statics_hash == NULL)
 	{
 		HASHCTL		ctl;
 
 		ctl.keysize = sizeof(PLyStaticsKey);
 		ctl.entrysize = sizeof(PLyStaticsEntry);
-		PLy_statics_hash = hash_create("PL/Python SD dictionaries", 32,
+		PLy_session->statics_hash = hash_create("PL/Python SD dictionaries", 32,
 									   &ctl, HASH_ELEM | HASH_BLOBS);
 	}
 
 	key.fn_oid = fn_oid;
 	key.fn_rel = fn_rel;
-	entry = hash_search(PLy_statics_hash, &key, HASH_ENTER, &found);
+	entry = hash_search(PLy_session->statics_hash, &key, HASH_ENTER, &found);
 	if (!found)
 		entry->statics = NULL;
 
@@ -584,7 +605,9 @@ PLy_delete_callback(CachedFunction *cfunc)
 	PLyProcedure *proc = (PLyProcedure *) cfunc;
 
 	Assert(proc->cfunc.use_count == 0);
-	Assert(proc->calldepth == 0);
+
+	/* A fatal error can end the session during a call. */
+	Assert(proc->calldepth == 0 || PLy_session == NULL);
 
 	PLy_procedure_delete(proc);
 }
@@ -608,6 +631,10 @@ static void
 RemovePLyProcedureCache(void *arg)
 {
 	PLyProcedureCache *pcache = (PLyProcedureCache *) arg;
+
+	/* The procedures are gone if the session has ended. */
+	if (PLy_session == NULL)
+		return;
 
 	/* Release any Python state left behind by an interrupted SRF */
 	PLy_function_cleanup_srfstate(pcache);

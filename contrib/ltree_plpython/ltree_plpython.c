@@ -7,7 +7,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "ltree_plpython",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PLPYTHON_MODULE_BACKEND_MODEL
 );
 
 /* Linkage to functions in plpython module */

@@ -641,6 +641,45 @@ SELECT * FROM multiout_simple_setof(3);
    <function>myfunc2</function>.  The exception is the data in the
    <varname>GD</varname> dictionary, as mentioned above.
   </para>
+
+  <para>
+   All sessions use the same Python interpreter, except those that connect to
+   <xref linkend="guc-process-port"/>.  This has some consequences:
+   <itemizedlist>
+    <listitem>
+     <para>
+      A module is loaded only once, and its variables are shared by all
+      sessions, including those of other users and in other databases.  Keep
+      data that belongs to a session in <varname>GD</varname> or
+      <varname>SD</varname>.
+     </para>
+    </listitem>
+
+    <listitem>
+     <para>
+      A plan or cursor can be used only in the session that created it.
+     </para>
+    </listitem>
+
+    <listitem>
+     <para>
+      Only one session can run Python code at a time.  Others can do so while
+      it waits for a query, and while an extension module has released
+      Python's global interpreter lock.  Sessions that take turns do so every
+      few milliseconds.  But a session whose thread is shared with one that
+      computes in Python has to wait until that one runs a query or is done.
+      And code that waits by other means than a query, such as
+      <function>time.sleep()</function> or a network connection, holds up all
+      sessions that share its thread, even those that do not use Python.
+      For much computation in Python, connect to
+      <xref linkend="guc-process-port"/> instead.
+     </para>
+    </listitem>
+   </itemizedlist>
+   This requires Python 3.12 or later (but not 3.14.0), built with the global
+   interpreter lock.  With others, PL/Python can be used only in sessions that
+   connect to <xref linkend="guc-process-port"/>.
+  </para>
  </sect1>
 
  <sect1 id="plpython-do">

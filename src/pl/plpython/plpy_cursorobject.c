@@ -17,7 +17,6 @@
 #include "plpy_resultobject.h"
 #include "plpy_spi.h"
 #include "plpy_util.h"
-#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 
 static PyObject *PLy_cursor_query(const char *query);
@@ -98,6 +97,7 @@ static PyObject *
 PLy_cursor_query(const char *query)
 {
 	PLyCursorObject *cursor;
+	PLyResource *resource;
 	PLyExecutionContext *exec_ctx = PLy_current_execution_context();
 	volatile MemoryContext oldcontext;
 	volatile ResourceOwner oldowner;
@@ -108,18 +108,11 @@ PLy_cursor_query(const char *query)
 	/* Workaround for Python issue 35810; no longer necessary in Python 3.8 */
 	Py_INCREF(PLy_CursorType);
 #endif
-	cursor->portalname = NULL;
 	cursor->closed = false;
-	cursor->mcxt = AllocSetContextCreate(
-		PgRuntimeGetOwnedMemoryContextWithSizes(
-			PgCurrentPLpythonMemoryContextRef(),
-			"PL/Python session",
-			ALLOCSET_DEFAULT_SIZES),
-		"PL/Python cursor context",
-		ALLOCSET_DEFAULT_SIZES);
+	resource = PLy_resource_new(&cursor->resource, "cursor");
 
 	/* Initialize for converting result tuples to Python */
-	PLy_input_setup_func(&cursor->result, cursor->mcxt,
+	PLy_input_setup_func(&cursor->result, resource->mcxt,
 						 RECORDOID, -1,
 						 exec_ctx->curr_proc);
 
@@ -135,6 +128,7 @@ PLy_cursor_query(const char *query)
 
 		pg_verifymbstr(query, strlen(query), false);
 
+		PLy_release_gil();
 		plan = SPI_prepare(query, 0, NULL);
 		if (plan == NULL)
 			elog(ERROR, "SPI_prepare failed: %s",
@@ -148,20 +142,23 @@ PLy_cursor_query(const char *query)
 			elog(ERROR, "SPI_cursor_open() failed: %s",
 				 SPI_result_code_string(SPI_result));
 
-		cursor->portalname = MemoryContextStrdup(cursor->mcxt, portal->name);
+		resource->portalname = MemoryContextStrdup(resource->mcxt, portal->name);
 
 		PinPortal(portal);
+		PLy_take_gil();
 
 		PLy_spi_subtransaction_commit(oldcontext, oldowner);
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
+		Py_DECREF(cursor);
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
 		return NULL;
 	}
 	PG_END_TRY();
 
-	Assert(cursor->portalname != NULL);
+	Assert(resource->portalname != NULL);
 	return (PyObject *) cursor;
 }
 
@@ -169,6 +166,7 @@ PyObject *
 PLy_cursor_plan(PyObject *ob, PyObject *args)
 {
 	PLyCursorObject *cursor;
+	PLyResource *resource;
 	volatile int nargs;
 	PLyPlanObject *plan;
 	PLyExecutionContext *exec_ctx = PLy_current_execution_context();
@@ -188,6 +186,8 @@ PLy_cursor_plan(PyObject *ob, PyObject *args)
 		nargs = 0;
 
 	plan = (PLyPlanObject *) ob;
+	if (!PLy_resource_check(plan->resource))
+		return NULL;
 
 	if (nargs != plan->nargs)
 	{
@@ -213,18 +213,11 @@ PLy_cursor_plan(PyObject *ob, PyObject *args)
 	/* Workaround for Python issue 35810; no longer necessary in Python 3.8 */
 	Py_INCREF(PLy_CursorType);
 #endif
-	cursor->portalname = NULL;
 	cursor->closed = false;
-	cursor->mcxt = AllocSetContextCreate(
-		PgRuntimeGetOwnedMemoryContextWithSizes(
-			PgCurrentPLpythonMemoryContextRef(),
-			"PL/Python session",
-			ALLOCSET_DEFAULT_SIZES),
-		"PL/Python cursor context",
-		ALLOCSET_DEFAULT_SIZES);
+	resource = PLy_resource_new(&cursor->resource, "cursor");
 
 	/* Initialize for converting result tuples to Python */
-	PLy_input_setup_func(&cursor->result, cursor->mcxt,
+	PLy_input_setup_func(&cursor->result, resource->mcxt,
 						 RECORDOID, -1,
 						 exec_ctx->curr_proc);
 
@@ -288,21 +281,24 @@ PLy_cursor_plan(PyObject *ob, PyObject *args)
 
 		MemoryContextSwitchTo(oldcontext);
 
-		portal = SPI_cursor_open(NULL, plan->plan, values, nulls,
+		PLy_release_gil();
+		portal = SPI_cursor_open(NULL, plan->resource->plan, values, nulls,
 								 exec_ctx->curr_proc->fn_readonly);
 		if (portal == NULL)
 			elog(ERROR, "SPI_cursor_open() failed: %s",
 				 SPI_result_code_string(SPI_result));
 
-		cursor->portalname = MemoryContextStrdup(cursor->mcxt, portal->name);
+		resource->portalname = MemoryContextStrdup(resource->mcxt, portal->name);
 
 		PinPortal(portal);
+		PLy_take_gil();
 
 		MemoryContextDelete(tmpcontext);
 		PLy_spi_subtransaction_commit(oldcontext, oldowner);
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		Py_DECREF(cursor);
 		/* Subtransaction abort will remove the tmpcontext */
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
@@ -310,7 +306,7 @@ PLy_cursor_plan(PyObject *ob, PyObject *args)
 	}
 	PG_END_TRY();
 
-	Assert(cursor->portalname != NULL);
+	Assert(resource->portalname != NULL);
 	return (PyObject *) cursor;
 }
 
@@ -320,25 +316,8 @@ PLy_cursor_dealloc(PLyCursorObject *self)
 #if PY_VERSION_HEX >= 0x03080000
 	PyTypeObject *tp = Py_TYPE(self);
 #endif
-	Portal		portal;
 
-	if (!self->closed)
-	{
-		portal = GetPortalByName(self->portalname);
-
-		if (PortalIsValid(portal))
-		{
-			UnpinPortal(portal);
-			SPI_cursor_close(portal);
-		}
-		self->closed = true;
-	}
-	if (self->mcxt)
-	{
-		MemoryContextDelete(self->mcxt);
-		self->mcxt = NULL;
-	}
-
+	PLy_resource_release(self->resource);
 	PyObject_Free(self);
 #if PY_VERSION_HEX >= 0x03080000
 	/* This was not needed before Python 3.8 (Python issue 35810) */
@@ -364,7 +343,10 @@ PLy_cursor_iternext(PyObject *self)
 		return NULL;
 	}
 
-	portal = GetPortalByName(cursor->portalname);
+	if (!PLy_resource_check(cursor->resource))
+		return NULL;
+
+	portal = GetPortalByName(cursor->resource->portalname);
 	if (!PortalIsValid(portal))
 	{
 		PLy_exception_set(PyExc_ValueError,
@@ -379,7 +361,9 @@ PLy_cursor_iternext(PyObject *self)
 
 	PG_TRY();
 	{
+		PLy_release_gil();
 		SPI_cursor_fetch(portal, true, 1);
+		PLy_take_gil();
 		if (SPI_processed == 0)
 		{
 			PyErr_SetNone(PyExc_StopIteration);
@@ -400,6 +384,7 @@ PLy_cursor_iternext(PyObject *self)
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
 		return NULL;
 	}
@@ -430,7 +415,10 @@ PLy_cursor_fetch(PyObject *self, PyObject *args)
 		return NULL;
 	}
 
-	portal = GetPortalByName(cursor->portalname);
+	if (!PLy_resource_check(cursor->resource))
+		return NULL;
+
+	portal = GetPortalByName(cursor->resource->portalname);
 	if (!PortalIsValid(portal))
 	{
 		PLy_exception_set(PyExc_ValueError,
@@ -449,7 +437,9 @@ PLy_cursor_fetch(PyObject *self, PyObject *args)
 
 	PG_TRY();
 	{
+		PLy_release_gil();
 		SPI_cursor_fetch(portal, true, count);
+		PLy_take_gil();
 
 		Py_DECREF(ret->status);
 		ret->status = PyLong_FromLong(SPI_OK_FETCH);
@@ -501,6 +491,7 @@ PLy_cursor_fetch(PyObject *self, PyObject *args)
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
 		return NULL;
 	}
@@ -516,8 +507,12 @@ PLy_cursor_close(PyObject *self, PyObject *unused)
 
 	if (!cursor->closed)
 	{
-		Portal		portal = GetPortalByName(cursor->portalname);
+		Portal		portal;
 
+		if (!PLy_resource_check(cursor->resource))
+			return NULL;
+
+		portal = GetPortalByName(cursor->resource->portalname);
 		if (!PortalIsValid(portal))
 		{
 			PLy_exception_set(PyExc_ValueError,
@@ -527,6 +522,7 @@ PLy_cursor_close(PyObject *self, PyObject *unused)
 
 		UnpinPortal(portal);
 		SPI_cursor_close(portal);
+		cursor->resource->portalname = NULL;
 		cursor->closed = true;
 	}
 

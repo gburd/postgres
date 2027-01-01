@@ -725,8 +725,7 @@ include_dir 'conf.d'
         linkend="guc-port"/>.  A connection to this port is served by an
         operating-system process of its own instead of a thread the server
         shares among sessions.  Only such a session can use a library that is
-        not marked as safe to run in a thread, for example that of
-        <application>PL/Python</application>.  It cannot use parallel workers.
+        not marked as safe to run in a thread.  It cannot use parallel workers.
        </para>
        <para>
         Autovacuum does not run in such a process.  It cannot analyze a table

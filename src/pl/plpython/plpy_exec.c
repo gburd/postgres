@@ -13,6 +13,7 @@
 #include "plpy_elog.h"
 #include "plpy_exec.h"
 #include "plpy_main.h"
+#include "plpy_session.h"
 #include "plpy_subxactobject.h"
 #include "plpy_util.h"
 #include "utils/fmgrprotos.h"
@@ -144,7 +145,10 @@ PLy_exec_function(FunctionCallInfo fcinfo, PLyProcedureCache *pcache)
 			}
 
 			/* Fetch next from iterator */
+			srfstate->running = true;
 			plrv = PyIter_Next(srfstate->iter);
+			srfstate->running = false;
+			PLy_report_interrupt();
 			if (plrv == NULL)
 			{
 				/* Iterator is exhausted or error happened */
@@ -360,14 +364,15 @@ PLy_function_cleanup_srfstate(PLyProcedureCache *pcache)
 
 	if (srfstate != NULL)
 	{
-		/*
-		 * Take the GIL.  This also runs at executor shutdown and transaction
-		 * abort, outside any call handler, where nobody has taken it yet.
-		 */
-		PyGILState_STATE gilstate = PyGILState_Ensure();
+		bool		entered = PLy_enter();
 
-		/* Release refcount on the iter, if we still have one */
-		Py_XDECREF(srfstate->iter);
+		/*
+		 * Release refcount on the iter, if we still have one.  But a fatal
+		 * error can end the session while it runs, and then it must not be
+		 * freed.
+		 */
+		if (!srfstate->running)
+			Py_XDECREF(srfstate->iter);
 		srfstate->iter = NULL;
 
 		/* And drop any saved args; we won't need them */
@@ -375,7 +380,7 @@ PLy_function_cleanup_srfstate(PLyProcedureCache *pcache)
 			PLy_function_drop_args(srfstate->savedargs);
 		srfstate->savedargs = NULL;
 
-		PyGILState_Release(gilstate);
+		PLy_leave(entered);
 
 		pfree(srfstate);
 		pcache->srfstate = NULL;
@@ -1162,7 +1167,6 @@ PLy_procedure_call(PLyProcedure *proc, const char *kargs, PyObject *vargs)
 	PyObject   *rv = NULL;
 	int volatile save_subxact_level = list_length(explicit_subtransactions);
 
-	PLy_AssertHoldsGIL();
 	PyDict_SetItemString(proc->globals, kargs, vargs);
 
 	PG_TRY();
@@ -1181,6 +1185,12 @@ PLy_procedure_call(PLyProcedure *proc, const char *kargs, PyObject *vargs)
 		PLy_abort_open_subtransactions(save_subxact_level);
 	}
 	PG_END_TRY();
+
+	if (PLy_session->interrupt != NULL)
+	{
+		Py_XDECREF(rv);
+		PLy_report_interrupt();
+	}
 
 	/* If the Python code returned an error, propagate it */
 	if (rv == NULL)

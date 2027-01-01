@@ -27,7 +27,4 @@ extern PLyExecutionContext *PLy_current_execution_context(void);
 /* Get the scratch memory context for specified execution context */
 extern MemoryContext PLy_get_scratch_context(PLyExecutionContext *context);
 
-/* free the session's Python state when it ends */
-extern void PLy_ensure_session_reset_callback(void);
-
 #endif							/* PLPY_MAIN_H */

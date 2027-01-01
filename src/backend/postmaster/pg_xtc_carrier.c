@@ -88,12 +88,6 @@ xtc_diag_write(int fd, const void *buf, size_t n)
 	(void) w;
 }
 
-/*
- * Fiber stack size.  libxtc's default of 64 kB is far below max_stack_depth;
- * use what platforms commonly give a process.
- */
-#define XTC_PG_FIBER_STACK	((size_t) 8 * 1024 * 1024)
-
 static xtc_app_t *g_xtc_app;
 static xtc_loop_t *g_xtc_loop;	/* loop 0 (single-loop mode, or the sup loop) */
 static xtc_exec_t *g_xtc_exec;	/* the N-loop executor when n_loops > 1, else NULL */

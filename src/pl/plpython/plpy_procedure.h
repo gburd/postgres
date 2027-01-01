@@ -5,8 +5,10 @@
 #ifndef PLPY_PROCEDURE_H
 #define PLPY_PROCEDURE_H
 
+#include "lib/ilist.h"
 #include "plpy_typeio.h"
 #include "utils/funccache.h"
+#include "utils/hsearch.h"
 
 
 /*
@@ -33,6 +35,7 @@ typedef struct PLySavedArgs
 typedef struct PLySRFState
 {
 	PyObject   *iter;			/* Python iterator producing results */
+	bool		running;		/* is the iterator being called? */
 	PLySavedArgs *savedargs;	/* function argument values */
 } PLySRFState;
 
@@ -49,6 +52,7 @@ typedef struct PLyProcedure
 
 	MemoryContext mcxt;			/* context holding this PLyProcedure and its
 								 * subsidiary data */
+	dlist_node	node;			/* in PLySession.procedures */
 	char	   *proname;		/* SQL name of procedure */
 	char	   *pyname;			/* Python name of procedure */
 	bool		fn_readonly;
@@ -93,5 +97,7 @@ extern char *PLy_procedure_name(PLyProcedure *proc);
 extern PLyProcedureCache *PLy_procedure_get(FunctionCallInfo fcinfo, bool forValidator);
 extern void PLy_procedure_compile(PLyProcedure *proc, const char *src);
 extern void PLy_procedure_delete(PLyProcedure *proc);
+extern void PLy_procedure_forget(PLyProcedure *proc);
+extern void PLy_procedure_forget_statics(HTAB *statics_hash);
 
 #endif							/* PLPY_PROCEDURE_H */

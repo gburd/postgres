@@ -16,6 +16,12 @@ struct PgCarrier;
 struct PgCurrentWorkSnapshot;
 struct xtc_notify;
 
+/*
+ * The size of each fiber's stack.  libxtc's default of 64 kB is far below
+ * max_stack_depth; use what platforms commonly give a process.
+ */
+#define XTC_PG_FIBER_STACK	((size_t) 8 * 1024 * 1024)
+
 typedef void (*xtc_carrier_entry_fn) (void *arg);
 
 /* starting the carrier, and fibers on it */

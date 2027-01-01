@@ -1446,6 +1446,8 @@ endif
 
 pyopt = get_option('plpython')
 python3_dep = not_found_dep
+plpython_thread_safe = true
+plpython_regress_args = []
 python_includespec = ''
 if not pyopt.disabled()
   pm = import('python')
@@ -1478,6 +1480,13 @@ if not pyopt.disabled()
   endif
 
   if python3_dep.found()
+    # Before Python 3.12, sessions that use it have to be processes.
+    if python3_inst.language_version().version_compare('<3.12')
+      plpython_thread_safe = false
+      plpython_regress_args = ['--temp-config',
+        files('src/test/regress/process_fallback.conf')]
+    endif
+
     command = [python, '-c', 'import sysconfig; print("-I" + sysconfig.get_config_var("INCLUDEPY"))']
     python_includespec = run_command(command, check: true).stdout().strip()
   endif

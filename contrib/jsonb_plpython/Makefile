@@ -12,9 +12,8 @@ EXTENSION = jsonb_plpython3u
 DATA = jsonb_plpython3u--1.0.sql
 
 REGRESS = jsonb_plpython
-# The tested module is not marked thread-safe, so run its sessions in
-# process-fallback backends.
-REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
+# Before Python 3.12, sessions that use it have to be processes.
+REGRESS_OPTS += $(if $(filter 3.2 3.3 3.4 3.5 3.6 3.7 3.8 3.9 3.10 3.11,$(python_version)),--temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf)
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

@@ -1726,13 +1726,8 @@ typedef PgExtensionPrivateState PgSessionExtensionPrivateState;
 typedef struct PgSessionExtensionModuleState
 {
 	void	   *plpgsql_state;
-	void	   *plpython_procedure_cache;
+	void	   *plpython_session;	/* see plpy_session.h */
 	MemoryContext plpython_memory_context;
-	bool		plpython_reset_registered;
-	/* state of PL/Python */
-	void	   *plpython_execution_contexts;	/* PLyExecutionContext * stack head */
-	List	   *plpython_explicit_subxacts;	/* explicit subxact stack head */
-	void	   *plpython_gd;				/* PyObject * session-global GD dict (lazy) */
 	MemoryContext plperl_memory_context;
 	bool		plperl_inited;
 	void	   *plperl_interp_hash;
@@ -3106,9 +3101,8 @@ extern PgSessionExtensionModuleState *PgCurrentSessionExtensionModuleState(void)
 extern void *PgSessionGetExtensionPrivateState(const char *key);
 extern void *PgSessionEnsureExtensionPrivateState(const char *key, Size size,
 												 PgSessionExtensionPrivateStateCleanup cleanup);
-extern void **PgCurrentPLpythonProcedureCacheRef(void);
+extern void **PgCurrentPLpythonSessionRef(void);
 extern MemoryContext *PgCurrentPLpythonMemoryContextRef(void);
-extern bool *PgCurrentPLpythonResetRegisteredRef(void);
 extern MemoryContext *PgCurrentPLperlMemoryContextRef(void);
 extern bool *PgCurrentPLperlInitedRef(void);
 extern void **PgCurrentPLperlInterpHashRef(void);

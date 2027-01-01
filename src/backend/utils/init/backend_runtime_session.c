@@ -1515,9 +1515,8 @@ PgSessionInitializeExtensionModuleState(PgSessionExtensionModuleState *extension
 	Assert(extension_modules != NULL);
 
 	extension_modules->plpgsql_state = NULL;
-	extension_modules->plpython_procedure_cache = NULL;
+	extension_modules->plpython_session = NULL;
 	extension_modules->plpython_memory_context = NULL;
-	extension_modules->plpython_reset_registered = false;
 	extension_modules->plperl_memory_context = NULL;
 	extension_modules->plperl_inited = false;
 	extension_modules->plperl_interp_hash = NULL;
@@ -3151,21 +3150,15 @@ PgCurrentPLpgSQLSessionStateRef(void)
 }
 
 void **
-PgCurrentPLpythonProcedureCacheRef(void)
+PgCurrentPLpythonSessionRef(void)
 {
-	return &PgCurrentSessionExtensionModuleState()->plpython_procedure_cache;
+	return &PgCurrentSessionExtensionModuleState()->plpython_session;
 }
 
 MemoryContext *
 PgCurrentPLpythonMemoryContextRef(void)
 {
 	return &PgCurrentSessionExtensionModuleState()->plpython_memory_context;
-}
-
-bool *
-PgCurrentPLpythonResetRegisteredRef(void)
-{
-	return &PgCurrentSessionExtensionModuleState()->plpython_reset_registered;
 }
 
 MemoryContext *

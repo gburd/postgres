@@ -18,9 +18,9 @@
 #include "plpy_planobject.h"
 #include "plpy_plpymodule.h"
 #include "plpy_resultobject.h"
+#include "plpy_session.h"
 #include "plpy_spi.h"
 #include "plpy_util.h"
-#include "utils/backend_runtime.h"
 #include "utils/memutils.h"
 
 static PyObject *PLy_spi_execute_query(char *query, long limit);
@@ -38,6 +38,7 @@ PyObject *
 PLy_spi_prepare(PyObject *self, PyObject *args)
 {
 	PLyPlanObject *plan;
+	PLyResource *resource;
 	PyObject   *list = NULL;
 	PyObject   *volatile optr = NULL;
 	char	   *query;
@@ -59,14 +60,8 @@ PLy_spi_prepare(PyObject *self, PyObject *args)
 	if ((plan = (PLyPlanObject *) PLy_plan_new()) == NULL)
 		return NULL;
 
-	plan->mcxt = AllocSetContextCreate(
-		PgRuntimeGetOwnedMemoryContextWithSizes(
-			PgCurrentPLpythonMemoryContextRef(),
-			"PL/Python session",
-			ALLOCSET_DEFAULT_SIZES),
-		"PL/Python plan context",
-		ALLOCSET_DEFAULT_SIZES);
-	oldcontext = MemoryContextSwitchTo(plan->mcxt);
+	resource = PLy_resource_new(&plan->resource, "plan");
+	oldcontext = MemoryContextSwitchTo(resource->mcxt);
 
 	nargs = list ? PySequence_Length(list) : 0;
 
@@ -83,6 +78,7 @@ PLy_spi_prepare(PyObject *self, PyObject *args)
 
 	PG_TRY();
 	{
+		SPIPlanPtr	spiplan;
 		int			i;
 
 		for (i = 0; i < nargs; i++)
@@ -123,25 +119,29 @@ PLy_spi_prepare(PyObject *self, PyObject *args)
 			optr = NULL;
 
 			plan->types[i] = typeId;
-			PLy_output_setup_func(&plan->args[i], plan->mcxt,
+			PLy_output_setup_func(&plan->args[i], resource->mcxt,
 								  typeId, typmod,
 								  exec_ctx->curr_proc);
 		}
 
 		pg_verifymbstr(query, strlen(query), false);
-		plan->plan = SPI_prepare(query, plan->nargs, plan->types);
-		if (plan->plan == NULL)
+		PLy_release_gil();
+		spiplan = SPI_prepare(query, plan->nargs, plan->types);
+		if (spiplan == NULL)
 			elog(ERROR, "SPI_prepare failed: %s",
 				 SPI_result_code_string(SPI_result));
 
 		/* transfer plan from procCxt to topCxt */
-		if (SPI_keepplan(plan->plan))
+		if (SPI_keepplan(spiplan))
 			elog(ERROR, "SPI_keepplan failed");
+		resource->plan = spiplan;
+		PLy_take_gil();
 
 		PLy_spi_subtransaction_commit(oldcontext, oldowner);
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		Py_DECREF(plan);
 		Py_XDECREF(optr);
 
@@ -150,7 +150,7 @@ PLy_spi_prepare(PyObject *self, PyObject *args)
 	}
 	PG_END_TRY();
 
-	Assert(plan->plan != NULL);
+	Assert(resource->plan != NULL);
 	return (PyObject *) plan;
 }
 
@@ -202,6 +202,8 @@ PLy_spi_execute_plan(PyObject *ob, PyObject *list, long limit)
 		nargs = 0;
 
 	plan = (PLyPlanObject *) ob;
+	if (!PLy_resource_check(plan->resource))
+		return NULL;
 
 	if (nargs != plan->nargs)
 	{
@@ -281,8 +283,10 @@ PLy_spi_execute_plan(PyObject *ob, PyObject *list, long limit)
 
 		MemoryContextSwitchTo(oldcontext);
 
-		rv = SPI_execute_plan(plan->plan, values, nulls,
+		PLy_release_gil();
+		rv = SPI_execute_plan(plan->resource->plan, values, nulls,
 							  exec_ctx->curr_proc->fn_readonly, limit);
+		PLy_take_gil();
 		ret = PLy_spi_execute_fetch_result(SPI_tuptable, SPI_processed, rv);
 
 		MemoryContextDelete(tmpcontext);
@@ -290,6 +294,7 @@ PLy_spi_execute_plan(PyObject *ob, PyObject *list, long limit)
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		/* Subtransaction abort will remove the tmpcontext */
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
 		return NULL;
@@ -325,13 +330,16 @@ PLy_spi_execute_query(char *query, long limit)
 		PLyExecutionContext *exec_ctx = PLy_current_execution_context();
 
 		pg_verifymbstr(query, strlen(query), false);
+		PLy_release_gil();
 		rv = SPI_execute(query, exec_ctx->curr_proc->fn_readonly, limit);
+		PLy_take_gil();
 		ret = PLy_spi_execute_fetch_result(SPI_tuptable, SPI_processed, rv);
 
 		PLy_spi_subtransaction_commit(oldcontext, oldowner);
 	}
 	PG_CATCH();
 	{
+		PLy_take_gil();
 		PLy_spi_subtransaction_abort(oldcontext, oldowner);
 		return NULL;
 	}
@@ -389,7 +397,7 @@ PLy_spi_execute_fetch_result(SPITupleTable *tuptable, uint64 rows, int status)
 		oldcontext = CurrentMemoryContext;
 		PG_TRY();
 		{
-			MemoryContext oldcontext2;
+			Size		desc_size;
 
 			if (rows)
 			{
@@ -426,15 +434,18 @@ PLy_spi_execute_fetch_result(SPITupleTable *tuptable, uint64 rows, int status)
 
 			/*
 			 * Save tuple descriptor for later use by result set metadata
-			 * functions.  Save it in TopMemoryContext so that it survives
-			 * outside of an SPI context.  We trust that PLy_result_dealloc()
-			 * will clean it up when the time is right.  (Do this as late as
-			 * possible, to minimize the number of ways the tupdesc could get
-			 * leaked due to errors.)
+			 * functions.  It belongs to the object, which another session can
+			 * free, so it cannot be in one of our memory contexts.  (Do this as
+			 * late as possible, to minimize the number of ways the tupdesc
+			 * could get leaked due to errors.)
 			 */
-			oldcontext2 = MemoryContextSwitchTo(TopMemoryContext);
-			result->tupdesc = CreateTupleDescCopy(tuptable->tupdesc);
-			MemoryContextSwitchTo(oldcontext2);
+			desc_size = TupleDescCopySize(tuptable->tupdesc);
+			result->tupdesc = PyMem_Malloc(desc_size);
+			if (result->tupdesc == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_OUT_OF_MEMORY),
+						 errmsg("out of memory")));
+			TupleDescCopySized(result->tupdesc, desc_size, tuptable->tupdesc);
 		}
 		PG_CATCH();
 		{
@@ -467,7 +478,9 @@ PLy_commit(PyObject *self, PyObject *args)
 
 	PG_TRY();
 	{
+		PLy_release_gil();
 		SPI_commit();
+		PLy_take_gil();
 
 		/* was cleared at transaction end, reset pointer */
 		exec_ctx->scratch_ctx = NULL;
@@ -475,8 +488,8 @@ PLy_commit(PyObject *self, PyObject *args)
 	PG_CATCH();
 	{
 		ErrorData  *edata;
-		PLyExceptionEntry *entry;
-		PyObject   *exc;
+
+		PLy_take_gil();
 
 		/* Save error info */
 		MemoryContextSwitchTo(oldcontext);
@@ -486,17 +499,8 @@ PLy_commit(PyObject *self, PyObject *args)
 		/* was cleared at transaction end, reset pointer */
 		exec_ctx->scratch_ctx = NULL;
 
-		/* Look up the correct exception */
-		entry = hash_search(PLy_spi_exceptions, &(edata->sqlerrcode),
-							HASH_FIND, NULL);
-
-		/*
-		 * This could be a custom error code, if that's the case fallback to
-		 * SPIError
-		 */
-		exc = entry ? entry->exc : PLy_exc_spi_error;
-		/* Make Python raise the exception */
-		PLy_spi_exception_set(exc, edata);
+		/* Make Python raise the correct exception */
+		PLy_spi_exception_set(PLy_get_spi_exception(edata->sqlerrcode), edata);
 		FreeErrorData(edata);
 
 		return NULL;
@@ -514,7 +518,9 @@ PLy_rollback(PyObject *self, PyObject *args)
 
 	PG_TRY();
 	{
+		PLy_release_gil();
 		SPI_rollback();
+		PLy_take_gil();
 
 		/* was cleared at transaction end, reset pointer */
 		exec_ctx->scratch_ctx = NULL;
@@ -522,8 +528,8 @@ PLy_rollback(PyObject *self, PyObject *args)
 	PG_CATCH();
 	{
 		ErrorData  *edata;
-		PLyExceptionEntry *entry;
-		PyObject   *exc;
+
+		PLy_take_gil();
 
 		/* Save error info */
 		MemoryContextSwitchTo(oldcontext);
@@ -533,17 +539,8 @@ PLy_rollback(PyObject *self, PyObject *args)
 		/* was cleared at transaction end, reset pointer */
 		exec_ctx->scratch_ctx = NULL;
 
-		/* Look up the correct exception */
-		entry = hash_search(PLy_spi_exceptions, &(edata->sqlerrcode),
-							HASH_FIND, NULL);
-
-		/*
-		 * This could be a custom error code, if that's the case fallback to
-		 * SPIError
-		 */
-		exc = entry ? entry->exc : PLy_exc_spi_error;
-		/* Make Python raise the exception */
-		PLy_spi_exception_set(exc, edata);
+		/* Make Python raise the correct exception */
+		PLy_spi_exception_set(PLy_get_spi_exception(edata->sqlerrcode), edata);
 		FreeErrorData(edata);
 
 		return NULL;
@@ -599,8 +596,6 @@ void
 PLy_spi_subtransaction_abort(MemoryContext oldcontext, ResourceOwner oldowner)
 {
 	ErrorData  *edata;
-	PLyExceptionEntry *entry;
-	PyObject   *exc;
 
 	/* Save error info */
 	MemoryContextSwitchTo(oldcontext);
@@ -612,17 +607,8 @@ PLy_spi_subtransaction_abort(MemoryContext oldcontext, ResourceOwner oldowner)
 	MemoryContextSwitchTo(oldcontext);
 	CurrentResourceOwner = oldowner;
 
-	/* Look up the correct exception */
-	entry = hash_search(PLy_spi_exceptions, &(edata->sqlerrcode),
-						HASH_FIND, NULL);
-
-	/*
-	 * This could be a custom error code, if that's the case fallback to
-	 * SPIError
-	 */
-	exc = entry ? entry->exc : PLy_exc_spi_error;
-	/* Make Python raise the exception */
-	PLy_spi_exception_set(exc, edata);
+	/* Make Python raise the correct exception */
+	PLy_spi_exception_set(PLy_get_spi_exception(edata->sqlerrcode), edata);
 	FreeErrorData(edata);
 }
 

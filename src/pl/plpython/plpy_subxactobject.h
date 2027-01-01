@@ -6,13 +6,14 @@
 #define PLPY_SUBXACTOBJECT
 
 #include "nodes/pg_list.h"
+#include "plpy_session.h"
 #include "plpython.h"
 #include "utils/backend_runtime.h"
 #include "utils/resowner.h"
 
-/* The session's list of nested explicit subtransactions. */
+/* a list of nested explicit subtransactions */
 #define explicit_subtransactions \
-	(*PgCurrentPLpythonExplicitSubxactsRef())
+	(PLy_session->explicit_subtransactions)
 
 
 typedef struct PLySubtransactionObject

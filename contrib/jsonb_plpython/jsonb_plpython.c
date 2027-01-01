@@ -11,7 +11,8 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "jsonb_plpython",
-					.version = PG_VERSION
+					.version = PG_VERSION,
+					PLPYTHON_MODULE_BACKEND_MODEL
 );
 
 /* for PLyObject_AsString in plpy_typeio.c */

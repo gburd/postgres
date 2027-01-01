@@ -29,6 +29,7 @@ OBJS = \
 	plpy_plpymodule.o \
 	plpy_procedure.o \
 	plpy_resultobject.o \
+	plpy_session.o \
 	plpy_spi.o \
 	plpy_subxactobject.o \
 	plpy_typeio.o \
@@ -48,6 +49,7 @@ INCS = 	plpython.h \
 	plpy_plpymodule.h \
 	plpy_procedure.h \
 	plpy_resultobject.h \
+	plpy_session.h \
 	plpy_spi.h \
 	plpy_subxactobject.h \
 	plpy_typeio.h \
@@ -100,9 +102,8 @@ REGRESS = \
 	plpython_subtransaction \
 	plpython_transaction \
 	plpython_drop
-# The tested module is not marked thread-safe, so run its sessions in
-# process-fallback backends.
-REGRESS_OPTS += --temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf
+# Before Python 3.12, sessions that use it have to be processes.
+REGRESS_OPTS += $(if $(filter 3.2 3.3 3.4 3.5 3.6 3.7 3.8 3.9 3.10 3.11,$(python_version)),--temp-config=$(top_srcdir)/src/test/regress/process_fallback.conf)
 
 include $(top_srcdir)/src/Makefile.shlib
 

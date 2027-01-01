@@ -503,9 +503,10 @@ typedef struct
  * module may run only in a backend that is its own OS process.
  *
  * PG_BACKEND_MODEL_THREAD_SAFE means that all of the module's mutable state
- * is per session or per runtime, and that the module holds no OS-thread-bound
- * state across a call into the server that can wait.  The session's fiber may
- * resume on another OS thread after any such wait.
+ * is per session or per runtime.  A session's fiber stays on its OS thread, but
+ * other sessions use that thread while it waits.  So state that a library keeps
+ * per thread has to be put back after any call into the server that can wait;
+ * see PgRuntimeRegisterWaitHooks().
  *
  * A backend that is a thread loads only modules marked THREAD_SAFE.  One that
  * is a process loads both.

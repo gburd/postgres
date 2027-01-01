@@ -72,11 +72,10 @@ PLy_plan_new(void)
 	Py_INCREF(PLy_PlanType);
 #endif
 
-	ob->plan = NULL;
+	ob->resource = NULL;
 	ob->nargs = 0;
 	ob->types = NULL;
 	ob->args = NULL;
-	ob->mcxt = NULL;
 
 	return (PyObject *) ob;
 }
@@ -94,16 +93,7 @@ PLy_plan_dealloc(PLyPlanObject *self)
 	PyTypeObject *tp = Py_TYPE(self);
 #endif
 
-	if (self->plan)
-	{
-		SPI_freeplan(self->plan);
-		self->plan = NULL;
-	}
-	if (self->mcxt)
-	{
-		MemoryContextDelete(self->mcxt);
-		self->mcxt = NULL;
-	}
+	PLy_resource_release(self->resource);
 
 	PyObject_Free(self);
 #if PY_VERSION_HEX >= 0x03080000

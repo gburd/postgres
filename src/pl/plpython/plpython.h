@@ -24,9 +24,11 @@
 #endif
 
 /*
- * Enable Python Limited API
+ * Enable Python Limited API, except in plpy_session.c
  */
+#ifndef PLPYTHON_FULL_API
 #define Py_LIMITED_API 0x03020000
+#endif
 
 /*
  * Pull in Python headers via a wrapper header, to control the scope of
@@ -35,14 +37,16 @@
 #include "plpython_system.h"
 
 /*
- * Assert that the calling thread holds the GIL.  PyGILState_Check() is not
- * part of the limited API this module builds against, so the check exists
- * only where the full API is visible.
+ * Can this Python run in backends that are fibers?  That needs sys.monitoring,
+ * which is new in 3.12, and the GIL.  And since 3.14, Python has to be told
+ * where the stack is, which 3.14.0 lacks a function for.
  */
-#if !defined(Py_LIMITED_API)
-#define PLy_AssertHoldsGIL() Assert(PyGILState_Check())
+#if PY_VERSION_HEX >= 0x030C0000 && !defined(Py_GIL_DISABLED) && \
+	!(PY_VERSION_HEX >= 0x030E0000 && PY_VERSION_HEX < 0x030E0100)
+#define PLPYTHON_THREAD_SAFE
+#define PLPYTHON_MODULE_BACKEND_MODEL PG_MODULE_MAGIC_BACKEND_MODEL_THREAD_SAFE
 #else
-#define PLy_AssertHoldsGIL() ((void) 0)
+#define PLPYTHON_MODULE_BACKEND_MODEL PG_MODULE_MAGIC_BACKEND_MODEL_PROCESS
 #endif
 
 /* define our text domain for translations */

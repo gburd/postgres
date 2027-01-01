@@ -28,6 +28,30 @@ for (1 .. 20)
 return $_SHARED{v};
 },
 	},
+	plpython3u => {
+		forever => '
+while True: pass',
+		stubborn => '
+while True:
+  try:
+    while True: pass
+  except BaseException: pass',
+		interleave => q{
+GD["v"] = i
+for k in range(20):
+  plpy.execute("select pg_sleep(0.005)")
+  if GD["v"] != i: plpy.error("saw %s" % GD["v"])
+return GD["v"]
+},
+		generate => '
+while True: yield 1',
+		import => '
+import sys
+if dir not in sys.path: sys.path.insert(0, dir)
+import slow_module
+return slow_module.x',
+		collect => 'DO LANGUAGE plpython3u $$import gc; gc.collect()$$',
+	},
 	pltcl => {
 		forever => 'while {1} {}',
 		stubborn => 'while {1} {catch {while {1} {incr x}}}',
@@ -63,9 +87,15 @@ foreach my $language (sort keys %languages)
 		);
 		skip "$language is not available", 1 if $available eq '0';
 
+		# Some builds of Perl and Python can be used only in a process.
+		my ($ret, $stdout, $stderr) =
+		  $node->psql('postgres', "CREATE EXTENSION $language");
+		skip "$language needs a process", 1
+		  if $stderr =~ /is not supported in the threaded backend runtime/;
+		is($ret, 0, "$language can be used in a thread");
+
 		$node->safe_psql(
 			'postgres', qq{
-CREATE EXTENSION $language;
 CREATE FUNCTION forever() RETURNS int LANGUAGE $language AS \$f\$$code->{forever}\$f\$;
 CREATE FUNCTION stubborn() RETURNS int LANGUAGE $language AS \$f\$$code->{stubborn}\$f\$;
 CREATE FUNCTION interleave(i int) RETURNS int LANGUAGE $language AS \$f\$$code->{interleave}\$f\$;
@@ -81,7 +111,7 @@ CREATE FUNCTION interleave(i int) RETURNS int LANGUAGE $language AS \$f\$$code->
 SELECT $function();
 });
 			my $timed_out;
-			my ($ret, $stdout) = $node->psql(
+			($ret, $stdout) = $node->psql(
 				'postgres', 'SELECT 1',
 				timeout => $PostgreSQL::Test::Utils::timeout_default,
 				timed_out => \$timed_out);
@@ -117,6 +147,30 @@ SELECT forever();
 		$node->safe_psql('postgres', "SELECT pg_terminate_backend($pid, 60000)");
 		$busy->{run}->finish;
 
+		# The same in the middle of a generator, which has to stay intact.
+		if (defined $code->{generate})
+		{
+			$node->safe_psql('postgres',
+				"CREATE FUNCTION generate() RETURNS SETOF int LANGUAGE $language AS \$f\$$code->{generate}\$f\$"
+			);
+			for (1 .. 5)
+			{
+				my $session = $node->background_psql('postgres', on_error_stop => 0);
+				$session->query_until(
+					qr/start/, q{
+\echo start
+SELECT count(*) FROM generate();
+});
+				usleep(50_000);
+				$node->safe_psql('postgres',
+					q{SELECT pg_terminate_backend(pid, 60000) FROM pg_stat_activity WHERE query LIKE '%FROM generate()%' AND pid <> pg_backend_pid()}
+				);
+				$session->{run}->finish;
+			}
+			is($node->safe_psql('postgres', $code->{collect} . '; SELECT 1'),
+				'1', "$language: sessions can be terminated in a generator");
+		}
+
 		# Each client checks what its own calls return.
 		$node->pgbench(
 			'--no-vacuum --client=12 --transactions=10',
@@ -132,6 +186,28 @@ SELECT 'got ' || :got || ' instead of ' || :i || 1/0;
 \endif
 }
 			});
+
+		# Sessions that import a module at once wait for a lock in Python, which
+		# one holds that may share their thread.
+		if (defined $code->{import})
+		{
+			my $dir = $node->basedir;
+			append_to_file("$dir/slow_module.py",
+				"x = 0\nfor i in range(1000000): x += 1\n");
+			$node->safe_psql('postgres',
+				"CREATE FUNCTION import_module(dir text) RETURNS int LANGUAGE $language AS \$f\$$code->{import}\$f\$"
+			);
+			$node->pgbench(
+				'--no-vacuum --client=6 --transactions=1',
+				0,
+				[qr/processed: 6\/6/],
+				[qr/^$/],
+				"$language: sessions can import a module at once",
+				{
+					"045_${language}_import" =>
+					  "SELECT import_module('$dir');"
+				});
+		}
 
 		# The interpreter goes away with the session.
 		$node->pgbench(

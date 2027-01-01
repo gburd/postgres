@@ -125,7 +125,7 @@ PLy_result_dealloc(PLyResultObject *self)
 	Py_XDECREF(self->status);
 	if (self->tupdesc)
 	{
-		FreeTupleDesc(self->tupdesc);
+		PyMem_Free(self->tupdesc);
 		self->tupdesc = NULL;
 	}
 

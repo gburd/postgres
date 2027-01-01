@@ -17,8 +17,6 @@
 #include "plpy_util.h"
 #include "utils/builtins.h"
 
-HTAB	   *PLy_spi_exceptions = NULL;
-
 
 static void PLy_add_exceptions(PyObject *plpy);
 static PyObject *PLy_create_exception(char *name,
@@ -51,6 +49,9 @@ static const ExceptionMap exception_map[] = {
 #include "spiexceptions.h"
 	{NULL, NULL, 0}
 };
+
+/* the exception objects for the above */
+static PyObject *PLy_spi_exceptions[lengthof(exception_map)];
 
 static PyMethodDef PLy_methods[] = {
 	/*
@@ -145,8 +146,6 @@ static void
 PLy_add_exceptions(PyObject *plpy)
 {
 	PyObject   *excmod;
-	HASHCTL		hash_ctl;
-
 	PLy_exc_error = PLy_create_exception("plpy.Error", NULL, NULL,
 										 "Error", plpy);
 	PLy_exc_fatal = PLy_create_exception("plpy.Fatal", NULL, NULL,
@@ -157,11 +156,6 @@ PLy_add_exceptions(PyObject *plpy)
 	excmod = PyModule_Create(&PLy_exc_module);
 	if (excmod == NULL)
 		PLy_elog(ERROR, "could not create the spiexceptions module");
-
-	hash_ctl.keysize = sizeof(int);
-	hash_ctl.entrysize = sizeof(PLyExceptionEntry);
-	PLy_spi_exceptions = hash_create("PL/Python SPI exceptions", 256,
-									 &hash_ctl, HASH_ELEM | HASH_BLOBS);
 
 	PLy_generate_spi_exceptions(excmod, PLy_exc_spi_error);
 
@@ -214,9 +208,6 @@ PLy_generate_spi_exceptions(PyObject *mod, PyObject *base)
 
 	for (i = 0; exception_map[i].name != NULL; i++)
 	{
-		bool		found;
-		PyObject   *exc;
-		PLyExceptionEntry *entry;
 		PyObject   *sqlstate;
 		PyObject   *dict = PyDict_New();
 
@@ -230,14 +221,25 @@ PLy_generate_spi_exceptions(PyObject *mod, PyObject *base)
 		PyDict_SetItemString(dict, "sqlstate", sqlstate);
 		Py_DECREF(sqlstate);
 
-		exc = PLy_create_exception(exception_map[i].name, base, dict,
-								   exception_map[i].classname, mod);
-
-		entry = hash_search(PLy_spi_exceptions, &exception_map[i].sqlstate,
-							HASH_ENTER, &found);
-		Assert(!found);
-		entry->exc = exc;
+		PLy_spi_exceptions[i] =
+			PLy_create_exception(exception_map[i].name, base, dict,
+								 exception_map[i].classname, mod);
 	}
+}
+
+/*
+ * Get the exception for an SQLSTATE.  There is none for a custom error code, in
+ * which case this returns SPIError.
+ */
+PyObject *
+PLy_get_spi_exception(int sqlstate)
+{
+	for (int i = 0; exception_map[i].name != NULL; i++)
+	{
+		if (exception_map[i].sqlstate == sqlstate)
+			return PLy_spi_exceptions[i];
+	}
+	return PLy_exc_spi_error;
 }
 
 

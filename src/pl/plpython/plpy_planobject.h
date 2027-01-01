@@ -5,18 +5,17 @@
 #ifndef PLPY_PLANOBJECT_H
 #define PLPY_PLANOBJECT_H
 
-#include "executor/spi.h"
+#include "plpy_session.h"
 #include "plpy_typeio.h"
 
 
 typedef struct PLyPlanObject
 {
 	PyObject_HEAD
-	SPIPlanPtr	plan;
+	PLyResource *resource;		/* the plan; see PLy_resource_check() */
 	int			nargs;
 	Oid		   *types;
 	PLyObToDatum *args;
-	MemoryContext mcxt;
 } PLyPlanObject;
 
 extern void PLy_plan_init_type(void);
