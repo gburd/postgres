@@ -516,7 +516,7 @@ GUCRecordResetColdFields(const struct config_generic *record)
 	(unconstify(struct config_generic *, (cold)->record))
 
 static bool
-GUCRecordVariableIsCurrentSessionOwned(const struct config_generic *record)
+GUCRecordVariableIsBackendOwned(const struct config_generic *record)
 {
 	const void *variable;
 
@@ -541,7 +541,8 @@ GUCRecordVariableIsCurrentSessionOwned(const struct config_generic *record)
 			pg_unreachable();
 	}
 
-	return PgCurrentSessionOwnsPointer(variable);
+	return PgCurrentSessionOwnsPointer(variable) ||
+		PgCurrentExecutionOwnsPointer(variable);
 }
 
 static bool
@@ -567,89 +568,42 @@ GUCThreadedBackendFileReload(GucSource source)
 }
 
 static bool
-GUCRecordHasAssignHook(const struct config_generic *record)
-{
-	switch (record->vartype)
-	{
-		case PGC_BOOL:
-			return record->_bool.assign_hook != NULL;
-		case PGC_INT:
-			return record->_int.assign_hook != NULL;
-		case PGC_REAL:
-			return record->_real.assign_hook != NULL;
-		case PGC_STRING:
-			return record->_string.assign_hook != NULL;
-		case PGC_ENUM:
-			return record->_enum.assign_hook != NULL;
-	}
-
-	pg_unreachable();
-}
-
-static bool
-GUCRecordHasShowHook(const struct config_generic *record)
-{
-	switch (record->vartype)
-	{
-		case PGC_BOOL:
-			return record->_bool.show_hook != NULL;
-		case PGC_INT:
-			return record->_int.show_hook != NULL;
-		case PGC_REAL:
-			return record->_real.show_hook != NULL;
-		case PGC_STRING:
-			return record->_string.show_hook != NULL;
-		case PGC_ENUM:
-			return record->_enum.show_hook != NULL;
-	}
-
-	pg_unreachable();
-}
-
-static bool
 GUCSetOptionNeedsThreadedLock(const struct config_generic *record)
 {
 	/*
-	 * Built-in GUC descriptors are immutable, while the current value,
-	 * reset/source metadata, and list membership live in PgSession-owned state.
-	 * A simple built-in GUC whose direct variable also lives in PgSession and
-	 * has no assign hook mutates only this logical backend's GUC state, so it
-	 * does not need the temporary process-wide GUC mutex.  Check hooks must not
-	 * be guarded merely because they are hooks: some validate against catalogs
-	 * and can wait on heavyweight locks, so holding the process-wide GUC mutex
-	 * across them can deadlock threaded sessions.
+	 * The descriptors of built-in settings never change, and the rest of what
+	 * there is to know about a setting belongs to the session.  If the
+	 * variable belongs to the backend too, then so does all that its hooks
+	 * change, and nothing is shared with other backends.
 	 *
-	 * Keep all ambiguous paths serialized: custom/extension records,
-	 * placeholders, assign-hook-backed records, execution-owned active
-	 * transaction GUCs, and records whose direct variable still points at
-	 * process-global storage.
+	 * Do not take the lock in that case, and not only because it is slow.  A
+	 * check hook can look at catalogs, and so wait for a heavyweight lock.
+	 * If its holder then needed this lock, the deadlock detector would not
+	 * see it.
+	 *
+	 * Settings of extensions, and variables that the whole server shares,
+	 * need the lock.
 	 */
-	if (GUCRecordIsCurrentSessionBuiltin(record) &&
-		GUCRecordVariableIsCurrentSessionOwned(record) &&
-		!GUCRecordHasAssignHook(record))
-		return false;
-
-	return true;
+	return !GUCRecordIsCurrentSessionBuiltin(record) ||
+		!GUCRecordVariableIsBackendOwned(record);
 }
 
 static bool
 GUCShowOptionNeedsThreadedLock(const struct config_generic *record)
 {
 	/*
-	 * Ordinary built-in GUC records share immutable descriptors, with their
-	 * direct-variable slots rebound through per-session state. Showing such a
-	 * record reads only this logical backend's state, so it need not serialize
-	 * with other threaded sessions.
-	 *
-	 * Keep hook-backed and custom/extension records under the runtime GUC
-	 * mutex. Show hooks can inspect subsystem state, and custom records may
-	 * still depend on extension code or shared module lifecycle.
+	 * Settings of extensions need the lock, because their hooks can depend on
+	 * state that the module shares.
 	 */
-	if (GUCRecordIsCurrentSessionBuiltin(record) &&
-		!GUCRecordHasShowHook(record))
-		return false;
+	if (!GUCRecordIsCurrentSessionBuiltin(record))
+		return true;
 
-	return true;
+	/*
+	 * Showing a built-in setting only reads, but when the configuration is
+	 * reloaded, a string that the server shares is freed and replaced.
+	 */
+	return record->vartype == PGC_STRING && record->context == PGC_SIGHUP &&
+		!GUCRecordVariableIsBackendOwned(record);
 }
 
 /*
@@ -1575,7 +1529,7 @@ reset_guc_record_at_backend_exit(struct config_generic *gconf)
 		 * set_string_field(): a string shared by the variable and reset fields
 		 * must be freed once, not twice.
 		 */
-		if (GUCRecordVariableIsCurrentSessionOwned(gconf))
+		if (GUCRecordVariableIsBackendOwned(gconf))
 		{
 			char	   *varval = *GUC_VARIABLE_STRING(gconf);
 
@@ -2762,8 +2716,6 @@ InitializeGUCOptions(void)
 void
 InitializeThreadedSessionGUCOptions(void)
 {
-	bool		locked;
-
 	/*
 	 * Thread entry initializes GUC state before runtime installation so early
 	 * fallback state can be adopted into PgSession.  InitPostgres() can reach
@@ -2772,33 +2724,36 @@ InitializeThreadedSessionGUCOptions(void)
 	if (guc_variables != NULL)
 		return;
 
-	locked = ThreadedGUCLock();
-	PG_TRY();
+	/*
+	 * Apart from the settings of extensions, this changes only what belongs to
+	 * the session, and so needs no lock.
+	 */
+	build_guc_variables();
+
+	RebindSessionGUCVariablePointers();
+	InitializeThreadedSessionReboundGUCOptions();
+
+	if (num_preload_custom_gucs > 0)
 	{
-		if (guc_variables != NULL)
-			goto done;
+		bool		locked = ThreadedGUCLock();
 
-		build_guc_variables();
-
-		RebindSessionGUCVariablePointers();
-		InitializeThreadedSessionReboundGUCOptions();
-
-		SeedPreloadCustomGUCs();
-
-		/* Install descriptors before reserving names or replaying settings. */
-		Assert(reserved_class_prefix == NIL);
-		reserved_class_prefix =
-			CopyGUCPrefixes(preload_reserved_prefixes, GUCMemoryContext);
-
-		InitializeThreadedSessionCompatibilityGUCOptions();
-done:
-		;
+		PG_TRY();
+		{
+			SeedPreloadCustomGUCs();
+		}
+		PG_FINALLY();
+		{
+			ThreadedGUCUnlock(locked);
+		}
+		PG_END_TRY();
 	}
-	PG_FINALLY();
-	{
-		ThreadedGUCUnlock(locked);
-	}
-	PG_END_TRY();
+
+	/* Install descriptors before reserving names or replaying settings. */
+	Assert(reserved_class_prefix == NIL);
+	reserved_class_prefix =
+		CopyGUCPrefixes(preload_reserved_prefixes, GUCMemoryContext);
+
+	InitializeThreadedSessionCompatibilityGUCOptions();
 }
 
 void
@@ -2807,14 +2762,10 @@ InitializeThreadedSessionRequiredGUCOptions(void)
 	static const char *const compatibility_options[] = {
 		"client_encoding",
 	};
-	bool		locked;
 
 	if (guc_variables == NULL)
 		return;
 
-	locked = ThreadedGUCLock();
-	PG_TRY();
-	{
 	/*
 	 * RebindSessionGUCVariablePointers() can be called before the final
 	 * PgSession is installed, so the pointer-change pass used during early GUC
@@ -2852,12 +2803,6 @@ InitializeThreadedSessionRequiredGUCOptions(void)
 		if (*GUC_VARIABLE_STRING(gconf) == NULL)
 			InitializeOneGUCOption(gconf);
 	}
-	}
-	PG_FINALLY();
-	{
-		ThreadedGUCUnlock(locked);
-	}
-	PG_END_TRY();
 }
 
 static const void *

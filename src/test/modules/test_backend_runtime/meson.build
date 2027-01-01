@@ -60,6 +60,7 @@ tests += {
       't/040_client_connection_check.pl',
       't/041_timeout_during_io.pl',
       't/042_timezone_abbrev_reload.pl',
+      't/043_settings_lock_deadlock.pl',
     ],
   },
 }

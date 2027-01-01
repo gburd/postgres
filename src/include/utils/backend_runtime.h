@@ -3080,6 +3080,7 @@ extern PGDLLIMPORT PgRuntimeResumeHook pg_runtime_resume_hook;
 extern void PgRuntimeSaveCurrentWork(PgCurrentWorkSnapshot *snap);
 extern void PgRuntimeRestoreCurrentWork(const PgCurrentWorkSnapshot *snap);
 extern bool PgCurrentSessionOwnsPointer(const void *ptr);
+extern bool PgCurrentExecutionOwnsPointer(const void *ptr);
 extern bool PgCurrentOrEarlySessionOwnsPointer(const void *ptr);
 extern void PgBackendResetClosedState(PgBackend *backend);
 extern MemoryContext PgSessionGetDynamicLibraryMemoryContext(PgSession *session);

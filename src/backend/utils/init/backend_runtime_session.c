@@ -2125,6 +2125,16 @@ PgCurrentSessionOwnsPointer(const void *ptr)
 }
 
 bool
+PgCurrentExecutionOwnsPointer(const void *ptr)
+{
+	uintptr_t	address = (uintptr_t) ptr;
+	uintptr_t	start = (uintptr_t) CurrentPgExecution;
+
+	return CurrentPgExecution != NULL && ptr != NULL &&
+		address >= start && address < start + sizeof(PgExecution);
+}
+
+bool
 PgCurrentOrEarlySessionOwnsPointer(const void *ptr)
 {
 	uintptr_t	address;
