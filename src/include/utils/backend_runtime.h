@@ -521,6 +521,7 @@ typedef struct PgBackendAutovacuumState
 	volatile sig_atomic_t got_sigusr2;
 	TransactionId recent_xid;
 	MultiXactId recent_multi;
+	int			max_workers_seen;
 	int			default_freeze_min_age;
 	int			default_freeze_table_age;
 	int			default_multixact_freeze_min_age;
@@ -2217,7 +2218,6 @@ struct PgCarrier
 	int			threaded_guc_mutex_depth;
 	int			threaded_reloptions_mutex_depth;
 	int			threaded_dfmgr_mutex_depth;
-	bool		threaded_guc_file_reload;	/* applying the config file */
 };
 
 struct PgBackend
@@ -2528,7 +2528,6 @@ extern slist_head *PgCurrentGUCReportListRef(void);
 extern bool *PgCurrentGUCReportingEnabledRef(void);
 extern int *PgCurrentGUCNestLevelRef(void);
 extern int *PgCurrentThreadedGUCMutexDepthRef(void);
-extern bool *PgCurrentThreadedGUCFileReloadRef(void);
 extern int *PgCurrentThreadedRelOptionsMutexDepthRef(void);
 extern int *PgCurrentThreadedDfmgrMutexDepthRef(void);
 extern void **PgCurrentBackendThreadStartRef(void);
@@ -3487,9 +3486,6 @@ pg_noreturn extern void PgSessionRun(PgSession *session);
 #define PgCurrentThreadedGUCMutexDepthRef() \
 	PG_RUNTIME_CURRENT_CARRIER_FIELD_REF(PgCurrentThreadedGUCMutexDepthRef, \
 										 threaded_guc_mutex_depth)
-#define PgCurrentThreadedGUCFileReloadRef() \
-	PG_RUNTIME_CURRENT_CARRIER_FIELD_REF(PgCurrentThreadedGUCFileReloadRef, \
-										 threaded_guc_file_reload)
 #define PgCurrentThreadedRelOptionsMutexDepthRef() \
 	PG_RUNTIME_CURRENT_CARRIER_FIELD_REF(PgCurrentThreadedRelOptionsMutexDepthRef, \
 										 threaded_reloptions_mutex_depth)

@@ -2790,7 +2790,9 @@ assign_syslog_ident(const char *newval, void *extra)
 			closelog();
 			openlog_done = false;
 		}
-		free(syslog_ident);
+		/* Backends that are fibers can be using it. */
+		if (!PostmasterThreadCarriersStarted())
+			free(syslog_ident);
 		syslog_ident = strdup(newval);
 		/* if the strdup fails, we will cope in write_syslog() */
 	}

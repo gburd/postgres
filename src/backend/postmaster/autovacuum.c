@@ -174,6 +174,10 @@ int			Log_autoanalyze_min_duration = 600000;
 #define recentMulti \
 	(PgCurrentAutovacuumState()->recent_multi)
 
+/* autovacuum_max_workers when the launcher last looked at it */
+#define max_workers_seen \
+	(PgCurrentAutovacuumState()->max_workers_seen)
+
 /* Default freeze ages to use for autovacuum (varies by database) */
 #define default_freeze_min_age \
 	(PgCurrentAutovacuumState()->default_freeze_min_age)
@@ -636,6 +640,8 @@ AutoVacLauncherMain(const void *startup_data, size_t startup_data_len)
 	 */
 	rebuild_database_list(InvalidOid);
 
+	max_workers_seen = autovacuum_max_workers;
+
 	/* loop until shutdown request */
 	while (!ShutdownRequestPending)
 	{
@@ -840,8 +846,6 @@ ProcessAutoVacLauncherInterrupts(void)
 
 	if (ConfigReloadPending)
 	{
-		int			autovacuum_max_workers_prev = autovacuum_max_workers;
-
 		ConfigReloadPending = false;
 		ProcessConfigFile(PGC_SIGHUP);
 
@@ -852,10 +856,15 @@ ProcessAutoVacLauncherInterrupts(void)
 		/*
 		 * If autovacuum_max_workers changed, emit a WARNING if
 		 * autovacuum_worker_slots < autovacuum_max_workers.  If it didn't
-		 * change, skip this to avoid too many repeated log messages.
+		 * change, skip this to avoid too many repeated log messages.  Compare
+		 * with what we saw last, because if we are a fiber, the postmaster has
+		 * changed the variable already.
 		 */
-		if (autovacuum_max_workers_prev != autovacuum_max_workers)
+		if (max_workers_seen != autovacuum_max_workers)
+		{
+			max_workers_seen = autovacuum_max_workers;
 			check_av_worker_gucs();
+		}
 
 		/* rebuild the list in case the naptime changed */
 		rebuild_database_list(InvalidOid);

@@ -55,6 +55,7 @@
 #include "parser/parse_expr.h"
 #include "parser/scansup.h"
 #include "port/pg_bitutils.h"
+#include "postmaster/postmaster.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
@@ -545,26 +546,43 @@ GUCRecordVariableIsBackendOwned(const struct config_generic *record)
 		PgCurrentExecutionOwnsPointer(variable);
 }
 
+static bool GUCVariableIsProcessGlobal(struct config_generic *record);
+
+/*
+ * Is this a setting whose variable belongs to the postmaster?
+ *
+ * That is so if the whole server has one variable, and only the postmaster can
+ * change what it is set to.  A backend that is a fiber has its own record of
+ * the setting, but must not assign the variable, or call the assign hook.  It
+ * can be behind: what it assigns can be a value that the postmaster has
+ * replaced already, or one from its own environment.
+ */
 static bool
-GUCThreadedBackendReplayActive(bool is_reload)
+GUCVariableBelongsToPostmaster(struct config_generic *record)
 {
-	return is_reload &&
-		IsUnderPostmaster &&
-		CurrentPgCarrier != NULL &&
-		CurrentPgCarrier->kind == PG_CARRIER_THREAD;
+	return record->context <= PGC_SIGHUP && GUCVariableIsProcessGlobal(record);
+}
+
+/* May the caller assign the setting's variable? */
+static bool
+GUCMayAssignVariable(struct config_generic *record)
+{
+	return !IsUnderPostmaster ||
+		CurrentPgCarrier == NULL ||
+		CurrentPgCarrier->kind != PG_CARRIER_THREAD ||
+		!GUCVariableBelongsToPostmaster(record);
 }
 
 /*
- * Is a threaded backend applying the config file?  That covers a value read
- * from the file and the reset to the default of a value removed from it.
+ * Can backends that are fibers be using the setting's present value?  They read
+ * it without a lock, so if it is a string, or if there is an "extra" struct, it
+ * cannot be freed when the postmaster assigns another.
  */
 static bool
-GUCThreadedBackendFileReload(GucSource source)
+GUCValueMayBeInUse(struct config_generic *record)
 {
-	return (source == PGC_S_FILE || *PgCurrentThreadedGUCFileReloadRef()) &&
-		IsUnderPostmaster &&
-		CurrentPgCarrier != NULL &&
-		CurrentPgCarrier->kind == PG_CARRIER_THREAD;
+	return !IsUnderPostmaster && PostmasterThreadCarriersStarted() &&
+		GUCVariableBelongsToPostmaster(record);
 }
 
 static bool
@@ -595,15 +613,7 @@ GUCShowOptionNeedsThreadedLock(const struct config_generic *record)
 	 * Settings of extensions need the lock, because their hooks can depend on
 	 * state that the module shares.
 	 */
-	if (!GUCRecordIsCurrentSessionBuiltin(record))
-		return true;
-
-	/*
-	 * Showing a built-in setting only reads, but when the configuration is
-	 * reloaded, a string that the server shares is freed and replaced.
-	 */
-	return record->vartype == PGC_STRING && record->context == PGC_SIGHUP &&
-		!GUCRecordVariableIsBackendOwned(record);
+	return !GUCRecordIsCurrentSessionBuiltin(record);
 }
 
 /*
@@ -769,8 +779,6 @@ static int	guc_custom_variable_count(void);
 static HTAB *ensure_guc_custom_hashtab(int nelem);
 static void InitializeGUCVariableStatePointers(void);
 static void InitializeGUCOptionsFromEnvironment(void);
-static bool GUCStringVariableIsProcessGlobal(const struct config_generic *record);
-static bool GUCVariableIsProcessGlobal(struct config_generic *record);
 static void InitializeOneGUCOption(struct config_generic *gconf);
 static void InitializeOneGUCOptionResetMetadata(struct config_generic *gconf);
 static const void *GUCOptionVariablePointer(struct config_generic *gconf);
@@ -1048,30 +1056,17 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 				stack->source = PGC_S_DEFAULT;
 		}
 
-		/*
-		 * Now we can re-apply the wired-in default (i.e., the boot_val).  In
-		 * a threaded backend this is part of the reload, which the
-		 * postmaster applies to process-global values itself.
-		 */
-		*PgCurrentThreadedGUCFileReloadRef() = true;
-		PG_TRY();
+		/* Now we can re-apply the wired-in default (i.e., the boot_val) */
+		if (set_config_option(gconf->name, NULL,
+							  context, PGC_S_DEFAULT,
+							  GUC_ACTION_SET, true, 0, false) > 0)
 		{
-			if (set_config_option(gconf->name, NULL,
-								  context, PGC_S_DEFAULT,
-								  GUC_ACTION_SET, true, 0, false) > 0)
-			{
-				/* Log the change if appropriate */
-				if (context == PGC_SIGHUP)
-					ereport(elevel,
-							(errmsg("parameter \"%s\" removed from configuration file, reset to default",
-									gconf->name)));
-			}
+			/* Log the change if appropriate */
+			if (context == PGC_SIGHUP)
+				ereport(elevel,
+						(errmsg("parameter \"%s\" removed from configuration file, reset to default",
+								gconf->name)));
 		}
-		PG_FINALLY();
-		{
-			*PgCurrentThreadedGUCFileReloadRef() = false;
-		}
-		PG_END_TRY();
 	}
 	if (guc_hashtab != NULL)
 	{
@@ -1118,25 +1113,16 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 			}
 
 			/* Now we can re-apply the wired-in default (i.e., the boot_val) */
-			*PgCurrentThreadedGUCFileReloadRef() = true;
-			PG_TRY();
+			if (set_config_option(gconf->name, NULL,
+								  context, PGC_S_DEFAULT,
+								  GUC_ACTION_SET, true, 0, false) > 0)
 			{
-				if (set_config_option(gconf->name, NULL,
-									  context, PGC_S_DEFAULT,
-									  GUC_ACTION_SET, true, 0, false) > 0)
-				{
-					/* Log the change if appropriate */
-					if (context == PGC_SIGHUP)
-						ereport(elevel,
-								(errmsg("parameter \"%s\" removed from configuration file, reset to default",
-										gconf->name)));
-				}
+				/* Log the change if appropriate */
+				if (context == PGC_SIGHUP)
+					ereport(elevel,
+							(errmsg("parameter \"%s\" removed from configuration file, reset to default",
+									gconf->name)));
 			}
-			PG_FINALLY();
-			{
-				*PgCurrentThreadedGUCFileReloadRef() = false;
-			}
-			PG_END_TRY();
 		}
 	}
 
@@ -1427,6 +1413,11 @@ static void
 set_string_field(struct config_generic *conf, char **field, char *newval)
 {
 	char	   *oldval = *field;
+	bool		in_use = GUCValueMayBeInUse(conf);
+
+	/* Whoever sees the pointer must see the string. */
+	if (in_use)
+		pg_write_barrier();
 
 	/* Do the assignment */
 	*field = newval;
@@ -1437,7 +1428,7 @@ set_string_field(struct config_generic *conf, char **field, char *newval)
 	 * The value may have been allocated by the postmaster, before this
 	 * session existed.  Free only what this session allocated.
 	 */
-	if (oldval && !string_field_used(conf, oldval))
+	if (oldval && !in_use && !string_field_used(conf, oldval))
 		guc_free_if_current_context(oldval);
 }
 
@@ -1481,7 +1472,8 @@ set_extra_field(struct config_generic *gconf, void **field, void *newval)
 	 * any session existed), so a session must only reclaim what its own
 	 * GUCMemoryContext owns -- see the ownership note there.
 	 */
-	if (oldval && !extra_field_used(gconf, oldval))
+	if (oldval && !GUCValueMayBeInUse(gconf) &&
+		!extra_field_used(gconf, oldval))
 		guc_free_if_current_context(oldval);
 }
 
@@ -2200,8 +2192,8 @@ static int num_preload_custom_gucs = 0;
 static List *preload_reserved_prefixes = NIL;
 
 /*
- * Does a string GUC's variable live in process-global storage that the
- * postmaster's own GUC state maintains?  That holds for a built-in GUC whose
+ * Does a GUC's variable live in process-global storage that the postmaster's
+ * own GUC state maintains?  That holds for a built-in GUC whose
  * variable has not been moved into the session, and for a custom GUC of a
  * shared_preload_libraries module without a session accessor, whose
  * SeedPreloadCustomGUCs() copy shares the postmaster's variable.
@@ -2212,31 +2204,6 @@ static List *preload_reserved_prefixes = NIL;
  * with storage every session shares (a static, or runtime extension state);
  * define_custom_variable() does not yet give those strings a lifetime beyond
  * the defining session.
- */
-static bool
-GUCStringVariableIsProcessGlobal(const struct config_generic *record)
-{
-	char	  **variable = GUC_VARIABLE_STRING(record);
-
-	if (PgCurrentOrEarlySessionOwnsPointer(variable))
-		return false;
-	if (GUCRecordIsCurrentSessionBuiltin(record))
-		return true;
-
-	for (int i = 0; i < num_preload_custom_gucs; i++)
-	{
-		const struct config_generic *tmpl = preload_custom_gucs[i];
-
-		if (tmpl->vartype == PGC_STRING && GUC_VARIABLE_STRING(tmpl) == variable)
-			return true;
-	}
-
-	return false;
-}
-
-/*
- * Like GUCStringVariableIsProcessGlobal(), but for a GUC of any type: does
- * its variable live in storage every session in the process shares?
  */
 static bool
 GUCVariableIsProcessGlobal(struct config_generic *record)
@@ -5312,11 +5279,14 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (conf->assign_hook)
-						conf->assign_hook(newval, newextra);
-					*GUC_VARIABLE_BOOL(record) = newval;
-					set_extra_field(record, GUC_EXTRA_REF(record),
-									newextra);
+					if (GUCMayAssignVariable(record))
+					{
+						if (conf->assign_hook)
+							conf->assign_hook(newval, newextra);
+						*GUC_VARIABLE_BOOL(record) = newval;
+						set_extra_field(record, GUC_EXTRA_REF(record),
+										newextra);
+					}
 					set_guc_source(record, source);
 					GUC_SCONTEXT(record) = context;
 					GUC_SROLE(record) = srole;
@@ -5408,11 +5378,14 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (conf->assign_hook)
-						conf->assign_hook(newval, newextra);
-					*GUC_VARIABLE_INT(record) = newval;
-					set_extra_field(record, GUC_EXTRA_REF(record),
-									newextra);
+					if (GUCMayAssignVariable(record))
+					{
+						if (conf->assign_hook)
+							conf->assign_hook(newval, newextra);
+						*GUC_VARIABLE_INT(record) = newval;
+						set_extra_field(record, GUC_EXTRA_REF(record),
+										newextra);
+					}
 					set_guc_source(record, source);
 					GUC_SCONTEXT(record) = context;
 					GUC_SROLE(record) = srole;
@@ -5504,11 +5477,14 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (conf->assign_hook)
-						conf->assign_hook(newval, newextra);
-					*GUC_VARIABLE_REAL(record) = newval;
-					set_extra_field(record, GUC_EXTRA_REF(record),
-									newextra);
+					if (GUCMayAssignVariable(record))
+					{
+						if (conf->assign_hook)
+							conf->assign_hook(newval, newextra);
+						*GUC_VARIABLE_REAL(record) = newval;
+						set_extra_field(record, GUC_EXTRA_REF(record),
+										newextra);
+					}
 					set_guc_source(record, source);
 					GUC_SCONTEXT(record) = context;
 					GUC_SROLE(record) = srole;
@@ -5552,26 +5528,8 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 				GucContext	orig_context = context;
 				GucSource	orig_source = source;
 				Oid			orig_srole = srole;
-				bool		assign_variable;
 
 #define newval (newval_union.stringval)
-
-				/*
-				 * A threaded backend must never point a string GUC's
-				 * process-global variable at a string allocated in its own
-				 * session's GUC context: the session frees that context when
-				 * it ends, and every other session reads the same global.
-				 * That can happen when a backend replays another process's
-				 * non-default GUCs into its copied GUC table, or when it
-				 * rereads the config file on SIGHUP, which the postmaster
-				 * thread already applies to the shared values.  Any other
-				 * string variable belongs to this session or to a module
-				 * loaded in this backend, and must be assigned.
-				 */
-				assign_variable =
-					!(GUCThreadedBackendReplayActive(is_reload) ||
-					  GUCThreadedBackendFileReload(source)) ||
-					!GUCStringVariableIsProcessGlobal(record);
 
 				if (value)
 				{
@@ -5647,8 +5605,23 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (assign_variable)
+					if (GUCMayAssignVariable(record))
 					{
+						char	   *oldval = *GUC_VARIABLE_STRING(record);
+
+						/*
+						 * A reload assigns mostly what is there already.  Keep
+						 * that if we could not free it.
+						 */
+						if (GUCValueMayBeInUse(record) &&
+							newval != NULL && oldval != NULL &&
+							!string_field_used(record, newval) &&
+							strcmp(newval, oldval) == 0)
+						{
+							guc_free(newval);
+							newval = oldval;
+						}
+
 						if (conf->assign_hook)
 							conf->assign_hook(newval, newextra);
 						set_string_field(record, GUC_VARIABLE_STRING(record),
@@ -5791,11 +5764,14 @@ set_config_with_handle_internal(const char *name, config_handle *handle,
 					if (!makeDefault)
 						push_old_value(record, action);
 
-					if (conf->assign_hook)
-						conf->assign_hook(newval, newextra);
-					*GUC_VARIABLE_ENUM(record) = newval;
-					set_extra_field(record, GUC_EXTRA_REF(record),
-									newextra);
+					if (GUCMayAssignVariable(record))
+					{
+						if (conf->assign_hook)
+							conf->assign_hook(newval, newextra);
+						*GUC_VARIABLE_ENUM(record) = newval;
+						set_extra_field(record, GUC_EXTRA_REF(record),
+										newextra);
+					}
 					set_guc_source(record, source);
 					GUC_SCONTEXT(record) = context;
 					GUC_SROLE(record) = srole;

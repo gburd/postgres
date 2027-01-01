@@ -521,12 +521,6 @@ PgCurrentThreadedGUCMutexDepthRef(void)
 	return &PgCurrentCarrierState()->threaded_guc_mutex_depth;
 }
 
-bool *
-(PgCurrentThreadedGUCFileReloadRef) (void)
-{
-	return &PgCurrentCarrierState()->threaded_guc_file_reload;
-}
-
 int *
 PgCurrentThreadedRelOptionsMutexDepthRef(void)
 {

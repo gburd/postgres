@@ -1105,6 +1105,8 @@ assign_recovery_prefetch(int new_value, void *extra)
 {
 	/* Reconfigure prefetching, because a setting it depends on changed. */
 	recovery_prefetch = new_value;
-	if (AmStartupProcess())
+
+	/* If the startup process is a fiber, the postmaster does this for it. */
+	if (AmStartupProcess() || !IsUnderPostmaster)
 		XLogPrefetchReconfigure();
 }

@@ -51,6 +51,50 @@ SKIP:
 	$session->quit;
 }
 
+# A session that reloads takes defaults from the environment, as the postmaster
+# does, but those are weaker than the file, and the session must not change what
+# the server uses.
+$node->stop;
+{
+	local $ENV{PGPORT} = 1;
+	PostgreSQL::Test::Utils::system_or_bail(
+		'pg_ctl', '--wait',
+		'--pgdata' => $node->data_dir,
+		'--log' => $node->logfile, 'start');
+	$node->_update_pid(1);
+}
+my $session = $node->background_psql('postgres');
+my $port = $session->query_safe('SHOW port');
+is($port, $node->port, 'the port comes from the file');
+$node->append_conf('postgresql.conf', "log_line_prefix = 'reloaded '");
+$node->reload;
+ok( $node->poll_query_until(
+		'postgres', "SELECT current_setting('log_line_prefix') = 'reloaded '"),
+	'the configuration is reloaded');
+$session->query_safe('SELECT 1');
+is($session->query_safe('SHOW port'), $port, 'and still does');
+$session->quit;
+
+# The launcher warns if it finds a bad value after a reload.
+$node->append_conf(
+	'postgresql.conf', q{
+autovacuum = on
+autovacuum_worker_slots = 4
+});
+$node->restart;
+ok( $node->poll_query_until(
+		'postgres',
+		"SELECT count(*) = 1 FROM pg_stat_activity WHERE backend_type = 'autovacuum launcher'"
+	),
+	'the autovacuum launcher is running');
+my $log_start = -s $node->logfile;
+$node->append_conf('postgresql.conf', 'autovacuum_max_workers = 6');
+$node->reload;
+$node->wait_for_log(
+	qr/"autovacuum_max_workers" \(6\) should be less than or equal to/,
+	$log_start);
+pass('the launcher warns about a bad value');
+
 $node->stop;
 done_testing();
 
