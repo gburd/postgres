@@ -370,6 +370,14 @@ xtc_carrier_spawner_proc(void *arg)
 	xtc_carrier_pin_loop_thread(my_loop_idx);
 
 	/*
+	 * Bound how long one fiber may run before a CHECK_FOR_INTERRUPTS() yields
+	 * the loop (see xtc_pg_yield_if_due()).  10 ms is long enough that a
+	 * normal query never yields mid-statement, and short enough that a runaway
+	 * compute loop cannot hold the loop against a cancel.
+	 */
+	xtc_loop_set_yield_budget(xtc_proc_loop(), XTC_PG_YIELD_BUDGET_NS);
+
+	/*
 	 * The fault guard handles SIGSEGV, SIGBUS, SIGFPE, and SIGILL on an
 	 * alternate stack, so a fault in one backend fiber ends that fiber with a
 	 * SIGNAL DOWN instead of taking the thread down unobserved.  It is per OS
@@ -435,14 +443,6 @@ xtc_carrier_start_supervision(void)
 			? xtc_exec_loop(g_xtc_exec, i) : g_xtc_loop;
 		xtc_sup_opts_t opts = XTC_SUP_OPTS_INIT;
 		xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
-
-		/*
-		 * Bound how long one fiber may run before a CHECK_FOR_INTERRUPTS()
-		 * yields the loop (see xtc_pg_yield_if_due()).  10 ms is long enough
-		 * that a normal query never yields mid-statement, and short enough
-		 * that a runaway compute loop cannot hold the loop against a cancel.
-		 */
-		xtc_loop_set_yield_budget(loop, XTC_PG_YIELD_BUDGET_NS);
 
 		if (xtc_amutex_create(&g_xtc_poll_mutex[i]) != XTC_OK)
 		{
