@@ -32,6 +32,19 @@ is( $other->query_safe(
 	'1',
 	'a flush in one session does not postpone that of another');
 
+# A flush must not report again what an earlier one has reported.  The second
+# notification here fits on the page that the first ones have started.
+my $zeroed = q{SELECT blks_zeroed FROM pg_stat_slru WHERE name = 'notify'};
+$reader->query_safe('LISTEN nothing');
+$other->query_safe(
+	q{SELECT count(pg_notify('c', repeat(i::text, 4000))) FROM generate_series(1, 9) i});
+$other->query_safe('SELECT pg_stat_force_next_flush()');
+my $before = $other->query_safe($zeroed);
+cmp_ok($before, '>', 0, 'notifications fill new pages');
+$other->query_safe(q{NOTIFY c, 'small'});
+$other->query_safe('SELECT pg_stat_force_next_flush()');
+is($other->query_safe($zeroed), $before, 'pages are counted once');
+
 $reader->quit;
 $other->quit;
 $node->stop;

@@ -163,7 +163,7 @@ pgstat_slru_flush_cb(bool nowait)
 	}
 
 	/* done, clear the pending entry */
-	MemSet(pending_SLRUStats, 0, sizeof(pending_SLRUStats));
+	MemSet(pending_SLRUStats, 0, sizeof(PgStat_SLRUStats) * SLRU_NUM_ELEMENTS);
 
 	LWLockRelease(&stats_shmem->lock);
 
