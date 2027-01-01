@@ -285,6 +285,13 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
   </para>
 
   <para>
+   <command>ANALYZE</command> also trains compression dictionaries for the
+   columns that have the
+   <link linkend="sql-altertable-desc-set-attribute-option"><literal>dictionary_evolution</literal></link>
+   option set.
+  </para>
+
+  <para>
     If the table being analyzed has inheritance children,
     <command>ANALYZE</command> gathers two sets of statistics: one on the rows
     of the parent table only, and a second including rows of both the parent
