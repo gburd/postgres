@@ -78,6 +78,14 @@ max_logical_replication_workers = 4
 		"$mode: database move wakes barrier participants before timeout")
 	  or diag("stdout=$stdout, stderr=$stderr");
 
+	# A wakeup that goes to a descriptor can end up in a data file, if the
+	# backend has exited and another has opened one.
+	$node->safe_psql('postgres',
+		'CREATE EXTENSION test_backend_runtime_threaded');
+	is( $node->safe_psql('postgres',
+			'SELECT test_backend_runtime_latch_writes()'),
+		'f', "$mode: a fiber's latch is set without writing to a descriptor");
+
 	# A failing wake must not turn test cleanup into a three-minute worker nap.
 	if (!$node->stop('fast', timeout => 5, fail_ok => 1))
 	{

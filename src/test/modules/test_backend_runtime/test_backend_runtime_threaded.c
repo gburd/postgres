@@ -64,6 +64,7 @@ PG_FUNCTION_INFO_V1(test_backend_runtime_hold_lwlock);
 PG_FUNCTION_INFO_V1(test_backend_runtime_wait_on_lwlock);
 PG_FUNCTION_INFO_V1(test_backend_runtime_wait_fd_error);
 PG_FUNCTION_INFO_V1(test_backend_runtime_wait_fd_control);
+PG_FUNCTION_INFO_V1(test_backend_runtime_latch_writes);
 PG_FUNCTION_INFO_V1(test_backend_runtime_request_walwriter_exit);
 
 pg_noreturn PGDLLEXPORT void test_backend_runtime_unreachable_bgworker_main(Datum main_arg);
@@ -1345,6 +1346,35 @@ test_backend_runtime_wait_fd_control(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(psprintf(
 		"fiber|%s|timeout0=%d|timeout20=%d|readable=%d",
 		xtc_io_backend_name(), zero, finite, readable)));
+}
+
+/*
+ * Can setting a fiber's latch write to a descriptor?  It must not, because the
+ * number can belong to another file by then.  So the latch must not name one,
+ * and if it names a pipe of ours, nothing may arrive there.
+ */
+Datum
+test_backend_runtime_latch_writes(PG_FUNCTION_ARGS)
+{
+	int			save_fd = MyLatch->owner_wakeup_fd;
+	int			fds[2];
+	char		c;
+	ssize_t		n;
+
+	if (!xtc_pg_in_backend_fiber())
+		elog(ERROR, "this test requires a backend fiber");
+	if (pipe(fds) != 0)
+		elog(ERROR, "could not create pipe: %m");
+
+	MyLatch->owner_wakeup_fd = fds[1];
+	SetLatch(MyLatch);
+	MyLatch->owner_wakeup_fd = save_fd;
+
+	close(fds[1]);
+	n = read(fds[0], &c, 1);
+	close(fds[0]);
+
+	PG_RETURN_BOOL(save_fd >= 0 || n != 0);
 }
 
 /*

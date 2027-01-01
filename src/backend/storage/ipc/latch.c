@@ -413,32 +413,10 @@ SetLatch(Latch *latch)
 	else if (owner_pid == MyProcPid)
 	{
 		/*
-		 * Fibers that share a thread have separate wakeup descriptors, so the
-		 * thread does not identify the owner.  Always use the owner's
-		 * descriptor.
-		 */
-		if (latch->owner_fiber_valid && owner_wakeup_fd >= 0)
-			WakeupOtherProcFd(owner_wakeup_fd);
-		else
-		if (!same_owner_thread && owner_wakeup_fd >= 0)
-			WakeupOtherProcFd(owner_wakeup_fd);
-		else if (!same_owner_thread && owner_thread_valid)
-			pthread_kill(owner_thread, SIGURG);
-		else
-			WakeupMyProc();
-
-		/*
-		 * Explicitly wake the owner fiber even when it shares our thread: thread
-		 * identity does not identify the waiting fiber.  Pair the fd wake above
-		 * with xtc_proc_wake() so the parked fiber re-checks.  It delivers no
-		 * message; spurious wakes, including self-wakes, are harmless when the
-		 * fiber is not parked, already runnable, or gone.  Only reachable when
-		 * the setter is IN THIS PROCESS (owner_pid == MyProcPid);
-		 * a forked server-owned worker in another address space takes the
-		 * cross-process WakeupOtherProc() path below and cannot poke this
-		 * process's loops -- that case (e.g. a forked io worker completing a
-		 * fiber backend's AIO) is why such completers must run in-process as
-		 * thread carriers, not forks.
+		 * Wake a fiber through libxtc, whichever thread it is on.  If it has
+		 * not parked yet, libxtc keeps the wake, and the fiber's next wait for
+		 * a descriptor returns at once.  A spurious wake is harmless, also if
+		 * the fiber is gone.
 		 */
 		if (latch->owner_fiber_valid)
 		{
@@ -450,6 +428,12 @@ SetLatch(Latch *latch)
 			if (!xtc_pid_is_none(owner_fiber))
 				(void) xtc_proc_wake(owner_fiber);
 		}
+		else if (!same_owner_thread && owner_wakeup_fd >= 0)
+			WakeupOtherProcFd(owner_wakeup_fd);
+		else if (!same_owner_thread && owner_thread_valid)
+			pthread_kill(owner_thread, SIGURG);
+		else
+			WakeupMyProc();
 	}
 	else if (latch->owner_fiber_valid && owner_pid == PostmasterPid)
 	{

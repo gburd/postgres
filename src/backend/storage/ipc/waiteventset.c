@@ -681,7 +681,8 @@ AddWaitEventToSet(WaitEventSet *set, uint32 events, pgsocket fd, Latch *latch,
 #elif defined(WAIT_USE_SIGNALFD)
 		event->fd = signal_fd;
 #elif defined(WAIT_USE_KQUEUE)
-		latch->owner_wakeup_fd = set->kqueue_fd;
+		if (!xtc_pg_in_backend_fiber())
+			latch->owner_wakeup_fd = set->kqueue_fd;
 		event->fd = PGINVALID_SOCKET;
 #else
 		event->fd = PGINVALID_SOCKET;
@@ -779,7 +780,7 @@ ModifyWaitEvent(WaitEventSet *set, int pos, uint32 events, Latch *latch)
 			elog(ERROR, "cannot wait on a latch owned by another process");
 		set->latch = latch;
 #if defined(WAIT_USE_KQUEUE)
-		if (latch)
+		if (latch && !xtc_pg_in_backend_fiber())
 			latch->owner_wakeup_fd = set->kqueue_fd;
 #endif
 
@@ -1403,12 +1404,11 @@ WaitEventSetOnFiber(void)
  *
  * The other events a set can contain must then reach the fiber another way:
  *
- * A latch: SetLatch() writes to a pipe that is in the epoll set, but it also
- * calls xtc_proc_wake() for the fiber that the latch names as its owner.  If
- * that fiber is not parked yet, libxtc keeps the wake, and the fiber's next
- * wait for a descriptor returns at once.  So a SetLatch() that comes after
- * WaitEventSetWait() has found the latch not set is not lost, provided that
- * the latch named this fiber already.  Only its owner changes that.
+ * A latch: SetLatch() calls xtc_proc_wake() for the fiber that the latch names
+ * as its owner.  If that fiber is not parked yet, libxtc keeps the wake, and
+ * its next wait for a descriptor returns at once.  So a SetLatch() that comes
+ * after WaitEventSetWait() has found the latch not set is not lost, provided
+ * that the latch named this fiber already.  Only its owner changes that.
  *
  * Postmaster death: a backend that is a fiber is part of the postmaster's
  * process, and cannot outlive it.
@@ -2385,11 +2385,18 @@ ResOwnerReleaseWaitEventSet(Datum res)
 }
 
 #ifndef WIN32
+/*
+ * The descriptor through which other threads wake the owner of a latch, or -1.
+ *
+ * A fiber has none, because its descriptors can be closed, and their numbers
+ * reused, while another thread is about to write to one.  SetLatch() wakes it
+ * through libxtc.
+ */
 int
 GetWaitEventSetLatchWakeupFd(void)
 {
 #if defined(WAIT_USE_SELF_PIPE)
-	return selfpipe_writefd;
+	return xtc_pg_in_backend_fiber() ? -1 : selfpipe_writefd;
 #else
 	return -1;
 #endif
