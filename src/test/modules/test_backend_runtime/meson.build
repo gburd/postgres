@@ -63,6 +63,7 @@ tests += {
       't/043_settings_lock_deadlock.pl',
       't/044_busy_loop.pl',
       't/045_procedural_languages.pl',
+      't/046_locale_settings.pl',
     ],
   },
 }

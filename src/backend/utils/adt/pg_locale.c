@@ -410,6 +410,7 @@ pg_perm_setlocale(int category, const char *locale)
 bool
 check_locale(int category, const char *locale, char **canonname)
 {
+#ifndef HAVE_USELOCALE
 	char	   *save;
 	char	   *res;
 	char	   *savecopy;
@@ -417,6 +418,7 @@ check_locale(int category, const char *locale, char **canonname)
 	bool		locked;
 	bool		restore_ok;
 	bool		oom = false;
+#endif
 
 	/* Don't let Windows' non-ASCII locale names in. */
 	if (!pg_is_ascii(locale))
@@ -431,6 +433,55 @@ check_locale(int category, const char *locale, char **canonname)
 	if (canonname)
 		*canonname = NULL;		/* in case of failure */
 
+#ifdef HAVE_USELOCALE
+
+	/*
+	 * Don't try it with setlocale() where that can be avoided.  The locale
+	 * that it changes belongs to the whole process, and a session that starts
+	 * on another thread meanwhile would copy it.
+	 */
+	{
+		int			mask;
+		locale_t	loc;
+
+		switch (category)
+		{
+			case LC_COLLATE:
+				mask = LC_COLLATE_MASK;
+				break;
+			case LC_CTYPE:
+				mask = LC_CTYPE_MASK;
+				break;
+#ifdef LC_MESSAGES
+			case LC_MESSAGES:
+				mask = LC_MESSAGES_MASK;
+				break;
+#endif
+			case LC_MONETARY:
+				mask = LC_MONETARY_MASK;
+				break;
+			case LC_NUMERIC:
+				mask = LC_NUMERIC_MASK;
+				break;
+			case LC_TIME:
+				mask = LC_TIME_MASK;
+				break;
+			default:
+				elog(ERROR, "unrecognized locale category: %d", category);
+		}
+
+		loc = newlocale(mask, locale, (locale_t) 0);
+		if (loc == (locale_t) 0)
+			return false;
+		freelocale(loc);
+
+		/* An empty name means the server's own locale. */
+		if (canonname)
+			*canonname = pstrdup(locale[0] != '\0' ? locale :
+								 setlocale(category, NULL));
+		return true;
+	}
+#else
 	locked = pg_locale_lock();
 
 	save = setlocale(category, NULL);
@@ -494,6 +545,7 @@ check_locale(int category, const char *locale, char **canonname)
 	}
 
 	return (res != NULL);
+#endif							/* HAVE_USELOCALE */
 }
 
 
