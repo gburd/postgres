@@ -568,8 +568,6 @@ PgConnectionResetSecurityClosedState(PgConnection *connection)
 
 	/*
 	 * GSSAPI connection buffers are malloc-backed in be-secure-gssapi.c.
-	 * PAM fields are borrowed authentication-time pointers, so reset them but
-	 * do not free them here.
 	 */
 	security = &connection->security;
 	free(security->gss_send_buffer);

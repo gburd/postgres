@@ -8,6 +8,10 @@
  * until the file $SLOW_LOOKUP_DIR/go exists, and then give a fixed answer.
  * Each appends a line to $SLOW_LOOKUP_DIR/started first.
  *
+ * It also makes PAM read its configuration from $SLOW_LOOKUP_DIR, which takes
+ * root's permission otherwise.  If PAM cannot do that, it creates the file
+ * $SLOW_LOOKUP_DIR/no_pam.
+ *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -31,6 +35,18 @@
 #pragma GCC visibility push(default)
 
 #define CLIENT_NAME "client.slow.test"
+
+struct pam_conv;
+
+typedef int (*pam_start_fn) (const char *, const char *,
+							 const struct pam_conv *, void **);
+typedef int (*pam_start_confdir_fn) (const char *, const char *,
+									 const struct pam_conv *, const char *,
+									 void **);
+
+/* Don't depend on PAM's headers. */
+extern int	pam_start(const char *service, const char *user,
+					  const struct pam_conv *conv, void **pamh);
 
 typedef int (*getnameinfo_fn) (const struct sockaddr *, socklen_t, char *,
 							   socklen_t, char *, socklen_t, int);
@@ -88,4 +104,27 @@ getaddrinfo(const char *node, const char *service,
 		node = "127.0.0.1";
 	}
 	return real(node, service, hints, res);
+}
+
+int
+pam_start(const char *service, const char *user,
+		  const struct pam_conv *conv, void **pamh)
+{
+	pam_start_confdir_fn start =
+		(pam_start_confdir_fn) dlsym(RTLD_DEFAULT, "pam_start_confdir");
+	const char *dir = getenv("SLOW_LOOKUP_DIR");
+	char		path[1024];
+	FILE	   *file;
+
+	if (dir != NULL && start != NULL)
+		return start(service, user, conv, dir, pamh);
+	if (dir != NULL)
+	{
+		snprintf(path, sizeof(path), "%s/no_pam", dir);
+		file = fopen(path, "w");
+		if (file != NULL)
+			fclose(file);
+	}
+	return ((pam_start_fn) dlsym(RTLD_NEXT, "pam_start")) (service, user,
+														   conv, pamh);
 }

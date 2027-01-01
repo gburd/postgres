@@ -33,6 +33,7 @@
 #include "access/xact.h"
 #include "bootstrap/bootstrap.h"
 #include "common/username.h"
+#include "libpq/auth.h"
 #include "miscadmin.h"
 #include "postmaster/postmaster.h"
 #include "tcop/tcopprot.h"
@@ -53,6 +54,7 @@ static const char *const DispatchOptionNames[] =
 	[DISPATCH_FORKCHILD] = "forkchild",
 	[DISPATCH_DESCRIBE_CONFIG] = "describe-config",
 	[DISPATCH_SINGLE] = "single",
+	[DISPATCH_PAM_AUTH] = "pam-auth",
 	/* DISPATCH_POSTMASTER has no name */
 };
 
@@ -225,6 +227,13 @@ main(int argc, char *argv[])
 			PostgresSingleUserMain(argc, argv,
 								   strdup(get_user_name_or_exit(progname)));
 			break;
+		case DISPATCH_PAM_AUTH:
+#ifdef USE_PAM
+			PamHelperMain(argc, argv);
+#else
+			Assert(false);		/* should never happen */
+#endif
+			break;
 		case DISPATCH_POSTMASTER:
 			PostmasterMain(argc, argv);
 			break;
@@ -258,6 +267,11 @@ parse_dispatch_option(const char *name)
 #endif
 			continue;
 		}
+
+#ifndef USE_PAM
+		if (i == DISPATCH_PAM_AUTH)
+			continue;
+#endif
 
 		if (strcmp(DispatchOptionNames[i], name) == 0)
 			return (DispatchOption) i;

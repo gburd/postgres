@@ -37,6 +37,9 @@ extern PGDLLIMPORT bool pg_krb_caseins_users;
 extern PGDLLIMPORT bool pg_gss_accept_delegation;
 
 extern void ClientAuthentication(Port *port);
+#ifdef USE_PAM
+pg_noreturn extern void PamHelperMain(int argc, char *argv[]);
+#endif
 extern void sendAuthRequest(Port *port, AuthRequest areq, const void *extradata,
 							int extralen);
 extern void set_authn_id(Port *port, const char *id);

@@ -19,8 +19,10 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <pwd.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include "commands/user.h"
@@ -43,6 +45,8 @@
 #include "tcop/backend_startup.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
+
+#include "xtc_osproc.h"
 
 /*----------------------------------------------------------------
  * Global authentication functions
@@ -107,22 +111,7 @@ static int	auth_peer(Port *port);
 #define PG_PAM_CONST const
 #endif
 
-static int	CheckPAMAuth(Port *port, const char *user, const char *password);
-static int	pam_passwd_conv_proc(int num_msg,
-								 PG_PAM_CONST struct pam_message **msg,
-								 struct pam_response **resp, void *appdata_ptr);
-
-/* Workaround for Solaris 2.6 brokenness. */
-#define pam_passwd \
-	(PgCurrentConnectionSecurityStateRef()->pam_password)
-
-/* Workaround for passing "Port *port" into pam_passwd_conv_proc. */
-#define pam_port_cludge \
-	(PgCurrentConnectionSecurityStateRef()->pam_port)
-
-/* For detecting no-password-given. */
-#define pam_no_password \
-	(PgCurrentConnectionSecurityStateRef()->pam_no_password)
+static int	CheckPAMAuth(Port *port, const char *user);
 #endif							/* USE_PAM */
 
 
@@ -607,7 +596,7 @@ ClientAuthentication(Port *port)
 
 		case uaPAM:
 #ifdef USE_PAM
-			status = CheckPAMAuth(port, port->user_name, "");
+			status = CheckPAMAuth(port, port->user_name);
 #else
 			Assert(false);
 #endif							/* USE_PAM */
@@ -2025,78 +2014,112 @@ auth_peer(Port *port)
 #ifdef USE_PAM
 
 /*
- * PAM conversation function
+ * PAM runs in a process of its own, the PAM helper, which is this program with
+ * the option --pam-auth.
+ *
+ * A PAM module can block for long, can fork, and can change the signal handlers
+ * of its process.  None of that is acceptable in a process that runs other
+ * sessions, not even on another thread.  And a process can be killed when the
+ * session ends before PAM is done.
+ *
+ * The backend and the helper send each other messages on a socket.  A message
+ * is a PamMessage followed by "len" bytes of text.
+ */
+typedef struct PamMessage
+{
+	char		type;
+	char		code;			/* a PamStep, or the style of a PAM message */
+	uint32		len;
+} PamMessage;
+
+#define PAM_MSG_PASSWORD	'P' /* request for the password, and the reply */
+#define PAM_MSG_ERROR		'E' /* error message of a PAM module */
+#define PAM_MSG_UNSUPPORTED	'U' /* PAM message of a style we don't support */
+#define PAM_MSG_RESULT		'R' /* PAM is done, and why if it failed */
+
+/* The step that failed. */
+typedef enum PamStep
+{
+	PAM_STEP_NONE,
+	PAM_STEP_START,
+	PAM_STEP_SET_USER,
+	PAM_STEP_SET_RHOST,
+	PAM_STEP_AUTHENTICATE,
+	PAM_STEP_ACCT_MGMT,
+	PAM_STEP_END,
+} PamStep;
+
+/*
+ * Functions of the PAM helper.  There, the socket is blocking.
  */
 
+static bool
+pam_helper_send(int sock, char type, char code, const char *text)
+{
+	PamMessage	msg = {.type = type,.code = code,.len = strlen(text)};
+
+	return write(sock, &msg, sizeof(msg)) == sizeof(msg) &&
+		write(sock, text, msg.len) == (ssize_t) msg.len;
+}
+
+/* Get the password from the backend.  Returns a malloc'd string, or NULL. */
+static char *
+pam_helper_get_password(int sock)
+{
+	PamMessage	msg;
+	char	   *password;
+
+	if (!pam_helper_send(sock, PAM_MSG_PASSWORD, 0, "") ||
+		recv(sock, &msg, sizeof(msg), MSG_WAITALL) != sizeof(msg) ||
+		(password = malloc(msg.len + 1)) == NULL)
+		return NULL;
+	if (recv(sock, password, msg.len, MSG_WAITALL) != (ssize_t) msg.len)
+	{
+		free(password);
+		return NULL;
+	}
+	password[msg.len] = '\0';
+	return password;
+}
+
+/*
+ * PAM conversation function
+ */
 static int
-pam_passwd_conv_proc(int num_msg, PG_PAM_CONST struct pam_message **msg,
+pam_helper_conv_proc(int num_msg, PG_PAM_CONST struct pam_message **msg,
 					 struct pam_response **resp, void *appdata_ptr)
 {
-	const char *passwd;
+	int			sock = *(int *) appdata_ptr;
+	char	   *password = NULL;
 	struct pam_response *reply;
 	int			i;
-
-	if (appdata_ptr)
-		passwd = (char *) appdata_ptr;
-	else
-	{
-		/*
-		 * Workaround for Solaris 2.6 where the PAM library is broken and does
-		 * not pass appdata_ptr to the conversation routine
-		 */
-		passwd = pam_passwd;
-	}
 
 	*resp = NULL;				/* in case of error exit */
 
 	if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG)
 		return PAM_CONV_ERR;
 
-	/*
-	 * Explicitly not using palloc here - PAM will free this memory in
-	 * pam_end()
-	 */
+	/* PAM will free this memory in pam_end() */
 	if ((reply = calloc(num_msg, sizeof(struct pam_response))) == NULL)
-	{
-		ereport(LOG,
-				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("out of memory")));
 		return PAM_CONV_ERR;
-	}
 
 	for (i = 0; i < num_msg; i++)
 	{
+		const char *text = msg[i]->msg ? msg[i]->msg : "(none)";
+
 		switch (msg[i]->msg_style)
 		{
 			case PAM_PROMPT_ECHO_OFF:
-				if (strlen(passwd) == 0)
-				{
-					/*
-					 * Password wasn't passed to PAM the first time around -
-					 * let's go ask the client to send a password, which we
-					 * then stuff into PAM.
-					 */
-					sendAuthRequest(pam_port_cludge, AUTH_REQ_PASSWORD, NULL, 0);
-					passwd = recv_password_packet(pam_port_cludge);
-					if (passwd == NULL)
-					{
-						/*
-						 * Client didn't want to send password.  We
-						 * intentionally do not log anything about this,
-						 * either here or at higher levels.
-						 */
-						pam_no_password = true;
-						goto fail;
-					}
-				}
-				if ((reply[i].resp = strdup(passwd)) == NULL)
+				if (password == NULL &&
+					(password = pam_helper_get_password(sock)) == NULL)
+					goto fail;
+				if ((reply[i].resp = strdup(password)) == NULL)
 					goto fail;
 				reply[i].resp_retcode = PAM_SUCCESS;
 				break;
 			case PAM_ERROR_MSG:
-				ereport(LOG,
-						(errmsg("error from underlying PAM layer: %s",
-								msg[i]->msg)));
+				if (!pam_helper_send(sock, PAM_MSG_ERROR, 0, text))
+					goto fail;
 				pg_fallthrough;
 			case PAM_TEXT_INFO:
 				/* we don't bother to log TEXT_INFO messages */
@@ -2105,14 +2128,13 @@ pam_passwd_conv_proc(int num_msg, PG_PAM_CONST struct pam_message **msg,
 				reply[i].resp_retcode = PAM_SUCCESS;
 				break;
 			default:
-				ereport(LOG,
-						(errmsg("unsupported PAM conversation %d/\"%s\"",
-								msg[i]->msg_style,
-								msg[i]->msg ? msg[i]->msg : "(none)")));
+				(void) pam_helper_send(sock, PAM_MSG_UNSUPPORTED,
+									   (char) msg[i]->msg_style, text);
 				goto fail;
 		}
 	}
 
+	free(password);
 	*resp = reply;
 	return PAM_SUCCESS;
 
@@ -2121,65 +2143,249 @@ fail:
 	for (i = 0; i < num_msg; i++)
 		free(reply[i].resp);
 	free(reply);
+	free(password);
 
 	return PAM_CONV_ERR;
 }
 
+/*
+ * Main function of the PAM helper.  The arguments after --pam-auth are the
+ * service, the user, and optionally the client's host.
+ */
+void
+PamHelperMain(int argc, char *argv[])
+{
+	const char *fd_string = getenv("XTC_CTRL_FD");
+	int			sock;
+	struct pam_conv conv = {&pam_helper_conv_proc, &sock};
+	pam_handle_t *pamh = NULL;
+	PamStep		step = PAM_STEP_NONE;
+	int			retval;
+
+	if (fd_string == NULL || argc < 4 || argc > 5)
+	{
+		write_stderr("--pam-auth is for internal use only\n");
+		exit(1);
+	}
+
+	/* Programs that a PAM module runs must not get the socket. */
+	sock = atoi(fd_string);
+	(void) fcntl(sock, F_SETFD, FD_CLOEXEC);
+	(void) unsetenv("XTC_CTRL_FD");
+
+	/* The backend kills this process group if the session ends. */
+	(void) setpgid(0, 0);
+
+	if ((retval = pam_start(argv[2], "pgsql@", &conv, &pamh)) != PAM_SUCCESS)
+		step = PAM_STEP_START;
+	else if ((retval = pam_set_item(pamh, PAM_USER, argv[3])) != PAM_SUCCESS)
+		step = PAM_STEP_SET_USER;
+	else if (argc > 4 &&
+			 (retval = pam_set_item(pamh, PAM_RHOST, argv[4])) != PAM_SUCCESS)
+		step = PAM_STEP_SET_RHOST;
+	else if ((retval = pam_authenticate(pamh, 0)) != PAM_SUCCESS)
+		step = PAM_STEP_AUTHENTICATE;
+	else if ((retval = pam_acct_mgmt(pamh, 0)) != PAM_SUCCESS)
+		step = PAM_STEP_ACCT_MGMT;
+	else if ((retval = pam_end(pamh, retval)) != PAM_SUCCESS)
+	{
+		pamh = NULL;
+		step = PAM_STEP_END;
+	}
+
+	(void) pam_helper_send(sock, PAM_MSG_RESULT, step,
+						   step == PAM_STEP_NONE ? "" : pam_strerror(pamh, retval));
+	_exit(0);
+}
+
+/*
+ * Functions of the backend.
+ */
+
+/* Receive exactly len bytes.  Returns false if the helper is gone. */
+static bool
+pam_recv(int sock, void *buf, size_t len)
+{
+	while (len > 0)
+	{
+		ssize_t		rc = recv(sock, buf, len, 0);
+
+		if (rc > 0)
+		{
+			buf = (char *) buf + rc;
+			len -= rc;
+		}
+		else if (rc < 0 &&
+				 (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+			secure_startup_wait(sock, WL_SOCKET_READABLE, WAIT_EVENT_PAM_HELPER);
+		else
+			return false;
+	}
+	return true;
+}
+
+/* Send exactly len bytes.  If the helper is gone, pam_recv() will tell. */
+static void
+pam_send(int sock, const void *buf, size_t len)
+{
+	while (len > 0)
+	{
+		ssize_t		rc = send(sock, buf, len, 0);
+
+		if (rc >= 0)
+		{
+			buf = (const char *) buf + rc;
+			len -= rc;
+		}
+		else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+			secure_startup_wait(sock, WL_SOCKET_WRITEABLE, WAIT_EVENT_PAM_HELPER);
+		else
+			return;
+	}
+}
+
+static void
+pam_log_failure(PamStep step, const char *reason)
+{
+	switch (step)
+	{
+		case PAM_STEP_NONE:
+			break;
+		case PAM_STEP_START:
+			ereport(LOG,
+					(errmsg("could not create PAM authenticator: %s", reason)));
+			break;
+		case PAM_STEP_SET_USER:
+			ereport(LOG,
+					(errmsg("pam_set_item(PAM_USER) failed: %s", reason)));
+			break;
+		case PAM_STEP_SET_RHOST:
+			ereport(LOG,
+					(errmsg("pam_set_item(PAM_RHOST) failed: %s", reason)));
+			break;
+		case PAM_STEP_AUTHENTICATE:
+			ereport(LOG,
+					(errmsg("pam_authenticate failed: %s", reason)));
+			break;
+		case PAM_STEP_ACCT_MGMT:
+			ereport(LOG,
+					(errmsg("pam_acct_mgmt failed: %s", reason)));
+			break;
+		case PAM_STEP_END:
+			ereport(LOG,
+					(errmsg("could not release PAM authenticator: %s", reason)));
+			break;
+	}
+}
+
+/*
+ * Do what the helper asks for until it has a result.
+ */
+static int
+pam_converse(Port *port, int sock)
+{
+	PamMessage	msg;
+
+	while (pam_recv(sock, &msg, sizeof(msg)))
+	{
+		char	   *text = palloc(msg.len + 1);
+
+		if (!pam_recv(sock, text, msg.len))
+			break;
+		text[msg.len] = '\0';
+
+		switch (msg.type)
+		{
+			case PAM_MSG_PASSWORD:
+				{
+					char	   *passwd;
+
+					sendAuthRequest(port, AUTH_REQ_PASSWORD, NULL, 0);
+					passwd = recv_password_packet(port);
+
+					/*
+					 * If the client didn't want to send a password, we
+					 * intentionally do not log anything about this, either
+					 * here or at higher levels.
+					 */
+					if (passwd == NULL)
+						return STATUS_EOF;
+					msg.len = strlen(passwd);
+					pam_send(sock, &msg, sizeof(msg));
+					pam_send(sock, passwd, msg.len);
+					pfree(passwd);
+					break;
+				}
+			case PAM_MSG_ERROR:
+				ereport(LOG,
+						(errmsg("error from underlying PAM layer: %s", text)));
+				break;
+			case PAM_MSG_UNSUPPORTED:
+				ereport(LOG,
+						(errmsg("unsupported PAM conversation %d/\"%s\"",
+								msg.code, text)));
+				break;
+			case PAM_MSG_RESULT:
+				pam_log_failure((PamStep) msg.code, text);
+				return msg.code == PAM_STEP_NONE ? STATUS_OK : STATUS_ERROR;
+		}
+		pfree(text);
+	}
+
+	ereport(LOG,
+			(errmsg("PAM helper process ended unexpectedly")));
+	return STATUS_ERROR;
+}
+
+/* Wait for the helper to end. */
+static void
+pam_wait_for_helper(xtc_osproc_t *helper)
+{
+	PgCurrentWorkSnapshot snap;
+
+	PgRuntimeSaveCurrentWork(&snap);
+	(void) xtc_osproc_wait(helper, NULL, -1);
+	PgRuntimeRestoreCurrentWork(&snap);
+	XtcPgVerifyCurrentWorkIsSelf();
+	xtc_osproc_destroy(helper);
+}
+
+/* End the helper, and what its modules have started, before PAM is done. */
+static void
+pam_kill_helper(int code, Datum arg)
+{
+	xtc_osproc_t *helper = (xtc_osproc_t *) DatumGetPointer(arg);
+	pid_t		pid = (pid_t) xtc_osproc_pid(helper);
+
+	/* It might not have made its process group yet. */
+	(void) kill(pid, SIGKILL);
+	(void) kill(-pid, SIGKILL);
+	pam_wait_for_helper(helper);
+}
 
 /*
  * Check authentication against PAM.
  */
 static int
-CheckPAMAuth(Port *port, const char *user, const char *password)
+CheckPAMAuth(Port *port, const char *user)
 {
-	int			retval;
-	pam_handle_t *pamh = NULL;
-	struct pam_conv pam_passw_conv = {
-		&pam_passwd_conv_proc,
-		unconstify(char *, password)
-	};
-
-	/*
-	 * We can't entirely rely on PAM to pass through appdata --- it appears
-	 * not to work on at least Solaris 2.6.  So use these compatibility
-	 * fields instead.
-	 */
-	pam_passwd = password;
-	pam_port_cludge = port;
-	pam_no_password = false;
+	char		hostinfo[NI_MAXHOST];
+	char	   *argv[6] = {my_exec_path, "--pam-auth"};
+	xtc_osproc_opts_t opts = XTC_OSPROC_OPTS_INIT;
+	xtc_osproc_t *helper;
+	int			status;
 
 	/* Optionally, one can set the service name in pg_hba.conf */
 	if (port->hba->pamservice && port->hba->pamservice[0] != '\0')
-		retval = pam_start(port->hba->pamservice, "pgsql@",
-						   &pam_passw_conv, &pamh);
+		argv[2] = port->hba->pamservice;
 	else
-		retval = pam_start(PGSQL_PAM_SERVICE, "pgsql@",
-						   &pam_passw_conv, &pamh);
-
-	if (retval != PAM_SUCCESS)
-	{
-		ereport(LOG,
-				(errmsg("could not create PAM authenticator: %s",
-						pam_strerror(pamh, retval))));
-		pam_passwd = NULL;		/* Unset pam_passwd */
-		return STATUS_ERROR;
-	}
-
-	retval = pam_set_item(pamh, PAM_USER, user);
-
-	if (retval != PAM_SUCCESS)
-	{
-		ereport(LOG,
-				(errmsg("pam_set_item(PAM_USER) failed: %s",
-						pam_strerror(pamh, retval))));
-		pam_passwd = NULL;		/* Unset pam_passwd */
-		return STATUS_ERROR;
-	}
+		argv[2] = PGSQL_PAM_SERVICE;
+	argv[3] = unconstify(char *, user);
 
 	if (port->hba->conntype != ctLocal)
 	{
-		char		hostinfo[NI_MAXHOST];
 		int			flags;
+		int			retval;
 
 		if (port->hba->pam_use_hostname)
 			flags = 0;
@@ -2195,71 +2401,33 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 									 gai_strerror(retval))));
 			return STATUS_ERROR;
 		}
-
-		retval = pam_set_item(pamh, PAM_RHOST, hostinfo);
-
-		if (retval != PAM_SUCCESS)
-		{
-			ereport(LOG,
-					(errmsg("pam_set_item(PAM_RHOST) failed: %s",
-							pam_strerror(pamh, retval))));
-			pam_passwd = NULL;
-			return STATUS_ERROR;
-		}
+		argv[4] = hostinfo;
 	}
 
-	retval = pam_set_item(pamh, PAM_CONV, &pam_passw_conv);
-
-	if (retval != PAM_SUCCESS)
+	opts.name = "PAM helper";
+	opts.argv = argv;
+	opts.ctrl_socket = 1;
+	if (xtc_osproc_spawn(&opts, &helper) != XTC_OK)
 	{
 		ereport(LOG,
-				(errmsg("pam_set_item(PAM_CONV) failed: %s",
-						pam_strerror(pamh, retval))));
-		pam_passwd = NULL;		/* Unset pam_passwd */
+				(errmsg("could not start PAM helper process")));
 		return STATUS_ERROR;
 	}
 
-	retval = pam_authenticate(pamh, 0);
-
-	if (retval != PAM_SUCCESS)
+	PG_ENSURE_ERROR_CLEANUP(pam_kill_helper, PointerGetDatum(helper));
 	{
-		/* If pam_passwd_conv_proc saw EOF, don't log anything */
-		if (!pam_no_password)
-			ereport(LOG,
-					(errmsg("pam_authenticate failed: %s",
-							pam_strerror(pamh, retval))));
-		pam_passwd = NULL;		/* Unset pam_passwd */
-		return pam_no_password ? STATUS_EOF : STATUS_ERROR;
+		status = pam_converse(port, xtc_osproc_ctrl_fd(helper));
 	}
+	PG_END_ENSURE_ERROR_CLEANUP(pam_kill_helper, PointerGetDatum(helper));
+	if (status == STATUS_EOF)
+		pam_kill_helper(0, PointerGetDatum(helper));
+	else
+		pam_wait_for_helper(helper);
 
-	retval = pam_acct_mgmt(pamh, 0);
-
-	if (retval != PAM_SUCCESS)
-	{
-		/* If pam_passwd_conv_proc saw EOF, don't log anything */
-		if (!pam_no_password)
-			ereport(LOG,
-					(errmsg("pam_acct_mgmt failed: %s",
-							pam_strerror(pamh, retval))));
-		pam_passwd = NULL;		/* Unset pam_passwd */
-		return pam_no_password ? STATUS_EOF : STATUS_ERROR;
-	}
-
-	retval = pam_end(pamh, retval);
-
-	if (retval != PAM_SUCCESS)
-	{
-		ereport(LOG,
-				(errmsg("could not release PAM authenticator: %s",
-						pam_strerror(pamh, retval))));
-	}
-
-	pam_passwd = NULL;			/* Unset pam_passwd */
-
-	if (retval == PAM_SUCCESS)
+	if (status == STATUS_OK)
 		set_authn_id(port, user);
 
-	return (retval == PAM_SUCCESS ? STATUS_OK : STATUS_ERROR);
+	return status;
 }
 #endif							/* USE_PAM */
 

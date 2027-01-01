@@ -206,6 +206,7 @@ typedef enum DispatchOption
 	DISPATCH_FORKCHILD,
 	DISPATCH_DESCRIBE_CONFIG,
 	DISPATCH_SINGLE,
+	DISPATCH_PAM_AUTH,
 	DISPATCH_POSTMASTER,		/* must be last */
 } DispatchOption;
 

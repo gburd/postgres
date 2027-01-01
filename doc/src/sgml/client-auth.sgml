@@ -2174,6 +2174,13 @@ host ... ldap ldapbasedn="dc=example,dc=net"
     </variablelist>
    </para>
 
+   <para>
+    Each authentication runs the PAM modules in a new process, which ends with
+    it.  If the session ends first, for example because of
+    <xref linkend="guc-authentication-timeout"/>, that process and the
+    programs that modules have started are killed.
+   </para>
+
    <note>
     <para>
      If PAM is set up to read <filename>/etc/shadow</filename>, authentication
