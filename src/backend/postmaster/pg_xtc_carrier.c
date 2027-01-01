@@ -871,6 +871,7 @@ bool
 xtc_pg_yield_if_due(void)
 {
 	PgCurrentWorkSnapshot snap;
+	int			ready_fd;
 
 	if (!xtc_pg_in_backend_fiber())
 	{
@@ -899,6 +900,29 @@ xtc_pg_yield_if_due(void)
 
 	if (!xtc_yield_check())
 		return false;
+
+	/*
+	 * A loop asks the kernel about I/O when no fiber is ready to run, or else
+	 * after 64 runs.  After xtc_yield() this fiber is ready at once, so others
+	 * on the loop would wait for 64 times our budget to learn that a client
+	 * has sent a query or a write has finished.
+	 *
+	 * Wait for a descriptor that is always ready instead.  Then the loop has
+	 * to ask the kernel before we can run again.  The write end of our own
+	 * self-pipe will do.  A wakeup sent to us earlier ends the first wait at
+	 * once, and there can be only one of those.  If the second does not find
+	 * the pipe ready either, or there is none, just yield.
+	 */
+	ready_fd = GetWritableWakeupFd();
+	if (ready_fd >= 0)
+	{
+		for (int i = 0; i < 2; i++)
+		{
+			if (xtc_pg_wait_fd(ready_fd, WL_SOCKET_WRITEABLE, 1000) &
+				WL_SOCKET_WRITEABLE)
+				return true;
+		}
+	}
 
 	PgRuntimeSaveCurrentWork(&snap);
 	xtc_yield();

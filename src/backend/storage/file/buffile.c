@@ -606,6 +606,9 @@ BufFileReadCommon(BufFile *file, void *ptr, size_t size, bool exact, bool eofOK)
 	{
 		if (file->pos >= file->nbytes)
 		{
+			/* See BufFileWrite(). */
+			CHECK_FOR_INTERRUPTS();
+
 			/* Try to load more data into buffer. */
 			file->curOffset += file->pos;
 			file->pos = 0;
@@ -687,6 +690,13 @@ BufFileWrite(BufFile *file, const void *ptr, size_t size)
 	{
 		if (file->pos >= BLCKSZ)
 		{
+			/*
+			 * Callers can write a whole work_mem of tuples without checking
+			 * for interrupts themselves.  They have to expect an error here
+			 * anyway, because the write can fail.
+			 */
+			CHECK_FOR_INTERRUPTS();
+
 			/* Buffer full, dump it out */
 			if (file->dirty)
 				BufFileDumpBuffer(file);
