@@ -86,6 +86,16 @@ SELECT attname, is_current, is_retired
   FROM pg_dict WHERE schemaname = 'lz4_dict' ORDER BY is_retired;
 SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmdict WHERE id <= 400;
 
+-- ANALYZE trains a dictionary if that compresses better than plain lz4
+CREATE TABLE cmevo (id int, f1 text COMPRESSION lz4_dict)
+  WITH (autovacuum_enabled = off);
+ALTER TABLE cmevo ALTER COLUMN f1 SET (dictionary_evolution = on);
+INSERT INTO cmevo SELECT g, doc(g) FROM generate_series(1, 1200) g;
+ANALYZE cmevo;
+SELECT count(*), bool_and(tdcurrent) AS is_current FROM pg_dictionary
+  WHERE tdrelid = 'cmevo'::regclass;
+DROP TABLE cmevo;
+
 -- copied into another table, the values are no longer compressed with the
 -- dictionary
 CREATE TABLE cmcopy (f1 text COMPRESSION pglz);

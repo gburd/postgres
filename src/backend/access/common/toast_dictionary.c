@@ -4,11 +4,11 @@
  *	  Compression dictionaries for TOAST.
  *
  * A column with compression method zstd_dict or lz4_dict compresses its
- * values with a dictionary, once pg_train_toast_dictionary() has trained one
- * from the column's own data and stored it in pg_dictionary.  A value
- * so compressed can be decompressed only while its dictionary exists.  These
- * rules make every dictionary outlive the stored values compressed with it
- * (for a value that is only held in memory, see dict_fetch()):
+ * values with a dictionary, once pg_train_toast_dictionary() or ANALYZE has
+ * trained one from the column's own data and stored it in pg_dictionary.  A
+ * value so compressed can be decompressed only while its dictionary exists.
+ * These rules make every dictionary outlive the stored values compressed with
+ * it (for a value that is only held in memory, see dict_fetch()):
  *
  * - A dictionary belongs to one column, and a value compressed with it is
  *   stored only in that column.  Anywhere else the value is decompressed
@@ -57,22 +57,27 @@
 #include "catalog/pg_database.h"
 #include "catalog/pg_dictionary.h"
 #include "catalog/pg_type.h"
+#include "commands/vacuum.h"
+#include "common/pg_prng.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/value.h"
 #include "pgstat.h"
 #include "port/pg_crc32c.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
+#include "utils/attoptcache.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -89,6 +94,13 @@
 
 /* zstd recommends samples totalling about 100 times the dictionary size */
 #define DICT_SAMPLE_FACTOR	100
+
+/* Retraining by ANALYZE; see toast_dictionary_evolve() */
+#define DICT_EVOLVE_SIZE		(64 * 1024) /* largest dictionary to train */
+#define DICT_EVOLVE_HOLDOUT		5	/* test on one value in this many */
+#define DICT_EVOLVE_MIN_VALUES	1000	/* see dict_try_candidate() */
+#define DICT_EVOLVE_MIN_GAIN	0.05	/* gain that a new dictionary needs */
+#define DICT_EVOLVE_MAX_DICTS	8	/* per column, not counting retired */
 
 /* lz4 matches reach back at most 64kB, so it uses only a dictionary's end */
 #define LZ4_DICT_WINDOW		(64 * 1024)
@@ -1164,6 +1176,36 @@ dict_collect_samples(Relation rel, AttrNumber attnum, int32 dict_size,
 
 	return nsamples;
 }
+
+/*
+ * Train a dictionary of at most dict_size bytes for column attnum of rel, and
+ * make it the column's current dictionary.  The nsamples samples are
+ * concatenated in *samples, with their lengths in sizes[].  Returns the new
+ * dictionary's OID, or InvalidOid if the samples are too few or too small for
+ * zstd to build a dictionary from.
+ */
+static Oid
+dict_train(Relation rel, AttrNumber attnum, int32 dict_size,
+		   StringInfo samples, size_t *sizes, int nsamples)
+{
+	void	   *dictbuf;
+	size_t		dictlen;
+
+	if (nsamples == 0)
+		return InvalidOid;
+
+	dictbuf = palloc(dict_size);
+	dictlen = ZDICT_trainFromBuffer(dictbuf, dict_size, samples->data, sizes,
+									nsamples);
+	if (ZDICT_isError(dictlen))
+		return InvalidOid;
+
+	/* zstd_dict_decompress_datum() relies on the ID that zstd assigns. */
+	if (ZSTD_getDictID_fromDict(dictbuf, dictlen) == 0)
+		elog(ERROR, "trained compression dictionary has no dictionary ID");
+
+	return dict_install(rel, attnum, InvalidOid, true, false, dictbuf, dictlen);
+}
 #endif							/* USE_ZSTD */
 
 /*
@@ -1198,9 +1240,7 @@ pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 	StringInfoData samples;
 	size_t	   *sizes;
 	int			nsamples;
-	void	   *dictbuf;
-	size_t		dictlen = 0;
-	Oid			dictid = InvalidOid;
+	Oid			dictid;
 
 	if (dict_size < DICT_MIN_SIZE || dict_size > DICT_MAX_SIZE)
 		ereport(ERROR,
@@ -1267,27 +1307,16 @@ pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 	nsamples = dict_collect_samples(rel, attnum, dict_size, &samples, sizes);
 
 	/*
-	 * Train.  The trainer fails if the samples are too few or too small for
-	 * it to build a dictionary from, which is not an error: the column goes
+	 * Train.  Too few or too small samples are not an error: the column goes
 	 * on without a new dictionary.
 	 */
-	dictbuf = palloc(dict_size);
-	if (nsamples > 0)
-		dictlen = ZDICT_trainFromBuffer(dictbuf, dict_size, samples.data,
-										sizes, nsamples);
-	if (nsamples == 0 || ZDICT_isError(dictlen))
+	dictid = dict_train(rel, attnum, dict_size, &samples, sizes, nsamples);
+	if (OidIsValid(dictid))
+		pgstat_count_toast_dict_dicts_trained();
+	else
 		ereport(NOTICE,
 				(errmsg("could not train a compression dictionary for column \"%s\" from %d values",
 						colname, nsamples)));
-	else
-	{
-		/* zstd_dict_decompress_datum() relies on the ID that zstd assigns. */
-		if (ZSTD_getDictID_fromDict(dictbuf, dictlen) == 0)
-			elog(ERROR, "trained compression dictionary has no dictionary ID");
-		dictid = dict_install(rel, attnum, InvalidOid, true, false,
-							  dictbuf, dictlen);
-		pgstat_count_toast_dict_dicts_trained();
-	}
 
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(workcxt);
@@ -1298,6 +1327,324 @@ pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 	if (!OidIsValid(dictid))
 		PG_RETURN_NULL();
 	PG_RETURN_OID(dictid);
+#endif
+}
+
+#ifdef USE_ZSTD
+/*
+ * Return the total size of the nvalues values when each is compressed with
+ * method cmethod, using dictionary dictid, or none if it is InvalidOid.
+ */
+static Size
+dict_compressed_size(char cmethod, Oid dictid, varlena **values, int nvalues)
+{
+	Size		total = 0;
+
+	for (int i = 0; i < nvalues; i++)
+	{
+		Size		size = VARSIZE(values[i]);
+		varlena    *tmp;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (cmethod == TOAST_ZSTD_DICT_COMPRESSION)
+			tmp = OidIsValid(dictid) ?
+				zstd_dict_compress_datum(values[i], dictid) :
+				zstd_compress_datum(values[i]);
+		else
+			tmp = OidIsValid(dictid) ?
+				lz4_dict_compress_datum(values[i], dictid) :
+				lz4_compress_datum(values[i]);
+
+		/* A value that does not get smaller is stored uncompressed. */
+		if (tmp != NULL)
+		{
+			size = Min(size, VARSIZE(tmp));
+			pfree(tmp);
+		}
+		total += size;
+	}
+	return total;
+}
+
+/*
+ * Train a dictionary for column attnum of rel from the rows that ANALYZE
+ * sampled, make it the column's current dictionary, and return whether it
+ * should stay so.  It should if it makes values that it was not trained on
+ * smaller, by DICT_EVOLVE_MIN_GAIN, than curid does.  curid is the column's
+ * dictionary until now, or InvalidOid if it has none.
+ *
+ * If this returns false or fails, the caller must roll back what it did.
+ */
+static bool
+dict_try_candidate(Relation rel, AttrNumber attnum, Oid curid,
+				   HeapTuple *rows, int numrows, int elevel)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Form_pg_attribute att = TupleDescAttr(tupdesc, attnum - 1);
+	size_t		budget = (size_t) DICT_EVOLVE_SIZE * DICT_SAMPLE_FACTOR;
+	StringInfoData samples;
+	size_t	   *sizes;
+	int			nsamples = 0;
+	varlena   **tests;
+	int			ntests = 0;
+	int32		dict_size;
+	Oid			dictid = InvalidOid;
+	Size		cursize;
+	Size		newsize;
+	bool		better;
+
+	initStringInfo(&samples);
+	sizes = palloc_array(size_t, DICT_MAX_SAMPLES);
+	tests = palloc_array(varlena *, DICT_MAX_SAMPLES);
+
+	/*
+	 * Collect the samples, and the values to test the dictionary on.  The
+	 * limits can end this before all rows were seen, and the rows are in
+	 * physical order, so take them in random order.
+	 */
+	for (int i = 0; i < numrows; i++)
+	{
+		int			j = pg_prng_uint64_range(&pg_global_prng_state, i, numrows - 1);
+		HeapTuple	row = rows[j];
+		Datum		d;
+		bool		isnull;
+		varlena    *value;
+
+		if (nsamples + ntests >= DICT_MAX_SAMPLES || samples.len >= budget)
+			break;
+
+		rows[j] = rows[i];
+		rows[i] = row;
+
+		vacuum_delay_point(true);
+
+		d = heap_getattr(row, attnum, tupdesc, &isnull);
+		if (isnull)
+			continue;
+		value = (varlena *) DatumGetPointer(d);
+
+		/*
+		 * Skip a value stored in line and uncompressed.  Most likely its row
+		 * is too short for its values to be compressed, so it does not matter
+		 * how well a dictionary would compress them.
+		 */
+		if (!VARATT_IS_COMPRESSED(value) && !VARATT_IS_OUT_OF_LINE(value))
+			continue;
+
+		/*
+		 * A dictionary does little for a value longer than itself, so don't
+		 * fetch such a value.  This also keeps a few of them from using up
+		 * the budget.
+		 */
+		if (toast_raw_datum_size(d) > DICT_EVOLVE_SIZE)
+			continue;
+
+		value = detoast_attr(value);
+		if ((nsamples + ntests) % DICT_EVOLVE_HOLDOUT == 0)
+			tests[ntests++] = value;
+		else
+		{
+			sizes[nsamples++] = VARSIZE(value) - VARHDRSZ;
+			appendBinaryStringInfo(&samples, VARDATA(value),
+								   VARSIZE(value) - VARHDRSZ);
+			pfree(value);
+		}
+	}
+
+	/*
+	 * Train on the samples, with a smaller dictionary for a small sample.  If
+	 * the sample is too small, the comparison below depends on chance, and
+	 * would replace the dictionary of data that has not changed.
+	 */
+	dict_size = Min(DICT_EVOLVE_SIZE, samples.len / DICT_SAMPLE_FACTOR);
+	dict_size = Max(DICT_MIN_SIZE, dict_size);
+	if (nsamples + ntests >= DICT_EVOLVE_MIN_VALUES || samples.len >= budget)
+		dictid = dict_train(rel, attnum, dict_size, &samples, sizes, nsamples);
+	if (!OidIsValid(dictid))
+	{
+		ereport(elevel,
+				(errmsg("\"%s\": could not train a compression dictionary for column \"%s\" from %d compressed values",
+						RelationGetRelationName(rel), NameStr(att->attname),
+						nsamples + ntests)));
+		return false;
+	}
+
+	/* Compare the two on the other values. */
+	cursize = dict_compressed_size(att->attcompression, curid, tests, ntests);
+	newsize = dict_compressed_size(att->attcompression, dictid, tests, ntests);
+	better = newsize < cursize * (1.0 - DICT_EVOLVE_MIN_GAIN);
+
+	ereport(elevel,
+			(better ?
+			 errmsg("\"%s\": new compression dictionary for column \"%s\"",
+					RelationGetRelationName(rel), NameStr(att->attname)) :
+			 errmsg("\"%s\": no better compression dictionary found for column \"%s\"",
+					RelationGetRelationName(rel), NameStr(att->attname)),
+			 errdetail("The values used for comparison take %zu bytes with the newly trained dictionary, and %zu bytes as the column is compressed now.",
+					   newsize, cursize)));
+	return better;
+}
+
+/*
+ * Do the work of toast_dictionary_evolve() for column attnum of rel.
+ */
+static void
+dict_evolve_column(Relation rel, AttrNumber attnum, HeapTuple *rows,
+				   int numrows, int elevel)
+{
+	Relation	drel;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	Oid			curid = InvalidOid;
+	int			ndicts = 0;
+	char	   *colname = NameStr(TupleDescAttr(RelationGetDescr(rel), attnum - 1)->attname);
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	MemoryContext workcxt;
+	volatile bool keep = false;
+	ErrorData  *volatile edata = NULL;
+
+	/* Find the column's current dictionary, and count those in use. */
+	drel = table_open(DictionaryRelationId, AccessShareLock);
+	scan = dict_beginscan(drel, RelationGetRelid(rel), attnum);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_dictionary d = (Form_pg_dictionary) GETSTRUCT(tup);
+
+		if (d->tdretired)
+			continue;
+		if (d->tdcurrent)
+			curid = d->oid;
+		ndicts++;
+	}
+	systable_endscan(scan);
+	table_close(drel, AccessShareLock);
+
+	/*
+	 * Data that keeps changing could otherwise add dictionaries without end,
+	 * and a backend that reads the column keeps each one it needs in memory.
+	 */
+	if (ndicts >= DICT_EVOLVE_MAX_DICTS)
+	{
+		ereport(elevel,
+				(errmsg("\"%s\": column \"%s\" has too many compression dictionaries to train another",
+						RelationGetRelationName(rel), colname),
+				 errhint("Rewrite the table, for example with VACUUM FULL, to retire the dictionaries that are not current.")));
+		return;
+	}
+
+	/*
+	 * Use a subtransaction, both to get rid of a dictionary that is not
+	 * better and to let ANALYZE go on after an error.  This reads values that
+	 * ANALYZE otherwise does not, so a damaged one would make every ANALYZE
+	 * of the table fail.  Note that a rollback also ends the reporting of
+	 * ANALYZE's progress.
+	 */
+	workcxt = AllocSetContextCreate(CurrentMemoryContext,
+									"compression dictionary evolution",
+									ALLOCSET_DEFAULT_SIZES);
+
+	/*
+	 * A subtransaction cannot start while changes to the catalogs, here those
+	 * that ANALYZE made, are not visible to this transaction yet.
+	 */
+	CommandCounterIncrement();
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(workcxt);
+	PG_TRY();
+	{
+		keep = dict_try_candidate(rel, attnum, curid, rows, numrows, elevel);
+		if (keep)
+			ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		keep = false;
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	if (!keep)
+		RollbackAndReleaseCurrentSubTransaction();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	MemoryContextDelete(workcxt);
+
+	if (keep)
+		pgstat_count_toast_dict_dicts_trained();
+
+	if (edata != NULL)
+	{
+		/* A cancel request is meant for the whole command. */
+		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			ReThrowError(edata);
+
+		ereport(WARNING,
+				(errcode(edata->sqlerrcode),
+				 errmsg("could not train a compression dictionary for column \"%s\" of relation \"%s.%s\"",
+						colname,
+						get_namespace_name(RelationGetNamespace(rel)),
+						RelationGetRelationName(rel)),
+				 errdetail_internal("%s", edata->message)));
+		FreeErrorData(edata);
+	}
+}
+#endif							/* USE_ZSTD */
+
+/*
+ * For each column of rel with the dictionary_evolution option set, train a
+ * dictionary from the rows that ANALYZE sampled, and make it the column's
+ * current one if it compresses better than what the column uses now.
+ *
+ * va_cols lists the names of the columns being analyzed, or is NIL for all.
+ * What was done is reported at elevel.  This changes the order of rows[].
+ *
+ * The caller must not be in a transaction block.  If this trained a
+ * dictionary there, the rest of the block would compress with neither the
+ * previous dictionary nor, per dict_is_usable(), the new one.
+ */
+void
+toast_dictionary_evolve(Relation rel, List *va_cols, HeapTuple *rows,
+						int numrows, int elevel)
+{
+#ifdef USE_ZSTD
+	/* As in pg_train_toast_dictionary(), only these can have dictionaries. */
+	if ((rel->rd_rel->relkind != RELKIND_RELATION &&
+		 rel->rd_rel->relkind != RELKIND_MATVIEW) ||
+		IsCatalogRelation(rel))
+		return;
+
+	/*
+	 * ANALYZE is allowed in a read-only transaction, but a new dictionary
+	 * changes how later values are stored, which is more than statistics.
+	 */
+	if (XactReadOnly)
+		return;
+
+	/*
+	 * Outside a transaction block, nothing else in this session can have the
+	 * table open.  pg_train_toast_dictionary() explains why that matters.
+	 */
+	Assert(rel->rd_refcnt == 1);
+
+	for (AttrNumber attnum = 1; attnum <= RelationGetNumberOfAttributes(rel); attnum++)
+	{
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
+		AttributeOpts *aopt;
+
+		if (!dict_attr_uses_dict(att))
+			continue;
+		aopt = get_attribute_options(RelationGetRelid(rel), attnum);
+		if (aopt == NULL || !aopt->dictionary_evolution)
+			continue;
+		if (va_cols != NIL &&
+			!list_member(va_cols, makeString(NameStr(att->attname))))
+			continue;
+
+		dict_evolve_column(rel, attnum, rows, numrows, elevel);
+	}
 #endif
 }
 

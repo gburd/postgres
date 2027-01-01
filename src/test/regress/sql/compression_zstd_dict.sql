@@ -414,6 +414,92 @@ SELECT bool_and(f1 = doc(id::int)) AS all_equal FROM cmdict WHERE id <= 400;
 ALTER TABLE cmdict ALTER COLUMN f1 SET STORAGE EXTENDED;
 
 ----------------------------------------------------------------------
+-- Training by ANALYZE
+----------------------------------------------------------------------
+
+CREATE TABLE cmevo (id int, f1 text COMPRESSION zstd_dict)
+  WITH (autovacuum_enabled = off);
+INSERT INTO cmevo SELECT g, doc(g) FROM generate_series(1, 900) g;
+-- not from fewer than 1000 values
+ALTER TABLE cmevo ALTER COLUMN f1 SET (dictionary_evolution = on);
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+INSERT INTO cmevo SELECT g, doc(g) FROM generate_series(901, 1200) g;
+-- nor if the column does not have the option
+ALTER TABLE cmevo ALTER COLUMN f1 RESET (dictionary_evolution);
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+-- nor in a transaction block or a read-only transaction, nor when the
+-- column is not being analyzed
+ALTER TABLE cmevo ALTER COLUMN f1 SET (dictionary_evolution = on);
+BEGIN;
+ANALYZE cmevo;
+COMMIT;
+SET default_transaction_read_only = on;
+ANALYZE cmevo;
+RESET default_transaction_read_only;
+ANALYZE cmevo (id);
+SELECT * FROM dicts('cmevo'::regclass);
+-- a statistics target of 0 does not matter
+ALTER TABLE cmevo ALTER COLUMN f1 SET STATISTICS 0;
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+UPDATE cmevo SET f1 = f1 || '';
+SELECT pg_column_compression(f1), count(*) FROM cmevo GROUP BY 1;
+-- with the same data, a new dictionary is not better, and is not kept
+SELECT oid AS evo_dict FROM pg_dictionary
+  WHERE tdrelid = 'cmevo'::regclass AND tdcurrent \gset
+ANALYZE cmevo;
+SELECT count(*), bool_and(oid = :evo_dict) AS same_dict FROM pg_dictionary
+  WHERE tdrelid = 'cmevo'::regclass;
+-- with other data it is, though the table has not grown
+CREATE FUNCTION xmldoc(i int) RETURNS text LANGUAGE SQL AS $$
+  SELECT format('<shipment number="%s"><owner>warehouse</owner><zone>cold</zone>'
+                '<carrier>freightways</carrier><seal>%s</seal><note>%s</note></shipment>',
+                i, fipshash(i::text), repeat('consectetur adipiscing elit ', 80))
+$$;
+UPDATE cmevo SET f1 = xmldoc(id) WHERE id > 40;
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+SELECT bool_or(oid = :evo_dict AND tdcurrent) AS same_dict FROM pg_dictionary
+  WHERE tdrelid = 'cmevo'::regclass;
+INSERT INTO cmevo SELECT g, xmldoc(g) FROM generate_series(1201, 1220) g;
+SELECT bool_and(f1 = CASE WHEN id > 40 THEN xmldoc(id) ELSE doc(id) END) AS all_equal
+  FROM cmevo;
+-- no more than eight dictionaries, not counting retired ones
+SELECT count(pg_train_toast_dictionary('cmevo', 'f1', 1024))
+  FROM generate_series(1, 6);
+SELECT * FROM dicts('cmevo'::regclass);
+UPDATE cmevo SET f1 = doc(id);
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+VACUUM FULL cmevo;
+ANALYZE cmevo;
+SELECT * FROM dicts('cmevo'::regclass);
+-- an error while training does not make ANALYZE fail
+UPDATE cmevo SET f1 = f1 || '';
+DELETE FROM pg_dictionary WHERE tdrelid = 'cmevo'::regclass;
+\set VERBOSITY terse
+ANALYZE cmevo;
+\set VERBOSITY default
+SELECT * FROM dicts('cmevo'::regclass);
+SELECT reltuples FROM pg_class WHERE oid = 'cmevo'::regclass;
+DROP TABLE cmevo;
+DROP FUNCTION xmldoc(int);
+
+-- a dictionary does not help with random data, so none is kept
+CREATE TABLE cmnoise (id int, f1 bytea COMPRESSION zstd_dict)
+  WITH (autovacuum_enabled = off);
+ALTER TABLE cmnoise ALTER COLUMN f1 SET (dictionary_evolution = on);
+INSERT INTO cmnoise
+  SELECT g, (SELECT string_agg(sha256(format('%s %s', g, i)::bytea), '')
+               FROM generate_series(1, 100) i)
+  FROM generate_series(1, 1200) g;
+ANALYZE cmnoise;
+SELECT * FROM dicts('cmnoise'::regclass);
+DROP TABLE cmnoise;
+
+----------------------------------------------------------------------
 -- Cleanup with the owning objects
 ----------------------------------------------------------------------
 

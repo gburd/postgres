@@ -33,9 +33,9 @@
  * decompression.
  *
  * dicts_trained, dicts_retired, dicts_deleted: dictionaries installed by
- * pg_train_toast_dictionary(), and marked retired and deleted by a rewrite
- * or truncation of their table (toast_dictionary_prune()), whether or not
- * the transaction that did so commits.
+ * pg_train_toast_dictionary() or by ANALYZE, and marked retired and deleted
+ * by a rewrite or truncation of their table (toast_dictionary_prune()),
+ * whether or not the transaction that did so commits.
  *
  * The counting functions are called once per value on paths that compress
  * or decompress it anyway, so they only bump a backend-local counter.
