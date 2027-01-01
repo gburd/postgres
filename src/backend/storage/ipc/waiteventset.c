@@ -1282,9 +1282,17 @@ WaitEventSetWaitInternal(void *callback_arg)
 
 		if (rc == -1)
 		{
-			if (logical_timeout >= 0 && process_due_logical_timeouts())
-				continue;
-			break;				/* timeout occurred */
+			bool		fired = logical_timeout >= 0 &&
+				process_due_logical_timeouts();
+
+			/*
+			 * If one of the backend's own timeouts limited the sleep, our
+			 * caller's has not been reached, even if nothing was due: the
+			 * clock can have been set back meanwhile.  The next pass computes
+			 * a new delay.
+			 */
+			if (!fired && block_timeout == cur_timeout)
+				break;			/* timeout occurred */
 		}
 		else
 			returned_events += rc;
