@@ -1751,7 +1751,11 @@ CreateConflictDetectionSlot(void)
 bool
 IsLogicalLauncher(void)
 {
-	if (LogicalRepCtx->launcher_threaded)
+	/*
+	 * All backends that are fibers have the same PID.  Decide by what we are,
+	 * because what the launcher is can't be relied on while it starts or exits.
+	 */
+	if (ApplyLauncherIsThreadedRuntime())
 		return LogicalRepCtx->launcher_procno == MyProcNumber;
 
 	return LogicalRepCtx->launcher_pid == MyProcPid;
