@@ -20,13 +20,20 @@ max_parallel_workers_per_gather = 0
 });
 $node->start;
 
-my $busy = $node->background_psql('postgres', on_error_stop => 0);
-my $busy_pid = $busy->query_safe('SELECT pg_backend_pid()');
-$busy->query_until(
-	qr/start/, q{
+# Use two sessions that compute, because giving up the thread in turns is harder
+# than giving it up alone.
+my @busy;
+my @busy_pids;
+for my $i (0 .. 1)
+{
+	$busy[$i] = $node->background_psql('postgres', on_error_stop => 0);
+	$busy_pids[$i] = $busy[$i]->query_safe('SELECT pg_backend_pid()');
+	$busy[$i]->query_until(
+		qr/start/, q{
 \echo start
 DO $$ BEGIN LOOP END LOOP; END $$;
 });
+}
 
 # A sort that writes its memory to a file does not look for a cancel between
 # two writes, unless the code for temporary files does.
@@ -49,31 +56,25 @@ like($sort->{stderr}, qr/canceling statement due to user request/,
 $sort->quit;
 
 # Each query waits for the client once.
-SKIP:
-{
-	skip 'needs a self-pipe, see xtc_pg_yield_if_due()', 1
-	  unless $^O eq 'linux';
-	my ($stdout, $stderr, $timed_out) = ('', '', 0);
-	my $h = IPC::Run::start(
-		[
-			'pgbench', '--no-vacuum', '--client' => 1, '--transactions' => 500,
-			'--file' => '-', '--host' => $node->host, '--port' => $node->port,
-			'postgres'
-		],
-		'<' => \'SELECT 1;',
-		'>' => \$stdout,
-		'2>' => \$stderr,
-		my $timer =
-		  IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
-	my $ok = eval { $h->finish; };
-	$h->kill_kill unless $ok;
-	ok($ok, 'a client gets answers to 500 queries');
-}
+my ($stdout, $stderr) = ('', '');
+my $h = IPC::Run::start(
+	[
+		'pgbench', '--no-vacuum', '--client' => 1, '--transactions' => 500,
+		'--file' => '-', '--host' => $node->host, '--port' => $node->port,
+		'postgres'
+	],
+	'<' => \'SELECT 1;',
+	'>' => \$stdout,
+	'2>' => \$stderr,
+	my $timer = IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
+my $ok = eval { $h->finish; };
+$h->kill_kill unless $ok;
+ok($ok, 'a client gets answers to 500 queries');
 
 # Wakeups that a backend got while it was idle must not slow down a computation
 # later.  Canceling an idle session only wakes it.  Do so more often than its
 # self-pipe has room for.
-$node->safe_psql('postgres', "SELECT pg_cancel_backend($busy_pid)");
+$node->safe_psql('postgres', "SELECT pg_cancel_backend($_)") for @busy_pids;
 my $idle = $node->background_psql('postgres');
 my $idle_pid = $idle->query_safe('SELECT pg_backend_pid()');
 $node->pgbench(
@@ -89,6 +90,6 @@ $idle->query_safe(
 cmp_ok(time - $start, '<', 20, 'and it still computes at full speed');
 $idle->quit;
 
-$busy->quit;
+$_->quit for @busy;
 $node->stop;
 done_testing();

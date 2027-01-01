@@ -41,6 +41,7 @@
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "postmaster/pg_xtc_carrier.h"
+#include "postmaster/postmaster.h"
 #include "storage/latch.h"
 #include "storage/waiteventset.h"
 #include "utils/backend_runtime.h"
@@ -116,6 +117,9 @@ static pthread_mutex_t g_xtc_start_lock = PTHREAD_MUTEX_INITIALIZER;
 #define XTC_PG_MAX_LOOPS 1024
 static xtc_supervisor_t *g_xtc_orc_sup[XTC_PG_MAX_LOOPS];
 static xtc_pid_t g_xtc_spawner_pid[XTC_PG_MAX_LOOPS];
+
+/* For each loop, held by the fiber that makes it poll; see xtc_carrier_poll(). */
+static xtc_amutex_t *g_xtc_poll_mutex[XTC_PG_MAX_LOOPS];
 
 /*
  * Set (and the postmaster latch kicked) when a supervisor observes a genuine
@@ -439,6 +443,12 @@ xtc_carrier_start_supervision(void)
 		 * that a runaway compute loop cannot hold the loop against a cancel.
 		 */
 		xtc_loop_set_yield_budget(loop, XTC_PG_YIELD_BUDGET_NS);
+
+		if (xtc_amutex_create(&g_xtc_poll_mutex[i]) != XTC_OK)
+		{
+			elog(LOG, "xtc: could not create the poll mutex of loop %d", i);
+			return -1;
+		}
 
 		opts.strategy = XTC_SUP_ONE_FOR_ONE;
 		opts.on_child_down = xtc_carrier_child_down;
@@ -883,6 +893,47 @@ xtc_pg_notify_wait(struct xtc_notify *n)
 		elog(PANIC, "could not wait for a backend wakeup: libxtc error %d", rc);
 }
 
+/* The index of the loop that the calling fiber runs on */
+static int
+xtc_carrier_my_loop(void)
+{
+	return (g_xtc_exec != NULL) ? xtc_exec_loop_id() : 0;
+}
+
+/*
+ * Make the loop of the calling fiber ask the kernel about I/O.
+ *
+ * A loop does that when no fiber is ready to run, or else after 64 runs.  A
+ * fiber that calls xtc_yield() is ready at once, so if that is all it does,
+ * others on the loop wait for 64 times our yield budget to learn that a client
+ * has sent a query or a write has finished.
+ *
+ * So wait for a descriptor that is always ready, which ends only when the loop
+ * has asked.  The write end of the postmaster death pipe will do, because
+ * nobody writes to it.  A loop accepts only one waiter for a descriptor, hence
+ * the mutex.  It also makes the loop ask once for each fiber that gets here,
+ * instead of once for all of them together.
+ *
+ * A wakeup sent to us earlier ends the first wait at once, so try twice.  If
+ * that fails too, the loop asks the next time a fiber gets here.
+ *
+ * NB: other backends can run on the thread meanwhile, so the caller has to save
+ * and restore its current work.
+ */
+static void
+xtc_carrier_poll(void)
+{
+	xtc_amutex_t *mutex = g_xtc_poll_mutex[xtc_carrier_my_loop()];
+	uint32_t	revents = 0;
+
+	if (xtc_amutex_lock(mutex, XTC_FOREVER) != XTC_OK)
+		return;
+	for (int i = 0; i < 2 && (revents & XTC_IO_WRITABLE) == 0; i++)
+		(void) xtc_proc_wait_fd(postmaster_alive_fds[POSTMASTER_FD_OWN],
+								XTC_IO_WRITABLE, XTC_FOREVER, &revents);
+	(void) xtc_amutex_unlock(mutex);
+}
+
 /*
  * Yield the loop if this fiber has run longer than the loop's yield budget.
  * Returns true if it did.
@@ -895,7 +946,6 @@ bool
 xtc_pg_yield_if_due(void)
 {
 	PgCurrentWorkSnapshot snap;
-	int			ready_fd;
 
 	if (!xtc_pg_in_backend_fiber())
 	{
@@ -926,29 +976,11 @@ xtc_pg_yield_if_due(void)
 		return false;
 
 	/*
-	 * A loop asks the kernel about I/O when no fiber is ready to run, or else
-	 * after 64 runs.  After xtc_yield() this fiber is ready at once, so others
-	 * on the loop would wait for 64 times our budget to learn that a client
-	 * has sent a query or a write has finished.
-	 *
-	 * Wait for a descriptor that is always ready instead.  Then the loop has
-	 * to ask the kernel before we can run again.  The write end of our own
-	 * self-pipe will do.  A wakeup sent to us earlier ends the first wait at
-	 * once, and there can be only one of those.  If the second does not find
-	 * the pipe ready either, or there is none, just yield.
+	 * After the poll, go behind the fibers that it made ready.  Otherwise they
+	 * could wait for another budget of ours.
 	 */
-	ready_fd = GetWritableWakeupFd();
-	if (ready_fd >= 0)
-	{
-		for (int i = 0; i < 2; i++)
-		{
-			if (xtc_pg_wait_fd(ready_fd, WL_SOCKET_WRITEABLE, 1000) &
-				WL_SOCKET_WRITEABLE)
-				return true;
-		}
-	}
-
 	PgRuntimeSaveCurrentWork(&snap);
+	xtc_carrier_poll();
 	xtc_yield();
 	PgRuntimeRestoreCurrentWork(&snap);
 	XtcPgVerifyCurrentWorkIsSelf();
@@ -983,7 +1015,7 @@ xtc_pg_carrier_send_forged_down(int signo)
 		uint8_t		exit_kind;
 	}			pg_attribute_packed() down;
 
-	loop = (g_xtc_exec != NULL) ? xtc_exec_loop_id() : 0;
+	loop = xtc_carrier_my_loop();
 	if (loop < 0 || loop >= g_xtc_n_loops)
 		return false;
 	sup = g_xtc_spawner_pid[loop];

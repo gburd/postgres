@@ -2385,28 +2385,6 @@ ResOwnerReleaseWaitEventSet(Datum res)
 }
 
 #ifndef WIN32
-/*
- * Return a descriptor of this backend that is ready for writing, or -1 if it
- * has none.  This is for a fiber that wants to wait for something that is
- * ready; see xtc_pg_yield_if_due().
- *
- * It is the write end of the self-pipe.  Wakeups fill the pipe while nobody
- * reads it, as a fiber that waits for its client does not, so empty it first.
- * That loses nothing: the caller is not waiting for its latch, and whoever does
- * so next looks at the latch before it sleeps.
- */
-int
-GetWritableWakeupFd(void)
-{
-#if defined(WAIT_USE_SELF_PIPE)
-	if (selfpipe_writefd >= 0)
-		drain();
-	return selfpipe_writefd;
-#else
-	return -1;
-#endif
-}
-
 int
 GetWaitEventSetLatchWakeupFd(void)
 {

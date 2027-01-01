@@ -93,7 +93,6 @@ extern bool WaitEventSetCanReportClosed(void);
 
 #ifndef WIN32
 extern int	GetWaitEventSetLatchWakeupFd(void);
-extern int	GetWritableWakeupFd(void);
 extern void WakeupMyProc(void);
 extern void WakeupOtherProcFd(int fd);
 extern void WakeupOtherProc(int pid);
