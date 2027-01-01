@@ -63,6 +63,7 @@ tests += {
       't/044_busy_loop.pl',
       't/045_procedural_languages.pl',
       't/046_locale_settings.pl',
+      't/047_config_reload.pl',
     ],
   },
 }

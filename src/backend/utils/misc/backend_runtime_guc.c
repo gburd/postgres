@@ -800,6 +800,12 @@ PgCurrentCommitSiblingsRef(void)
 	return &PgCurrentSessionAccessWalGUCState()->commit_siblings_value;
 }
 
+int *
+PgCurrentWalSyncMethodRef(void)
+{
+	return &PgCurrentSessionAccessWalGUCState()->wal_sync_method_value;
+}
+
 bool *
 PgCurrentTrackWalIoTimingRef(void)
 {

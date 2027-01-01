@@ -3906,6 +3906,7 @@
 { name => 'wal_sync_method', type => 'enum', context => 'PGC_SIGHUP', group => 'WAL_SETTINGS',
   short_desc => 'Selects the method used for forcing WAL updates to disk.',
   variable => 'wal_sync_method',
+  threaded_accessor => 'PgCurrentWalSyncMethodRef',
   boot_val => 'DEFAULT_WAL_SYNC_METHOD',
   options => 'wal_sync_method_options',
   assign_hook => 'assign_wal_sync_method',

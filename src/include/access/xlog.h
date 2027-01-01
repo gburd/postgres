@@ -31,7 +31,12 @@ enum WalSyncMethod
 	WAL_SYNC_METHOD_FSYNC_WRITETHROUGH,
 	WAL_SYNC_METHOD_OPEN_DSYNC	/* for O_DSYNC */
 };
-extern PGDLLIMPORT int wal_sync_method;
+#ifndef FRONTEND
+#ifndef PgCurrentWalSyncMethodRef
+extern int *PgCurrentWalSyncMethodRef(void);
+#endif
+#define wal_sync_method (*PgCurrentWalSyncMethodRef())
+#endif
 
 #ifndef FRONTEND
 #define ProcLastRecPtr (PgCurrentXLogState()->proc_last_rec_ptr)

@@ -439,6 +439,7 @@ static PG_THREAD_LOCAL PgSession early_session_fallback = {
 		.wal_consistency_checking_value = NULL,
 		.commit_delay_us = 0,
 		.commit_siblings_value = 5,
+		.wal_sync_method_value = DEFAULT_WAL_SYNC_METHOD,
 		.track_wal_io_timing_value = false,
 		.wal_skip_threshold_kb = 2048,
 #ifdef WAL_DEBUG
@@ -1307,6 +1308,7 @@ PgSessionInitializeAccessWalGUCState(PgSessionAccessWalGUCState *access_wal_guc)
 	access_wal_guc->wal_consistency_checking_value = NULL;
 	access_wal_guc->commit_delay_us = 0;
 	access_wal_guc->commit_siblings_value = 5;
+	access_wal_guc->wal_sync_method_value = DEFAULT_WAL_SYNC_METHOD;
 	access_wal_guc->track_wal_io_timing_value = false;
 	access_wal_guc->wal_skip_threshold_kb = 2048;
 #ifdef WAL_DEBUG

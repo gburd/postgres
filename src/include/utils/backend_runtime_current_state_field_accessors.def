@@ -356,6 +356,8 @@
 	(&PgCurrentSessionAccessWalGUCState()->commit_delay_us)
 #define PgCurrentCommitSiblingsRef() \
 	(&PgCurrentSessionAccessWalGUCState()->commit_siblings_value)
+#define PgCurrentWalSyncMethodRef() \
+	(&PgCurrentSessionAccessWalGUCState()->wal_sync_method_value)
 #define PgCurrentTrackWalIoTimingRef() \
 	(&PgCurrentSessionAccessWalGUCState()->track_wal_io_timing_value)
 #define PgCurrentWalSkipThresholdRef() \

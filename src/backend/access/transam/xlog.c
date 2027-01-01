@@ -134,7 +134,6 @@ bool		wal_log_hints = false;
  * public names remain available through compatibility macros in access/xlog.h.
  */
 bool		log_checkpoints = true;
-int			wal_sync_method = DEFAULT_WAL_SYNC_METHOD;
 int			wal_level = WAL_LEVEL_REPLICA;
 int			wal_retrieve_retry_interval = 5000;
 int			max_slot_wal_keep_size_mb = -1;

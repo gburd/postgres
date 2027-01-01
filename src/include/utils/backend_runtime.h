@@ -1578,6 +1578,7 @@ typedef struct PgSessionAccessWalGUCState
 	bool	   *wal_consistency_checking_value;
 	int			commit_delay_us;
 	int			commit_siblings_value;
+	int			wal_sync_method_value;
 	bool		track_wal_io_timing_value;
 	int			wal_skip_threshold_kb;
 #ifdef WAL_DEBUG
@@ -2660,6 +2661,7 @@ extern char **PgCurrentWalConsistencyCheckingStringRef(void);
 extern bool **PgCurrentWalConsistencyCheckingRef(void);
 extern int *PgCurrentCommitDelayRef(void);
 extern int *PgCurrentCommitSiblingsRef(void);
+extern int *PgCurrentWalSyncMethodRef(void);
 extern bool *PgCurrentTrackWalIoTimingRef(void);
 extern int *PgCurrentWalSkipThresholdRef(void);
 #ifdef WAL_DEBUG
