@@ -35,6 +35,7 @@
 #include "libpq/scram.h"
 #include "miscadmin.h"
 #include "port/pg_bswap.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "postmaster/postmaster.h"
 #include "replication/walsender.h"
 #include "storage/ipc.h"
@@ -2307,6 +2308,141 @@ CheckBSDAuth(Port *port, char *user)
 
 static int	errdetail_for_ldap(LDAP *ldap);
 
+/* Not all LDAP implementations define this. */
+#ifndef LDAP_NO_ATTRS
+#define LDAP_NO_ATTRS "1.1"
+#endif
+
+/*
+ * A call of the LDAP library that can wait for a server.  It is made on
+ * another thread, so that other backends can run meanwhile.
+ */
+typedef struct LDAPCall
+{
+	int			(*fn) (struct LDAPCall *call);
+	LDAP	   *ldap;
+	char	   *arg1;
+	char	   *arg2;
+	int			scope;
+	LDAPMessage *message;		/* result of a search */
+	char	   *hostlist;		/* result of a DNS lookup */
+	int			rc;
+} LDAPCall;
+
+static void
+ldap_call_main(void *arg)
+{
+	LDAPCall   *call = (LDAPCall *) arg;
+
+	call->rc = call->fn(call);
+}
+
+static void
+ldap_call_free(void *arg)
+{
+	LDAPCall   *call = (LDAPCall *) arg;
+
+	if (call->message)
+		ldap_msgfree(call->message);
+	if (call->hostlist)
+		ldap_memfree(call->hostlist);
+	if (call->ldap)
+		ldap_unbind(call->ldap);
+	free(call->arg1);
+	free(call->arg2);
+	free(call);
+}
+
+/*
+ * Have another thread call fn, and return its result.  If this throws an
+ * error, *ldap is no longer valid, and will be freed.
+ *
+ * *message or *hostlist receives the result of a function that has one.
+ */
+static int
+ldap_call(int (*fn) (LDAPCall *call), LDAP **ldap,
+		  const char *arg1, const char *arg2, int scope,
+		  LDAPMessage **message, char **hostlist)
+{
+	LDAPCall   *call = (LDAPCall *) calloc(1, sizeof(LDAPCall));
+	int			rc;
+
+	if (call == NULL)
+		return LDAP_NO_MEMORY;
+	call->fn = fn;
+	call->scope = scope;
+	if ((arg1 && (call->arg1 = strdup(arg1)) == NULL) ||
+		(arg2 && (call->arg2 = strdup(arg2)) == NULL))
+	{
+		ldap_call_free(call);
+		return LDAP_NO_MEMORY;
+	}
+	if (ldap)
+		call->ldap = *ldap;
+
+	xtc_pg_call_on_thread(ldap_call_main, ldap_call_free, call,
+						  WAIT_EVENT_LDAP_SERVER);
+
+	rc = call->rc;
+	if (ldap)
+	{
+		*ldap = call->ldap;
+		call->ldap = NULL;
+	}
+	if (message)
+	{
+		*message = call->message;
+		call->message = NULL;
+	}
+	if (hostlist)
+	{
+		*hostlist = call->hostlist;
+		call->hostlist = NULL;
+	}
+	ldap_call_free(call);
+	return rc;
+}
+
+static int
+ldap_call_start_tls(LDAPCall *call)
+{
+#ifndef WIN32
+	return ldap_start_tls_s(call->ldap, NULL, NULL);
+#else
+	return ldap_start_tls_s(call->ldap, NULL, NULL, NULL, NULL);
+#endif
+}
+
+static int
+ldap_call_bind(LDAPCall *call)
+{
+	return ldap_simple_bind_s(call->ldap, call->arg1, call->arg2);
+}
+
+static int
+ldap_call_search(LDAPCall *call)
+{
+	char	   *attributes[] = {LDAP_NO_ATTRS, NULL};
+
+	return ldap_search_s(call->ldap, call->arg1, call->scope, call->arg2,
+						 attributes, 0, &call->message);
+}
+
+#ifdef HAVE_LDAP_INITIALIZE
+/* This can look up the name of our own host. */
+static int
+ldap_call_initialize(LDAPCall *call)
+{
+	return ldap_initialize(&call->ldap, call->arg1);
+}
+
+static int
+ldap_call_domain2hostlist(LDAPCall *call)
+{
+	return ldap_domain2hostlist(call->arg1, &call->hostlist);
+}
+#endif
+
 /*
  * Initialize a connection to the LDAP server, including setting up
  * TLS if requested.
@@ -2371,7 +2507,8 @@ InitializeLDAPConnection(Port *port, LDAP **ldap)
 			}
 
 			/* Look up a list of LDAP server hosts and port numbers */
-			if (ldap_domain2hostlist(domain, &hostlist))
+			if (ldap_call(ldap_call_domain2hostlist, NULL, domain, NULL, 0,
+						  NULL, &hostlist))
 			{
 				ereport(LOG,
 						(errmsg("LDAP authentication could not find DNS SRV records for \"%s\"",
@@ -2423,7 +2560,9 @@ InitializeLDAPConnection(Port *port, LDAP **ldap)
 			ldap_memfree(hostlist);
 
 		/* Finally, try to connect using the URI list */
-		r = ldap_initialize(ldap, uris.data);
+		*ldap = NULL;
+		r = ldap_call(ldap_call_initialize, ldap, uris.data, NULL, 0,
+					  NULL, NULL);
 		pfree(uris.data);
 		if (r != LDAP_SUCCESS)
 		{
@@ -2463,13 +2602,25 @@ InitializeLDAPConnection(Port *port, LDAP **ldap)
 		return STATUS_ERROR;
 	}
 
+#ifdef LDAP_OPT_NETWORK_TIMEOUT
+
+	/*
+	 * By default, the library waits for a silent server forever.  A call that
+	 * goes on after authentication_timeout has ended the session has to end
+	 * too.
+	 */
+	{
+		struct timeval timeout = {.tv_sec = AuthenticationTimeout};
+
+		(void) ldap_set_option(*ldap, LDAP_OPT_NETWORK_TIMEOUT, &timeout);
+		(void) ldap_set_option(*ldap, LDAP_OPT_TIMEOUT, &timeout);
+	}
+#endif
+
 	if (port->hba->ldaptls)
 	{
-#ifndef WIN32
-		if ((r = ldap_start_tls_s(*ldap, NULL, NULL)) != LDAP_SUCCESS)
-#else
-		if ((r = ldap_start_tls_s(*ldap, NULL, NULL, NULL, NULL)) != LDAP_SUCCESS)
-#endif
+		if ((r = ldap_call(ldap_call_start_tls, ldap, NULL, NULL, 0,
+						   NULL, NULL)) != LDAP_SUCCESS)
 		{
 			ereport(LOG,
 					(errmsg("could not start LDAP TLS session: %s",
@@ -2486,11 +2637,6 @@ InitializeLDAPConnection(Port *port, LDAP **ldap)
 /* Placeholders recognized by FormatSearchFilter.  For now just one. */
 #define LPH_USERNAME "$username"
 #define LPH_USERNAME_LEN (sizeof(LPH_USERNAME) - 1)
-
-/* Not all LDAP implementations define this. */
-#ifndef LDAP_NO_ATTRS
-#define LDAP_NO_ATTRS "1.1"
-#endif
 
 /* Not all LDAP implementations define this. */
 #ifndef LDAPS_PORT
@@ -2598,7 +2744,6 @@ CheckLDAPAuth(Port *port)
 		char	   *filter;
 		LDAPMessage *search_message;
 		LDAPMessage *entry;
-		char	   *attributes[] = {LDAP_NO_ATTRS, NULL};
 		char	   *dn;
 		char	   *c;
 		int			count;
@@ -2629,9 +2774,10 @@ CheckLDAPAuth(Port *port)
 		 * Bind with a pre-defined username/password (if available) for
 		 * searching. If none is specified, this turns into an anonymous bind.
 		 */
-		r = ldap_simple_bind_s(ldap,
-							   port->hba->ldapbinddn ? port->hba->ldapbinddn : "",
-							   port->hba->ldapbindpasswd ? ldap_password_hook(port->hba->ldapbindpasswd) : "");
+		r = ldap_call(ldap_call_bind, &ldap,
+					  port->hba->ldapbinddn ? port->hba->ldapbinddn : "",
+					  port->hba->ldapbindpasswd ? ldap_password_hook(port->hba->ldapbindpasswd) : "",
+					  0, NULL, NULL);
 		if (r != LDAP_SUCCESS)
 		{
 			ereport(LOG,
@@ -2654,13 +2800,9 @@ CheckLDAPAuth(Port *port)
 			filter = psprintf("(uid=%s)", port->user_name);
 
 		search_message = NULL;
-		r = ldap_search_s(ldap,
-						  port->hba->ldapbasedn,
-						  port->hba->ldapscope,
-						  filter,
-						  attributes,
-						  0,
-						  &search_message);
+		r = ldap_call(ldap_call_search, &ldap,
+					  port->hba->ldapbasedn, filter, port->hba->ldapscope,
+					  &search_message, NULL);
 
 		if (r != LDAP_SUCCESS)
 		{
@@ -2729,7 +2871,7 @@ CheckLDAPAuth(Port *port)
 							port->user_name,
 							port->hba->ldapsuffix ? port->hba->ldapsuffix : "");
 
-	r = ldap_simple_bind_s(ldap, fulluser, passwd);
+	r = ldap_call(ldap_call_bind, &ldap, fulluser, passwd, 0, NULL, NULL);
 
 	if (r != LDAP_SUCCESS)
 	{

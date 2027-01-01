@@ -80,6 +80,7 @@ tests += {
       't/051_login_timeout.pl',
       't/052_login_ident.pl',
       't/053_login_host_lookup.pl',
+      't/054_login_ldap.pl',
     ],
   },
 }
