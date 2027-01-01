@@ -2800,14 +2800,15 @@ is_objectclass_supported(Oid class_id)
 static const ObjectPropertyType *
 get_object_property_data(Oid class_id)
 {
-	static const ObjectPropertyType *prop_last = NULL;
+	static const ObjectPropertyType *volatile prop_last = NULL;
+	const ObjectPropertyType *last = prop_last;
 
 	/*
 	 * A shortcut to speed up multiple consecutive lookups of a particular
-	 * object class.
+	 * object class.  Backends that are threads share it, so look at it once.
 	 */
-	if (prop_last && prop_last->class_oid == class_id)
-		return prop_last;
+	if (last && last->class_oid == class_id)
+		return last;
 
 	for (size_t index = 0; index < lengthof(ObjectProperty); index++)
 	{
