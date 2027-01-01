@@ -1234,7 +1234,7 @@ pg_xml_init_library(void)
 		 * same values, so concurrent first calls race harmlessly.
 		 */
 		xmlSetExternalEntityLoader(xmlPgEntityLoader);
-		pg_runtime_resume_hook = xml_resume_hook;
+		PgRuntimeRegisterWaitHooks(NULL, xml_resume_hook);
 
 		first_time = false;
 	}

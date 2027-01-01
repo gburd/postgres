@@ -3066,16 +3066,25 @@ typedef struct PgCurrentWorkSnapshot
 	PgSession  *session;
 	PgConnection *connection;
 	PgExecution *execution;
+	bool		resume;			/* must the resume hooks be called? */
 } PgCurrentWorkSnapshot;
 
 /*
- * Called with the backend's own roots current after every restore of a
- * snapshot taken on a fiber, so per-thread library state that belongs to the
- * backend can be put back on the thread the fiber now runs on.  libxml's error
- * handler is the user: it lives in a thread-local of libxml's.
+ * Hooks for code that keeps a backend's state in thread-local storage of a
+ * library, such as the current interpreter of a procedural language.  Other
+ * backends use the thread while a fiber waits.
+ *
+ * "park" is called before a fiber waits.  It returns true if "resume" has to be
+ * called afterwards in any case.  Otherwise that is called only if another
+ * backend has used the thread meanwhile.  The backend's own state is current in
+ * both.  Neither may report errors or wait for a fiber, and "resume" can be
+ * called without a call of "park" before it.
  */
+typedef bool (*PgRuntimeParkHook) (void);
 typedef void (*PgRuntimeResumeHook) (void);
-extern PGDLLIMPORT PgRuntimeResumeHook pg_runtime_resume_hook;
+
+extern void PgRuntimeRegisterWaitHooks(PgRuntimeParkHook park,
+									   PgRuntimeResumeHook resume);
 
 extern void PgRuntimeSaveCurrentWork(PgCurrentWorkSnapshot *snap);
 extern void PgRuntimeRestoreCurrentWork(const PgCurrentWorkSnapshot *snap);

@@ -258,6 +258,15 @@ PgRuntimeSetCurrentWork(PgRuntime *runtime, PgCarrier *carrier,
 	PgRuntimeRefreshCurrentWork(rebind_session_gucs);
 }
 
+/* See PgRuntimeRegisterWaitHooks(). */
+#define MAX_WAIT_HOOKS 8
+static struct
+{
+	PgRuntimeParkHook park;
+	PgRuntimeResumeHook resume;
+}			wait_hooks[MAX_WAIT_HOOKS];
+static pg_atomic_uint32 num_wait_hooks;
+
 /*
  * Save and restore the pointers to the current backend's state.
  *
@@ -275,9 +284,13 @@ PgRuntimeSaveCurrentWork(PgCurrentWorkSnapshot *snap)
 	snap->session = CurrentPgSession;
 	snap->connection = CurrentPgConnection;
 	snap->execution = CurrentPgExecution;
+	snap->resume = false;
+	for (uint32 i = 0; i < pg_atomic_read_u32(&num_wait_hooks); i++)
+	{
+		if (wait_hooks[i].park != NULL && wait_hooks[i].park())
+			snap->resume = true;
+	}
 }
-
-PgRuntimeResumeHook pg_runtime_resume_hook = NULL;
 
 /*
  * Restore what PgRuntimeSaveCurrentWork() saved.
@@ -300,14 +313,51 @@ PgRuntimeRestoreCurrentWork(const PgCurrentWorkSnapshot *snap)
 		CurrentPgExecution == snap->execution &&
 		CurrentPgCarrier == snap->carrier &&
 		CurrentPgRuntime == snap->runtime)
-		return;
+	{
+		if (!snap->resume)
+			return;
+	}
+	else
+	{
+		PgRuntimeSetCurrentWork(snap->runtime, snap->carrier, snap->backend,
+								snap->session, snap->connection,
+								snap->execution, false);
+		pg_thread_locale_install();
+	}
 
-	PgRuntimeSetCurrentWork(snap->runtime, snap->carrier, snap->backend,
-							snap->session, snap->connection, snap->execution,
-							false);
-	pg_thread_locale_install();
-	if (pg_runtime_resume_hook != NULL)
-		pg_runtime_resume_hook();
+	for (uint32 i = 0; i < pg_atomic_read_u32(&num_wait_hooks); i++)
+		wait_hooks[i].resume();
+}
+
+/*
+ * Register hooks for the life of the process.  Registering a pair again does
+ * nothing, and backends on different threads can do so at once.
+ */
+void
+PgRuntimeRegisterWaitHooks(PgRuntimeParkHook park, PgRuntimeResumeHook resume)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	uint32		n;
+	bool		found = false;
+
+	pthread_mutex_lock(&lock);
+	n = pg_atomic_read_u32(&num_wait_hooks);
+	for (uint32 i = 0; i < n; i++)
+	{
+		if (wait_hooks[i].resume == resume)
+			found = true;
+	}
+	if (!found && n < MAX_WAIT_HOOKS)
+	{
+		wait_hooks[n].park = park;
+		wait_hooks[n].resume = resume;
+		pg_write_barrier();
+		pg_atomic_write_u32(&num_wait_hooks, n + 1);
+	}
+	pthread_mutex_unlock(&lock);
+
+	if (!found && n >= MAX_WAIT_HOOKS)
+		elog(ERROR, "too many wait hooks");
 }
 
 static void
