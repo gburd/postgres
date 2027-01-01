@@ -483,7 +483,15 @@ socket_close(int code, Datum arg)
 		 */
 		if (PgRuntimeIsThreadBacked(CurrentPgRuntime) &&
 			MyProcPort->sock != PGINVALID_SOCKET)
+		{
+			/*
+			 * If a wait for the socket has just ended, the kernel can still
+			 * hold a reference to it for the thread's event loop, and then
+			 * closing it does not tell the client.
+			 */
+			(void) shutdown(MyProcPort->sock, SHUT_WR);
 			closesocket(MyProcPort->sock);
+		}
 
 		/* Prevent any further I/O through this Port. */
 		MyProcPort->sock = PGINVALID_SOCKET;

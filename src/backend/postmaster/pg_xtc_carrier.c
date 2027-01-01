@@ -780,7 +780,8 @@ xtc_pg_wait_fd(int fd, int interest_pg, long timeout_ms)
 	if (revents & XTC_IO_WRITABLE)
 		out |= WL_SOCKET_WRITEABLE;
 	if (revents & (XTC_IO_HUP | XTC_IO_ERR))
-		out |= WL_SOCKET_READABLE;	/* let PG read and see EOF/err */
+		/* let the caller's read or write see the EOF or error */
+		out |= interest_pg & (WL_SOCKET_READABLE | WL_SOCKET_WRITEABLE);
 	return out;
 }
 

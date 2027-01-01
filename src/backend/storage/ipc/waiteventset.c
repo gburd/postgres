@@ -148,6 +148,10 @@ struct WaitEventSet
 	 */
 	bool		exit_on_postmaster_death;
 
+	/* number of sockets in the set, and the position of the last one */
+	int			nsockets;
+	int			socket_pos;
+
 #if defined(WAIT_USE_EPOLL)
 	int			epoll_fd;
 	/* epoll_wait returns events in a user provided arrays, allocate once */
@@ -691,6 +695,11 @@ AddWaitEventToSet(WaitEventSet *set, uint32 events, pgsocket fd, Latch *latch,
 #ifndef WIN32
 		event->fd = postmaster_alive_fds[POSTMASTER_FD_WATCH];
 #endif
+	}
+	else
+	{
+		set->nsockets++;
+		set->socket_pos = event->pos;
 	}
 
 	/* perform wait primitive specific initialization, if needed */
@@ -1389,6 +1398,40 @@ WaitEventSetOnFiber(void)
 #if defined(WAIT_USE_EPOLL)
 
 /*
+ * Can the calling fiber wait for the set's only socket itself, rather than for
+ * the epoll descriptor?  That saves the epoll_wait() that has to follow.
+ *
+ * The other events a set can contain must then reach the fiber another way:
+ *
+ * A latch: SetLatch() writes to a pipe that is in the epoll set, but it also
+ * calls xtc_proc_wake() for the fiber that the latch names as its owner.  If
+ * that fiber is not parked yet, libxtc keeps the wake, and the fiber's next
+ * wait for a descriptor returns at once.  So a SetLatch() that comes after
+ * WaitEventSetWait() has found the latch not set is not lost, provided that
+ * the latch named this fiber already.  Only its owner changes that.
+ *
+ * Postmaster death: a backend that is a fiber is part of the postmaster's
+ * process, and cannot outlive it.
+ */
+static inline bool
+WaitEventSetCanParkOnSocket(WaitEventSet *set)
+{
+	const uint32 supported = WL_SOCKET_READABLE | WL_SOCKET_WRITEABLE;
+	xtc_pid_t	self;
+
+	if (set->nsockets != 1 || set->latch == NULL ||
+		!set->latch->owner_fiber_valid ||
+		(set->events[set->socket_pos].events & ~supported) != 0 ||
+		!xtc_pg_in_backend_fiber())
+		return false;
+
+	self = xtc_self();
+	return set->latch->owner_fiber_loop == self.loop_id &&
+		set->latch->owner_fiber_local == self.local_id &&
+		set->latch->owner_fiber_gen == self.gen;
+}
+
+/*
  * Wait using linux's epoll_wait(2).
  *
  * This is the preferable wait method, as several readiness notifications are
@@ -1409,7 +1452,31 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 	{
 		bool		timed_out;
 
-		timed_out = !WaitEventSetParkFiber(set, set->epoll_fd, cur_timeout);
+		if (cur_timeout != 0 && WaitEventSetCanParkOnSocket(set))
+		{
+			cur_event = &set->events[set->socket_pos];
+			rc = xtc_pg_wait_fd(cur_event->fd, cur_event->events, cur_timeout);
+			if (rc & cur_event->events)
+			{
+				occurred_events->pos = cur_event->pos;
+				occurred_events->user_data = cur_event->user_data;
+				occurred_events->events = rc & cur_event->events;
+				occurred_events->fd = cur_event->fd;
+				return 1;
+			}
+
+			/* If it was the latch, the caller will find it set. */
+			if ((rc & WL_TIMEOUT) == 0)
+				return 0;
+
+			/*
+			 * On a busy loop, a timer can expire before the loop has asked the
+			 * kernel about the socket, so do that now.
+			 */
+			timed_out = true;
+		}
+		else
+			timed_out = !WaitEventSetParkFiber(set, set->epoll_fd, cur_timeout);
 
 		rc = epoll_wait(set->epoll_fd, set->epoll_ret_events,
 						Min(nevents, set->nevents_space), 0);
