@@ -1,8 +1,8 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# The lookup of a client's host name must not block the thread it is for, and
-# the login must still end when it should.  A library loaded with LD_PRELOAD
-# stands in for a name server that does not answer.
+# The lookup of a client's host name or operating system user must not block the
+# thread it is for, and the login must still end when it should.  A library
+# loaded with LD_PRELOAD stands in for a server that does not answer.
 use strict;
 use warnings FATAL => 'all';
 
@@ -33,12 +33,13 @@ sub restart_server
 
 sub start_login
 {
+	my ($host) = @_;
 	my %login = (out => '', err => '');
 	unlink("$dir/go", "$dir/started");
 	$login{run} = IPC::Run::start(
 		[
 			'psql', '-XAt', '-d',
-			'host=127.0.0.1 user=u dbname=postgres port=' . $node->port,
+			"host=$host user=u dbname=postgres port=" . $node->port,
 			'-c', 'SELECT 2'
 		],
 		'>' => \$login{out},
@@ -67,24 +68,26 @@ sub other_session_runs
 $node->start;
 $node->safe_psql('postgres', 'CREATE USER u');
 
-# A host name in pg_hba.conf takes two lookups, log_hostname one.
+# A host name in pg_hba.conf takes two lookups, the others one.
 my %hba = (
-	'pg_hba.conf' => 'client.slow.test',
-	'log_hostname' => '127.0.0.1/32');
+	'pg_hba.conf' => 'host all u client.slow.test trust',
+	'log_hostname' => 'host all u 127.0.0.1/32 trust',
+	'peer' => 'local all u peer map=any');
+$node->append_conf('pg_ident.conf', "any /^.*\$ u\n");
 foreach my $what (sort keys %hba)
 {
-	my $lookups = $what eq 'log_hostname' ? 1 : 2;
+	my $lookups = $what eq 'pg_hba.conf' ? 2 : 1;
+	my $host = $what eq 'peer' ? $node->host : '127.0.0.1';
 
 	unlink($node->data_dir . '/pg_hba.conf');
-	$node->append_conf('pg_hba.conf',
-		"local all all trust\nhost all u $hba{$what} trust\n");
+	$node->append_conf('pg_hba.conf', "$hba{$what}\nlocal all all trust\n");
 	$node->append_conf('postgresql.conf',
 		'log_hostname = ' . ($what eq 'log_hostname' ? 'on' : 'off'));
 	$node->append_conf('postgresql.conf', "authentication_timeout = '600s'");
 	restart_server();
 
-	my $login = start_login();
-	wait_for_file("$dir/started", qr/getnameinfo/);
+	my $login = start_login($host);
+	wait_for_file("$dir/started", qr/get/);
 	other_session_runs("$what: a session runs during the lookup");
 	append_to_file("$dir/go", "x\n");
 	$login->{run}->finish;
@@ -92,12 +95,12 @@ foreach my $what (sort keys %hba)
 	is(scalar(split(/\n/, slurp_file("$dir/started"))),
 		$lookups, "$what: number of lookups");
 
-	# There is no time limit before the startup packet.
-	if ($what eq 'pg_hba.conf')
+	# log_hostname works before the time limit starts.
+	if ($what ne 'log_hostname')
 	{
 		$node->append_conf('postgresql.conf', "authentication_timeout = '1s'");
 		$node->reload;
-		$login = start_login();
+		$login = start_login($host);
 		$login->{run}->finish;
 		like($login->{err}, qr/server closed the connection/,
 			"$what: authentication_timeout");
@@ -111,8 +114,8 @@ foreach my $what (sort keys %hba)
 		$node->reload;
 	}
 
-	$login = start_login();
-	wait_for_file("$dir/started", qr/getnameinfo/);
+	$login = start_login($host);
+	wait_for_file("$dir/started", qr/get/);
 	ok($node->stop('fast', fail_ok => 1),
 		"$what: a shutdown does not wait for the lookup");
 	$login->{run}->finish;

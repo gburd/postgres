@@ -2157,6 +2157,7 @@ dblink_fdw_validator(PG_FUNCTION_ARGS)
 	 */
 	if (!options)
 	{
+		libpqsrv_register_callbacks();
 		options = PQconndefaults();
 		if (!options)			/* assume reason for failure is OOM */
 			ereport(ERROR,
@@ -3152,6 +3153,7 @@ get_connect_string(const char *servername)
 	 */
 	if (!options)
 	{
+		libpqsrv_register_callbacks();
 		options = PQconndefaults();
 		if (!options)			/* assume reason for failure is OOM */
 			ereport(ERROR,

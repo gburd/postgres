@@ -118,6 +118,20 @@ libpqsrv_check_proxy_conninfo(const char *conninfo)
 }
 
 /*
+ * Tell libpq how to wait in the server, and which credentials to use.  The
+ * functions that open a connection do this.  Call it before PQconndefaults(),
+ * which can look up the operating system user.
+ */
+static inline void
+libpqsrv_register_callbacks(void)
+{
+	/* Every caller sets the same functions, so doing it again is harmless. */
+	PQregisterSocketPoll(xtc_pg_socket_poll);
+	PQregisterGSSCredential(libpqsrv_get_gss_credential);
+	PQregisterBlockingCall(xtc_pg_blocking_call);
+}
+
+/*
  * Start a connection using PQconnectStart().
  *
  * The returned connection has not yet completed its startup sequence.  Callers
@@ -224,10 +238,7 @@ libpqsrv_disconnect(PGconn *conn)
 static inline void
 libpqsrv_connect_prepare(void)
 {
-	/* Every caller sets the same functions, so doing it again is harmless. */
-	PQregisterSocketPoll(xtc_pg_socket_poll);
-	PQregisterGSSCredential(libpqsrv_get_gss_credential);
-	PQregisterBlockingCall(xtc_pg_blocking_call);
+	libpqsrv_register_callbacks();
 
 	/*
 	 * We must obey fd.c's limit on non-virtual file descriptors.  Assume that

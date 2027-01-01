@@ -1923,6 +1923,27 @@ ident_inet_done:
  *----------------------------------------------------------------
  */
 
+#ifndef WIN32
+/* Arguments and result of a getpwuid_r() call */
+typedef struct UserLookup
+{
+	uid_t		uid;
+	struct passwd pwbuf;
+	struct passwd *pw;
+	char		buf[1024];
+	int			rc;
+} UserLookup;
+
+static void
+user_lookup_main(void *arg)
+{
+	UserLookup *lookup = (UserLookup *) arg;
+
+	lookup->rc = getpwuid_r(lookup->uid, &lookup->pwbuf,
+							lookup->buf, sizeof(lookup->buf), &lookup->pw);
+}
+#endif
+
 /*
  *	Ask kernel about the credentials of the connecting process,
  *	determine the symbolic name of the corresponding user, and check
@@ -1936,11 +1957,7 @@ auth_peer(Port *port)
 	uid_t		uid;
 	gid_t		gid;
 #ifndef WIN32
-	struct passwd pwbuf;
-	struct passwd *pw;
-	char		buf[1024];
-	int			rc;
-	int			ret;
+	UserLookup *lookup;
 #endif
 
 	if (getpeereid(port->sock, &uid, &gid) != 0)
@@ -1958,18 +1975,29 @@ auth_peer(Port *port)
 	}
 
 #ifndef WIN32
-	rc = getpwuid_r(uid, &pwbuf, buf, sizeof buf, &pw);
-	if (rc != 0)
+	lookup = (UserLookup *) calloc(1, sizeof(UserLookup));
+	if (lookup == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory")));
+	lookup->uid = uid;
+
+	/* The user can be in a directory on another server, such as LDAP. */
+	xtc_pg_call_on_thread(user_lookup_main, free, lookup,
+						  WAIT_EVENT_USER_LOOKUP);
+	if (lookup->rc != 0)
 	{
-		errno = rc;
+		errno = lookup->rc;
 		ereport(LOG,
 				errmsg("could not look up local user ID %ld: %m", (long) uid));
+		free(lookup);
 		return STATUS_ERROR;
 	}
-	else if (!pw)
+	else if (!lookup->pw)
 	{
 		ereport(LOG,
 				errmsg("local user with ID %ld does not exist", (long) uid));
+		free(lookup);
 		return STATUS_ERROR;
 	}
 
@@ -1978,12 +2006,11 @@ auth_peer(Port *port)
 	 * identity.  Set it before calling check_usermap, because authentication
 	 * has already succeeded and we want the log file to reflect that.
 	 */
-	set_authn_id(port, pw->pw_name);
+	set_authn_id(port, lookup->pw->pw_name);
+	free(lookup);
 
-	ret = check_usermap(port->hba->usermap, port->user_name,
-						MyClientConnectionInfo.authn_id, false);
-
-	return ret;
+	return check_usermap(port->hba->usermap, port->user_name,
+						 MyClientConnectionInfo.authn_id, false);
 #else
 	/* should have failed with ENOSYS above */
 	Assert(false);

@@ -8263,15 +8263,12 @@ pqGetHomeDirectory(char *buf, int bufsize)
 	}
 	else
 	{
-		struct passwd pwbuf;
-		struct passwd *pw;
-		char		tmpbuf[1024];
-		int			rc;
+		pqUserLookup lookup;
 
-		rc = getpwuid_r(geteuid(), &pwbuf, tmpbuf, sizeof tmpbuf, &pw);
-		if (rc != 0 || !pw)
+		pqLookupUser(&lookup, geteuid());
+		if (lookup.rc != 0 || !lookup.pw)
 			return false;
-		strlcpy(buf, pw->pw_dir, bufsize);
+		strlcpy(buf, lookup.pw->pw_dir, bufsize);
 		return true;
 	}
 #else

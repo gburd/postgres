@@ -1,8 +1,9 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# When libpq in the server looks up a host name, or a service in LDAP, it must
-# not block the thread.  A library loaded with LD_PRELOAD stands in for a name
-# server, and this script for the LDAP server.
+# When libpq in the server looks up a host name, its operating system user, or a
+# service in LDAP, it must not block the thread.  A library loaded with
+# LD_PRELOAD stands in for the servers that the C library asks, and this script
+# for the LDAP server.
 use strict;
 use warnings FATAL => 'all';
 
@@ -46,6 +47,8 @@ $node->append_conf('pg_hba.conf', "host all all 127.0.0.1/32 trust\n");
 	  join(':', $ENV{ASAN_OPTIONS} // (), 'verify_asan_link_order=0');
 	$node->start;
 }
+# This looks up the operating system user, too.
+append_to_file("$dir/go", "x\n");
 $node->safe_psql('postgres', 'CREATE EXTENSION dblink');
 
 sub other_session_runs
@@ -68,15 +71,26 @@ sub other_session_runs
 my $port = $node->port;
 my $psql = $node->background_psql('postgres', on_error_stop => 0);
 
-$psql->query_until(
-	qr/start/, qq{
+my $user = $node->safe_psql('postgres', 'SELECT session_user');
+my %conninfo = (
+	'getaddrinfo' => "host=server.slow.test user=$user",
+	'getpwuid_r' => 'host=127.0.0.1');
+
+# dblink itself looks up the user the first time, whatever the connection string
+# says, so start with that.
+foreach my $function ('getpwuid_r', 'getaddrinfo')
+{
+	unlink("$dir/go", "$dir/started");
+	$psql->query_until(
+		qr/start/, qq{
 \\echo start
-SELECT * FROM dblink('host=server.slow.test port=$port dbname=postgres', 'SELECT 42') AS t (a int);
+SELECT * FROM dblink('$conninfo{$function} port=$port dbname=postgres', 'SELECT 42') AS t (a int);
 });
-wait_for_file("$dir/started", qr/getaddrinfo/);
-other_session_runs('a session runs during the lookup of a host name');
-append_to_file("$dir/go", "x\n");
-like($psql->query('SELECT 5'), qr/^42\n5$/, 'and then dblink connects');
+	wait_for_file("$dir/started", qr/$function/);
+	other_session_runs("a session runs during $function()");
+	append_to_file("$dir/go", "x\n");
+	like($psql->query('SELECT 5'), qr/^42\n5$/, 'and then dblink connects');
+}
 
 SKIP:
 {

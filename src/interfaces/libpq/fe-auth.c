@@ -1279,6 +1279,29 @@ pg_fe_sendauth(AuthRequest areq, int payloadlen, PGconn *conn, bool *async)
 }
 
 
+#ifndef WIN32
+static void
+call_getpwuid_r(void *arg)
+{
+	pqUserLookup *lookup = (pqUserLookup *) arg;
+
+	lookup->rc = getpwuid_r(lookup->uid, &lookup->pwbuf,
+							lookup->buf, sizeof(lookup->buf), &lookup->pw);
+}
+
+/*
+ * Look up a user of the operating system.  This can ask another server, such as
+ * an LDAP server.
+ */
+void
+pqLookupUser(pqUserLookup *lookup, uid_t uid)
+{
+	lookup->uid = uid;
+	lookup->pw = NULL;
+	pg_blocking_call(call_getpwuid_r, lookup);
+}
+#endif
+
 /*
  * pg_fe_getusername
  *
@@ -1300,10 +1323,7 @@ pg_fe_getusername(uid_t user_id, PQExpBuffer errorMessage)
 	char		username[256 + 1];
 	DWORD		namesize = sizeof(username);
 #else
-	struct passwd pwbuf;
-	struct passwd *pw = NULL;
-	char		buf[1024];
-	int			rc;
+	pqUserLookup lookup;
 #endif
 
 #ifdef WIN32
@@ -1314,20 +1334,20 @@ pg_fe_getusername(uid_t user_id, PQExpBuffer errorMessage)
 						   "user name lookup failure: error code %lu",
 						   GetLastError());
 #else
-	rc = getpwuid_r(user_id, &pwbuf, buf, sizeof buf, &pw);
-	if (rc != 0)
+	pqLookupUser(&lookup, user_id);
+	if (lookup.rc != 0)
 	{
-		errno = rc;
+		errno = lookup.rc;
 		if (errorMessage)
 			libpq_append_error(errorMessage, "could not look up local user ID %ld: %m", (long) user_id);
 	}
-	else if (!pw)
+	else if (!lookup.pw)
 	{
 		if (errorMessage)
 			libpq_append_error(errorMessage, "local user with ID %ld does not exist", (long) user_id);
 	}
 	else
-		name = pw->pw_name;
+		name = lookup.pw->pw_name;
 #endif
 
 	if (name)

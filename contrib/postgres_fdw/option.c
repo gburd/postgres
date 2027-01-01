@@ -19,6 +19,7 @@
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "libpq/libpq-be.h"
+#include "libpq/libpq-be-fe-helpers.h"
 #include "postgres_fdw.h"
 #include "utils/backend_runtime.h"
 #include "utils/guc.h"
@@ -321,6 +322,7 @@ InitPgFdwOptions(void)
 	 * To avoid unnecessary work, we get the list once and use it throughout
 	 * the lifetime of this session.
 	 */
+	libpqsrv_register_callbacks();
 	libpq_options = PQconndefaults();
 	if (!libpq_options)			/* assume reason for failure is OOM */
 		ereport(ERROR,

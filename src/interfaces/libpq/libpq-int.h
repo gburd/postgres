@@ -35,6 +35,7 @@
 #include "port/pthread-win32.h"
 #else
 #include <pthread.h>
+#include <pwd.h>
 #endif
 #include <signal.h>
 
@@ -745,6 +746,20 @@ extern PQgssCredentialFn pg_gss_credential_handler;
 
 /* see PQregisterBlockingCall() */
 extern PQblockingCallFn pg_blocking_call;
+
+#ifndef WIN32
+/* Arguments and result of a getpwuid_r() call */
+typedef struct
+{
+	uid_t		uid;
+	struct passwd pwbuf;
+	struct passwd *pw;			/* NULL if not found */
+	char		buf[1024];
+	int			rc;
+} pqUserLookup;
+
+extern void pqLookupUser(pqUserLookup *lookup, uid_t uid);
+#endif
 
 #define pglock_thread()		pg_g_threadlock(true)
 #define pgunlock_thread()	pg_g_threadlock(false)

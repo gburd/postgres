@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netdb.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,8 @@ typedef int (*getnameinfo_fn) (const struct sockaddr *, socklen_t, char *,
 							   socklen_t, char *, socklen_t, int);
 typedef int (*getaddrinfo_fn) (const char *, const char *,
 							   const struct addrinfo *, struct addrinfo **);
+typedef int (*getpwuid_r_fn) (uid_t, struct passwd *, char *, size_t,
+							  struct passwd **);
 
 static void
 be_slow(const char *what)
@@ -104,6 +107,16 @@ getaddrinfo(const char *node, const char *service,
 		node = "127.0.0.1";
 	}
 	return real(node, service, hints, res);
+}
+
+int
+getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen,
+		   struct passwd **result)
+{
+	getpwuid_r_fn real = (getpwuid_r_fn) dlsym(RTLD_NEXT, "getpwuid_r");
+
+	be_slow("getpwuid_r");
+	return real(uid, pwd, buf, buflen, result);
 }
 
 int
