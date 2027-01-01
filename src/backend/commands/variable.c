@@ -481,7 +481,36 @@ show_log_timezone(void)
  * TIMEZONE_ABBREVIATIONS
  */
 
+/*
+ * The postmaster's table for "Default", which backends that are fibers use
+ * instead of loading their own.  A backend can keep using it after the
+ * postmaster has loaded another, so a table that was ever here is not freed.
+ */
 static TimeZoneAbbrevTable *shared_default_timezone_abbrev_table = NULL;
+
+/* Do two tables define the same abbreviations? */
+static bool
+same_timezone_abbrevs(const TimeZoneAbbrevTable *a,
+					  const TimeZoneAbbrevTable *b)
+{
+	if (a->tblsize != b->tblsize || a->numabbrevs != b->numabbrevs)
+		return false;
+
+	for (int i = 0; i < a->numabbrevs; i++)
+	{
+		const datetkn *ta = &a->abbrevs[i];
+		const datetkn *tb = &b->abbrevs[i];
+
+		if (strcmp(ta->token, tb->token) != 0 ||
+			ta->type != tb->type || ta->value != tb->value)
+			return false;
+		if (ta->type == DYNTZ &&
+			strcmp(((const DynamicZoneAbbrev *) ((const char *) a + ta->value))->zone,
+				   ((const DynamicZoneAbbrev *) ((const char *) b + tb->value))->zone) != 0)
+			return false;
+	}
+	return true;
+}
 
 static bool
 timezone_abbreviations_threaded_default_replay(const char *newval)
@@ -545,12 +574,23 @@ assign_timezone_abbreviations(const char *newval, void *extra)
 	}
 
 	InstallTimeZoneAbbrevs((TimeZoneAbbrevTable *) extra);
-	if (!IsUnderPostmaster)
+	if (!IsUnderPostmaster && newval != NULL && strcmp(newval, "Default") == 0)
 	{
-		if (newval != NULL && strcmp(newval, "Default") == 0)
-			shared_default_timezone_abbrev_table = (TimeZoneAbbrevTable *) extra;
-		else
-			shared_default_timezone_abbrev_table = NULL;
+		const TimeZoneAbbrevTable *table = extra;
+
+		/* Every reload comes here, so make a copy only if the file changed. */
+		if (shared_default_timezone_abbrev_table == NULL ||
+			!same_timezone_abbrevs(table, shared_default_timezone_abbrev_table))
+		{
+			TimeZoneAbbrevTable *copy;
+
+			copy = MemoryContextAlloc(TopMemoryContext, table->tblsize);
+			memcpy(copy, table, table->tblsize);
+
+			/* Backends read the pointer without a lock. */
+			pg_write_barrier();
+			shared_default_timezone_abbrev_table = copy;
+		}
 	}
 }
 
