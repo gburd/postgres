@@ -26,6 +26,7 @@
 #include "libpq/pqformat.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "postmaster/postmaster.h"
 #include "replication/walsender.h"
 #include "storage/fd.h"
@@ -249,7 +250,10 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac,
 		sigprocmask(SIG_SETMASK, &StartupBlockSig, NULL);
 	}
 	else
+	{
 		Assert(startup_mode == BACKEND_STARTUP_THREAD);
+		InitializeLogicalTimeouts();
+	}
 
 	/*
 	 * Get the remote host name and port for logging and status display.
@@ -334,18 +338,8 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac,
 	 * registration of STARTUP_PACKET_TIMEOUT will be lost.  This is okay
 	 * since we never use it again after this function.
 	 */
-	if (startup_mode == BACKEND_STARTUP_PROCESS)
-	{
-		RegisterTimeout(STARTUP_PACKET_TIMEOUT, StartupPacketTimeoutHandler);
-		enable_timeout_after(STARTUP_PACKET_TIMEOUT, AuthenticationTimeout * 1000);
-	}
-	else
-	{
-		port->client_read_deadline_active = true;
-		port->client_read_deadline =
-			TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
-										AuthenticationTimeout * 1000);
-	}
+	RegisterTimeout(STARTUP_PACKET_TIMEOUT, StartupPacketTimeoutHandler);
+	enable_timeout_after(STARTUP_PACKET_TIMEOUT, AuthenticationTimeout * 1000);
 
 	/* Handle direct SSL handshake */
 	status = ProcessSSLStartup(port);
@@ -413,13 +407,9 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac,
 	/*
 	 * Disable the timeout, and prevent SIGTERM again.
 	 */
+	disable_timeout(STARTUP_PACKET_TIMEOUT, false);
 	if (startup_mode == BACKEND_STARTUP_PROCESS)
-	{
-		disable_timeout(STARTUP_PACKET_TIMEOUT, false);
 		sigprocmask(SIG_SETMASK, &BlockSig, NULL);
-	}
-	else
-		port->client_read_deadline_active = false;
 
 	/*
 	 * As a safety check that nothing in startup has yet performed
@@ -1087,11 +1077,17 @@ process_startup_packet_die(SIGNAL_ARGS)
 /*
  * Timeout while processing startup packet.
  * As for process_startup_packet_die(), we exit via _exit(1).
+ *
+ * A fiber must not end the whole server, so it ends its session at the next
+ * CHECK_FOR_INTERRUPTS() instead.
  */
 static void
 StartupPacketTimeoutHandler(void)
 {
-	_exit(1);
+	if (xtc_pg_in_backend_fiber())
+		PgCurrentBackendRaiseProcDieInterrupt(0, 0);
+	else
+		_exit(1);
 }
 
 /*

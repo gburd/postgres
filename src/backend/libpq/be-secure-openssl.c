@@ -1006,18 +1006,13 @@ aloop:
 				/* not allowed during connection establishment */
 				Assert(!port->noblock);
 
-				/*
-				 * No need to care about timeouts/interrupts here. At this
-				 * point authentication_timeout still employs
-				 * StartupPacketTimeoutHandler() which directly exits.
-				 */
 				if (err == SSL_ERROR_WANT_READ)
-					waitfor = WL_SOCKET_READABLE | WL_EXIT_ON_PM_DEATH;
+					waitfor = WL_SOCKET_READABLE;
 				else
-					waitfor = WL_SOCKET_WRITEABLE | WL_EXIT_ON_PM_DEATH;
+					waitfor = WL_SOCKET_WRITEABLE;
 
-				(void) WaitLatchOrSocket(NULL, waitfor, port->sock, 0,
-										 WAIT_EVENT_SSL_OPEN_SERVER);
+				secure_startup_wait(port->sock, waitfor,
+									WAIT_EVENT_SSL_OPEN_SERVER);
 				goto aloop;
 			case SSL_ERROR_SYSCALL:
 				if (r < 0 && errno != 0)

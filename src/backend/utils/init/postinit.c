@@ -210,11 +210,8 @@ GetDatabaseTupleByOid(Oid dboid)
 static void
 PerformAuthentication(Port *port)
 {
-	bool		threaded_backend;
-
 	/* This should be set already, but let's make sure */
 	ClientAuthInProgress = true;	/* limit visibility of log messages */
-	threaded_backend = PgRuntimeIsThreadBacked(CurrentPgRuntime);
 
 	/*
 	 * In EXEC_BACKEND case, we didn't inherit the contents of pg_hba.conf
@@ -265,19 +262,9 @@ PerformAuthentication(Port *port)
 	/*
 	 * Set up a timeout in case a buggy or malicious client fails to respond
 	 * during authentication.  Since we're inside a transaction and might do
-	 * database access, process backends have to use the statement_timeout
-	 * infrastructure.  Threaded backends cannot arm process-global SIGALRM, so
-	 * they use the connection-local read deadline checked by secure_read().
+	 * database access, we have to use the statement_timeout infrastructure.
 	 */
-	if (threaded_backend)
-	{
-		port->client_read_deadline_active = true;
-		port->client_read_deadline =
-			TimestampTzPlusMilliseconds(conn_timing.auth_start,
-										AuthenticationTimeout * 1000);
-	}
-	else
-		enable_timeout_after(STATEMENT_TIMEOUT, AuthenticationTimeout * 1000);
+	enable_timeout_after(STATEMENT_TIMEOUT, AuthenticationTimeout * 1000);
 
 	/*
 	 * Now perform authentication exchange.
@@ -288,10 +275,7 @@ PerformAuthentication(Port *port)
 	/*
 	 * Done with authentication.  Disable the timeout, and log if needed.
 	 */
-	if (threaded_backend)
-		port->client_read_deadline_active = false;
-	else
-		disable_timeout(STATEMENT_TIMEOUT, false);
+	disable_timeout(STATEMENT_TIMEOUT, false);
 
 	/* Capture authentication end time for logging */
 	conn_timing.auth_end = GetCurrentTimestamp();

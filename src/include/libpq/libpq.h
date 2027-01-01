@@ -99,6 +99,8 @@ extern bool pq_check_connection(void);
 extern int	secure_initialize(bool isServerStart);
 extern bool secure_loaded_verify_locations(void);
 extern void secure_destroy(void);
+extern void secure_startup_wait(pgsocket sock, int events,
+								uint32 wait_event_info);
 extern int	secure_open_server(Port *port);
 extern void secure_close(Port *port);
 extern ssize_t secure_read(Port *port, void *ptr, size_t len);

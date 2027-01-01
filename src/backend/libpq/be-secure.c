@@ -29,11 +29,11 @@
 
 #include "libpq/libpq.h"
 #include "miscadmin.h"
+#include "postmaster/pg_xtc_carrier.h"
 #include "storage/proc.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
 #include "utils/injection_point.h"
-#include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
 char	   *ssl_library;
@@ -105,6 +105,28 @@ secure_loaded_verify_locations(void)
 #else
 	return false;
 #endif
+}
+
+/*
+ * Wait for a socket while a connection is being set up.
+ *
+ * In a backend that is a process, a request to end the session or a timeout at
+ * this point is a signal, whose handler exits.  A fiber has to look for them.
+ */
+void
+secure_startup_wait(pgsocket sock, int events, uint32 wait_event_info)
+{
+	if (!xtc_pg_in_backend_fiber())
+	{
+		(void) WaitLatchOrSocket(NULL, events | WL_EXIT_ON_PM_DEATH, sock, 0,
+								 wait_event_info);
+		return;
+	}
+
+	if (WaitLatchOrSocket(MyLatch, events | WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
+						  sock, 0, wait_event_info) & WL_LATCH_SET)
+		ResetLatch(MyLatch);
+	CHECK_FOR_INTERRUPTS();
 }
 
 /*
@@ -182,7 +204,6 @@ secure_read(Port *port, void *ptr, size_t len)
 {
 	ssize_t		n;
 	int			waitfor;
-	long		timeout = -1;
 
 	/* Deal with any already-pending interrupt condition. */
 	ProcessClientReadInterrupt(false);
@@ -218,28 +239,8 @@ retry:
 
 		ModifyWaitEvent(FeBeWaitSet, FeBeWaitSetSocketPos, waitfor, NULL);
 
-		if (port->client_read_deadline_active)
-		{
-			TimestampTz now = GetCurrentTimestamp();
-
-			if (now >= port->client_read_deadline)
-			{
-				errno = ETIMEDOUT;
-				return -1;
-			}
-
-			timeout = TimestampDifferenceMilliseconds(now,
-													  port->client_read_deadline);
-			if (timeout < 0)
-				timeout = 0;
-		}
-
-		if (WaitEventSetWait(FeBeWaitSet, timeout, &event, 1,
-							 WAIT_EVENT_CLIENT_READ) == 0)
-		{
-			errno = ETIMEDOUT;
-			return -1;
-		}
+		WaitEventSetWait(FeBeWaitSet, -1 /* no timeout */ , &event, 1,
+						 WAIT_EVENT_CLIENT_READ);
 
 		/*
 		 * If the postmaster has died, it's not safe to continue running,
