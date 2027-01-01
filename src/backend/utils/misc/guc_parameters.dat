@@ -1479,6 +1479,7 @@
   short_desc => 'Shows whether hot standby is currently active.',
   flags => 'GUC_REPORT | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
   variable => 'in_hot_standby_guc',
+  threaded_accessor => 'PgCurrentInHotStandbyRef',
   boot_val => 'false',
   show_hook => 'show_in_hot_standby',
 },

@@ -457,7 +457,10 @@ extern int *PgCurrentTcpUserTimeoutRef(void);
 extern char **PgCurrentRoleStringRef(void);
 #endif
 #define role_string (*PgCurrentRoleStringRef())
-extern PGDLLIMPORT bool in_hot_standby_guc;
+#ifndef PgCurrentInHotStandbyRef
+extern bool *PgCurrentInHotStandbyRef(void);
+#endif
+#define in_hot_standby_guc (*PgCurrentInHotStandbyRef())
 #ifndef PgCurrentTraceSortRef
 extern bool *PgCurrentTraceSortRef(void);
 #endif

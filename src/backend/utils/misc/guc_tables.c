@@ -660,7 +660,6 @@ static char *recovery_target_lsn_string;
 /* role_string lives in PgSessionGeneralGUCState. */
 
 /* should be static, but guc.c needs to get at this */
-bool		in_hot_standby_guc;
 
 /*
  * Displayable names for context types (enum GucContext)

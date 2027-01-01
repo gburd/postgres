@@ -197,6 +197,7 @@ extern bool * PgCurrentWalInitZeroRef(void);
 extern int * PgCurrentWalReceiverTimeoutRef(void);
 extern bool * PgCurrentWalRecycleRef(void);
 extern int * PgCurrentWalSenderShutdownTimeoutRef(void);
+extern bool * PgCurrentInHotStandbyRef(void);
 extern int * PgCurrentWalSenderTimeoutRef(void);
 extern int * PgCurrentWalSyncMethodRef(void);
 extern int * PgCurrentWalSkipThresholdRef(void);

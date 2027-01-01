@@ -278,6 +278,8 @@
 	(&PgCurrentSessionCommandGUCState()->trace_notify_value)
 #define PgCurrentOutputPluginLibrariesStringRef() \
 	(&PgCurrentSessionReplicationGUCState()->output_plugin_libraries_string_value)
+#define PgCurrentInHotStandbyRef() \
+	(&PgCurrentSessionReplicationGUCState()->in_hot_standby_value)
 #define PgCurrentWalSenderTimeoutRef() \
 	(&PgCurrentSessionReplicationGUCState()->wal_sender_timeout_ms)
 #define PgCurrentWalSenderShutdownTimeoutRef() \

@@ -1524,6 +1524,7 @@ typedef struct PgSessionReplicationGUCState
 	int			logical_decoding_work_mem_kb;
 	int			debug_logical_replication_streaming_value;
 	char	   *output_plugin_libraries_string_value;
+	bool		in_hot_standby_value;
 } PgSessionReplicationGUCState;
 
 typedef struct PgSessionLogicalReplicationState
@@ -2614,6 +2615,7 @@ extern int *PgCurrentSessionReplicationRoleRef(void);
 extern bool *PgCurrentEventTriggersRef(void);
 extern bool *PgCurrentTraceNotifyRef(void);
 extern char **PgCurrentOutputPluginLibrariesStringRef(void);
+extern bool *PgCurrentInHotStandbyRef(void);
 extern int *PgCurrentWalSenderTimeoutRef(void);
 extern int *PgCurrentWalSenderShutdownTimeoutRef(void);
 extern bool *PgCurrentLogReplicationCommandsRef(void);

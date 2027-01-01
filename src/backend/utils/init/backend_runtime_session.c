@@ -1181,6 +1181,7 @@ PgSessionInitializeReplicationGUCState(PgSessionReplicationGUCState *replication
 
 	replication_guc->initialized = true;
 	replication_guc->output_plugin_libraries_string_value = NULL;
+	replication_guc->in_hot_standby_value = false;
 	replication_guc->wal_sender_timeout_ms = 60 * 1000;
 	replication_guc->wal_sender_shutdown_timeout_ms = -1;
 	replication_guc->log_replication_commands_value = false;

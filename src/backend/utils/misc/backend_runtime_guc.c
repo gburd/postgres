@@ -545,6 +545,12 @@ PgCurrentOutputPluginLibrariesStringRef(void)
 	return &PgCurrentSessionReplicationGUCState()->output_plugin_libraries_string_value;
 }
 
+bool *
+PgCurrentInHotStandbyRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->in_hot_standby_value;
+}
+
 int *
 PgCurrentWalSenderTimeoutRef(void)
 {
