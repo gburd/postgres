@@ -63,7 +63,7 @@ env:
 
   # The server requires libxtc.  Each job builds this release of it into
   # LIBXTC_PREFIX with src/tools/ci/install_libxtc.sh before configuring.
-  LIBXTC_VERSION: v2026.12.26
+  LIBXTC_VERSION: v2026.12.31
   LIBXTC_PREFIX: /tmp/libxtc
   PKG_CONFIG_PATH: /tmp/libxtc/lib/pkgconfig
 
