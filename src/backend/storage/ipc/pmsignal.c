@@ -195,6 +195,13 @@ CheckPostmasterSignal(PMSignalReason reason)
 	if (PMSignalState->PMSignalFlags[reason])
 	{
 		PMSignalState->PMSignalFlags[reason] = false;
+
+		/*
+		 * The caller now looks at what the sender wants.  If it does not see
+		 * the latest request, the flag set with that must survive.  Where the
+		 * sender uses a signal, that gives the order, but a fiber uses none.
+		 */
+		pg_memory_barrier();
 		return true;
 	}
 	return false;

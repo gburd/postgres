@@ -1523,6 +1523,9 @@ PostmasterMain(int argc, char *argv[])
 	UpdatePMState(PM_STARTUP);
 
 
+	/* Fibers can have requests for us as soon as they run. */
+	postmaster_pmsignal_latch = MyLatch;
+
 	/*
 	 * Every child started from here on is a fiber, except process-fallback
 	 * backends.  The syslogger was forked above, before any thread exists.
@@ -1853,7 +1856,6 @@ ConfigurePostmasterWaitSet(bool accept_connections)
 		FreeWaitEventSet(pm_wait_set);
 	pm_wait_set = NULL;
 
-	postmaster_pmsignal_latch = MyLatch;
 	pm_wait_set = CreateWaitEventSet(NULL,
 									 accept_connections ? (1 + NumListenSockets) : 1);
 	AddWaitEventToSet(pm_wait_set, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch,
@@ -4337,6 +4339,13 @@ process_pm_pmsignal(void)
 	bool		request_state_update = false;
 
 	pending_pm_pmsignal = false;
+
+	/*
+	 * A backend that is a fiber can set a reason and the flag at any time.
+	 * Clear the flag before looking at the reasons, or else we could miss a
+	 * reason and then clear the flag that came with it.
+	 */
+	pg_memory_barrier();
 
 	ereport(DEBUG2,
 			(errmsg_internal("postmaster received pmsignal signal")));
