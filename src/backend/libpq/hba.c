@@ -77,9 +77,10 @@ typedef struct
 /*
  * Memory context holding the list of TokenizedAuthLines when parsing
  * HBA or ident configuration files.  This is created when opening the first
- * file (depth of CONF_FILE_START_DEPTH).
+ * file (depth of CONF_FILE_START_DEPTH).  Besides the postmaster, sessions use
+ * it for pg_hba_file_rules and pg_ident_file_mappings.
  */
-static MemoryContext tokenize_context = NULL;
+#define tokenize_context (PgCurrentBackendUtilityState()->hba_tokenize_context)
 
 /*
  * Pre-parsed content of a configuration file: a list of HbaLine or IdentLine

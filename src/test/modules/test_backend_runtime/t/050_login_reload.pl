@@ -61,5 +61,14 @@ for my $round (1 .. 5)
 	}
 }
 
+# Sessions read the file themselves for this view, at the same time.
+$node->pgbench(
+	'--no-vacuum --client=8 --jobs=4 --transactions=200',
+	0,
+	[qr/processed: 1600\/1600/],
+	[qr/^$/],
+	'sessions can read pg_hba_file_rules at once',
+	{ '050_hba_rules' => 'SELECT count(*) FROM pg_hba_file_rules;' });
+
 $node->stop;
 done_testing();

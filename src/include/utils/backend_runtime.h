@@ -635,6 +635,7 @@ typedef struct PgBackendUtilityState
 	struct ExtensionSiblingCache *extension_sibling_list;
 	HTAB	   *injection_point_cache;
 	MemoryContext utility_cache_context;
+	MemoryContext hba_tokenize_context;
 	ReservoirStateData sampling_old_reservoir;
 	bool		sampling_old_reservoir_initialized;
 	HTAB	   *seq_scan_tables[PG_BACKEND_MAX_SEQ_SCANS];
