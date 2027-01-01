@@ -57,6 +57,7 @@ tests += {
       't/037_process_port.pl',
       't/038_copy_program.pl',
       't/039_stats_flush_interval.pl',
+      't/040_client_connection_check.pl',
     ],
   },
 }

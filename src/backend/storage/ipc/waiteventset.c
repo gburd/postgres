@@ -1340,10 +1340,10 @@ WaitEventSetWaitInternal(void *callback_arg)
  *
  * An epoll or kqueue descriptor is itself readable when one of its events is
  * ready, so the fiber waits for that instead of blocking the carrier thread it
- * shares.  Returns false if the timeout elapsed first.  Otherwise the caller
- * must collect the events without blocking, and must treat finding none as a
- * reason to retry, not as a timeout: another reader can have consumed the
- * event in the meantime.
+ * shares.  Returns false if the timeout elapsed first.  In either case the
+ * caller must collect the events without blocking.  If this returned true and
+ * there are none, the caller must retry and not report a timeout: another
+ * reader can have consumed the event in the meantime.
  */
 static bool
 WaitEventSetParkFiber(WaitEventSet *set, int set_fd, int cur_timeout)
@@ -1399,12 +1399,14 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 
 	if (WaitEventSetOnFiber())
 	{
-		if (!WaitEventSetParkFiber(set, set->epoll_fd, cur_timeout))
-			return -1;
+		bool		timed_out;
+
+		timed_out = !WaitEventSetParkFiber(set, set->epoll_fd, cur_timeout);
+
 		rc = epoll_wait(set->epoll_fd, set->epoll_ret_events,
 						Min(nevents, set->nevents_space), 0);
 		if (rc == 0)
-			return 0;
+			return timed_out ? -1 : 0;
 	}
 	else
 	{
@@ -1572,15 +1574,15 @@ WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
 	if (WaitEventSetOnFiber())
 	{
 		struct timespec nowait = {0};
+		bool		timed_out;
 
-		if (!WaitEventSetParkFiber(set, set->kqueue_fd, cur_timeout))
-			return -1;
+		timed_out = !WaitEventSetParkFiber(set, set->kqueue_fd, cur_timeout);
 		rc = kevent(set->kqueue_fd, NULL, 0,
 					set->kqueue_ret_events,
 					Min(nevents, set->nevents_space),
 					&nowait);
 		if (rc == 0)
-			return 0;
+			return timed_out ? -1 : 0;
 	}
 	else
 	{
