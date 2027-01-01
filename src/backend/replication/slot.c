@@ -168,19 +168,18 @@ int			max_repack_replication_slots = 5;	/* the maximum number of slots
 int			idle_replication_slot_timeout_secs = 0;
 
 /*
- * This GUC lists streaming replication standby server slot names that
- * logical WAL sender processes will wait for.
+ * This is the parsed and cached configuration for synchronized_standby_slots,
+ * which lists streaming replication standby server slot names that logical WAL
+ * sender processes will wait for.
  */
-char	   *synchronized_standby_slots;
-
-/* This is the parsed and cached configuration for synchronized_standby_slots */
-static SyncStandbySlotsConfigData *synchronized_standby_slots_config;
+#define synchronized_standby_slots_config \
+	(*(SyncStandbySlotsConfigData **) PgCurrentSynchronizedStandbySlotsConfigRef())
 
 /*
  * Oldest LSN that has been confirmed to be flushed to the standbys
  * corresponding to the physical slots specified in the synchronized_standby_slots GUC.
  */
-static XLogRecPtr ss_oldest_flush_lsn = InvalidXLogRecPtr;
+#define ss_oldest_flush_lsn (*PgCurrentSynchronizedStandbySlotsFlushedRef())
 
 static void ReplicationSlotShmemExit(int code, Datum arg);
 static bool IsSlotForConflictCheck(const char *name);

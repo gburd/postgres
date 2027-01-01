@@ -88,15 +88,12 @@
 #include "utils/ps_status.h"
 #include "utils/wait_event.h"
 
-/* User-settable parameters for sync rep */
-char	   *SyncRepStandbyNames;
-
 #define SyncStandbysDefined() \
 	(SyncRepStandbyNames != NULL && SyncRepStandbyNames[0] != '\0')
 
-static bool announce_next_takeover = true;
-
-SyncRepConfigData *SyncRepConfig = NULL;
+/* Has this WAL sender logged that its standby is synchronous? */
+#define sync_standby_announced \
+	(PgCurrentWalSenderState()->sync_standby_announced)
 
 /*
  * Return the wait mode for a value of synchronous_commit.
@@ -530,7 +527,7 @@ SyncRepReleaseWaiters(void)
 		 MyWalSnd->state != WALSNDSTATE_STOPPING) ||
 		!XLogRecPtrIsValid(MyWalSnd->flush))
 	{
-		announce_next_takeover = true;
+		sync_standby_announced = false;
 		return;
 	}
 
@@ -554,9 +551,9 @@ SyncRepReleaseWaiters(void)
 	 * If we are managing a sync standby, though we weren't prior to this,
 	 * then announce we are now a sync standby.
 	 */
-	if (announce_next_takeover && am_sync)
+	if (!sync_standby_announced && am_sync)
 	{
-		announce_next_takeover = false;
+		sync_standby_announced = true;
 
 		if (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
 			ereport(LOG,
@@ -575,7 +572,7 @@ SyncRepReleaseWaiters(void)
 	if (!got_recptr || !am_sync)
 	{
 		LWLockRelease(SyncRepLock);
-		announce_next_takeover = !am_sync;
+		sync_standby_announced = am_sync;
 		return;
 	}
 

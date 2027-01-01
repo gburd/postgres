@@ -71,10 +71,16 @@ typedef struct SyncRepConfigData
 	char		member_names[FLEXIBLE_ARRAY_MEMBER];
 } SyncRepConfigData;
 
-extern PGDLLIMPORT SyncRepConfigData *SyncRepConfig;
+#ifndef PgCurrentSyncRepConfigRef
+extern SyncRepConfigData **PgCurrentSyncRepConfigRef(void);
+#endif
+#define SyncRepConfig (*PgCurrentSyncRepConfigRef())
 
 /* user-settable parameters for synchronous replication */
-extern PGDLLIMPORT char *SyncRepStandbyNames;
+#ifndef PgCurrentSyncRepStandbyNamesRef
+extern char **PgCurrentSyncRepStandbyNamesRef(void);
+#endif
+#define SyncRepStandbyNames (*PgCurrentSyncRepStandbyNamesRef())
 
 /* called by user backend */
 extern void SyncRepWaitForLSN(XLogRecPtr lsn, bool commit);

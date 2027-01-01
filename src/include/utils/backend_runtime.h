@@ -277,6 +277,7 @@ typedef struct PgBackendWalSenderState
 	bool		is_cascading_walsender;
 	bool		is_db_walsender;
 	bool		wake_requested;
+	bool		sync_standby_announced;
 	XLogReaderState *xlogreader;
 	IncrementalBackupInfo *uploaded_manifest;
 	MemoryContext uploaded_manifest_mcxt;
@@ -1525,6 +1526,12 @@ typedef struct PgSessionReplicationGUCState
 	int			debug_logical_replication_streaming_value;
 	char	   *output_plugin_libraries_string_value;
 	bool		in_hot_standby_value;
+	char	   *sync_rep_standby_names;
+	struct SyncRepConfigData *sync_rep_config;	/* what it was parsed into */
+	char	   *synchronized_standby_slots_value;
+	void	   *synchronized_standby_slots_config;	/* same here */
+	/* up to where those slots have flushed, as far as we know */
+	XLogRecPtr	synchronized_standby_slots_flushed;
 } PgSessionReplicationGUCState;
 
 typedef struct PgSessionLogicalReplicationState
@@ -2616,6 +2623,11 @@ extern bool *PgCurrentEventTriggersRef(void);
 extern bool *PgCurrentTraceNotifyRef(void);
 extern char **PgCurrentOutputPluginLibrariesStringRef(void);
 extern bool *PgCurrentInHotStandbyRef(void);
+extern char **PgCurrentSyncRepStandbyNamesRef(void);
+extern struct SyncRepConfigData **PgCurrentSyncRepConfigRef(void);
+extern char **PgCurrentSynchronizedStandbySlotsRef(void);
+extern void **PgCurrentSynchronizedStandbySlotsConfigRef(void);
+extern XLogRecPtr *PgCurrentSynchronizedStandbySlotsFlushedRef(void);
 extern int *PgCurrentWalSenderTimeoutRef(void);
 extern int *PgCurrentWalSenderShutdownTimeoutRef(void);
 extern bool *PgCurrentLogReplicationCommandsRef(void);

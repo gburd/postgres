@@ -11,13 +11,28 @@ use Test::More;
 
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(allows_streaming => 1);
+$primary->append_conf('postgresql.conf',
+	"synchronous_standby_names = '2 (standby1, standby2)'");
 $primary->start;
 $primary->backup('backup');
 
 my $standby = PostgreSQL::Test::Cluster->new('standby1');
 $standby->init_from_backup($primary, 'backup', has_streaming => 1);
 $standby->start;
-$primary->wait_for_catchup($standby);
+my $standby2 = PostgreSQL::Test::Cluster->new('standby2');
+$standby2->init_from_backup($primary, 'backup', has_streaming => 1);
+$standby2->start;
+
+# Each WAL sender logs once that its standby has become synchronous.
+ok( $primary->poll_query_until(
+		'postgres',
+		"SELECT count(*) = 2 FROM pg_stat_replication WHERE sync_state = 'sync'"
+	),
+	'two standbys are synchronous');
+$primary->wait_for_catchup($_) for ($standby, $standby2);
+my @announced =
+  slurp_file($primary->logfile) =~ /standby "(\w+)" is now a synchronous/g;
+is("@{[sort @announced]}", 'standby1 standby2', 'both are announced, once');
 
 # The end of recovery is reported to each client, with the answer to its next
 # query.
@@ -28,6 +43,7 @@ is(hot_standby(\@session), 'off off off', 'all clients learn of its end');
 $_->quit for @session;
 
 $standby->stop;
+$standby2->stop;
 $primary->stop;
 done_testing();
 

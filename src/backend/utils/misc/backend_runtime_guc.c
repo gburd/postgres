@@ -551,6 +551,36 @@ PgCurrentInHotStandbyRef(void)
 	return &PgCurrentSessionReplicationGUCState()->in_hot_standby_value;
 }
 
+char **
+PgCurrentSyncRepStandbyNamesRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->sync_rep_standby_names;
+}
+
+struct SyncRepConfigData **
+PgCurrentSyncRepConfigRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->sync_rep_config;
+}
+
+char **
+PgCurrentSynchronizedStandbySlotsRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_value;
+}
+
+void **
+PgCurrentSynchronizedStandbySlotsConfigRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_config;
+}
+
+XLogRecPtr *
+PgCurrentSynchronizedStandbySlotsFlushedRef(void)
+{
+	return &PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_flushed;
+}
+
 int *
 PgCurrentWalSenderTimeoutRef(void)
 {

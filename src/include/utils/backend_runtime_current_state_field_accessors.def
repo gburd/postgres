@@ -280,6 +280,16 @@
 	(&PgCurrentSessionReplicationGUCState()->output_plugin_libraries_string_value)
 #define PgCurrentInHotStandbyRef() \
 	(&PgCurrentSessionReplicationGUCState()->in_hot_standby_value)
+#define PgCurrentSyncRepStandbyNamesRef() \
+	(&PgCurrentSessionReplicationGUCState()->sync_rep_standby_names)
+#define PgCurrentSyncRepConfigRef() \
+	(&PgCurrentSessionReplicationGUCState()->sync_rep_config)
+#define PgCurrentSynchronizedStandbySlotsRef() \
+	(&PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_value)
+#define PgCurrentSynchronizedStandbySlotsConfigRef() \
+	(&PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_config)
+#define PgCurrentSynchronizedStandbySlotsFlushedRef() \
+	(&PgCurrentSessionReplicationGUCState()->synchronized_standby_slots_flushed)
 #define PgCurrentWalSenderTimeoutRef() \
 	(&PgCurrentSessionReplicationGUCState()->wal_sender_timeout_ms)
 #define PgCurrentWalSenderShutdownTimeoutRef() \

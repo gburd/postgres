@@ -326,7 +326,10 @@ extern PGDLLIMPORT ReplicationSlotCtlData *ReplicationSlotCtl;
 /* GUCs */
 extern PGDLLIMPORT int max_replication_slots;
 extern PGDLLIMPORT int max_repack_replication_slots;
-extern PGDLLIMPORT char *synchronized_standby_slots;
+#ifndef PgCurrentSynchronizedStandbySlotsRef
+extern char **PgCurrentSynchronizedStandbySlotsRef(void);
+#endif
+#define synchronized_standby_slots (*PgCurrentSynchronizedStandbySlotsRef())
 extern PGDLLIMPORT int idle_replication_slot_timeout_secs;
 
 /* management of individual slots */
