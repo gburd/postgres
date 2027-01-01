@@ -625,12 +625,8 @@ CopySendEndOfRow(CopyToState cstate)
 	{
 		case COPY_FILE:
 			pgstat_report_wait_start(WAIT_EVENT_COPY_TO_WRITE);
-			if (cstate->is_program ?
-				!WritePipeStream(cstate->copy_file, fe_msgbuf->data,
-								 fe_msgbuf->len) :
-				(fwrite(fe_msgbuf->data, fe_msgbuf->len, 1,
-						cstate->copy_file) != 1 ||
-				 ferror(cstate->copy_file)))
+			if (!WritePipeStream(cstate->copy_file, fe_msgbuf->data,
+								 fe_msgbuf->len))
 			{
 				if (cstate->is_program)
 				{
@@ -1224,16 +1220,20 @@ BeginCopyTo(ParseState *pstate,
 						(errcode(ERRCODE_INVALID_NAME),
 						 errmsg("relative path not allowed for COPY to file")));
 
-			oumask = umask(S_IWGRP | S_IWOTH);
-			PG_TRY();
+			if (!OpenFifoStream(cstate->filename, PG_BINARY_W,
+								&cstate->copy_file))
 			{
-				cstate->copy_file = AllocateFile(cstate->filename, PG_BINARY_W);
+				oumask = umask(S_IWGRP | S_IWOTH);
+				PG_TRY();
+				{
+					cstate->copy_file = AllocateFile(cstate->filename, PG_BINARY_W);
+				}
+				PG_FINALLY();
+				{
+					umask(oumask);
+				}
+				PG_END_TRY();
 			}
-			PG_FINALLY();
-			{
-				umask(oumask);
-			}
-			PG_END_TRY();
 			if (cstate->copy_file == NULL)
 			{
 				/* copy errno because ereport subfunctions might change it */

@@ -255,10 +255,7 @@ CopyGetData(CopyFromState cstate, void *databuf, int minread, int maxread)
 	{
 		case COPY_FILE:
 			pgstat_report_wait_start(WAIT_EVENT_COPY_FROM_READ);
-			if (cstate->is_program)
-				bytesread = ReadPipeStream(cstate->copy_file, databuf, maxread);
-			else
-				bytesread = fread(databuf, 1, maxread, cstate->copy_file);
+			bytesread = ReadPipeStream(cstate->copy_file, databuf, maxread);
 			pgstat_report_wait_end();
 			if (bytesread < 0 || ferror(cstate->copy_file))
 				ereport(ERROR,

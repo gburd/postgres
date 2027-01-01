@@ -267,13 +267,13 @@ typedef enum
 } AllocateDescKind;
 
 /*
- * A program that a fiber started with OpenPipeStream().  Output for it is
- * collected here rather than in stdio, which cannot let other fibers run while
- * the pipe is full.
+ * A program that a fiber started with OpenPipeStream(), or a FIFO that it opened
+ * with OpenFifoStream().  Output for it is collected here rather than in stdio,
+ * which cannot let other fibers run while the pipe is full.
  */
 typedef struct
 {
-	xtc_osproc_t *process;
+	xtc_osproc_t *process;		/* NULL for a FIFO */
 	bool		nonblocking;	/* is our end of the pipe nonblocking? */
 	int			outlen;			/* number of bytes in outbuf */
 	char		outbuf[8192];
@@ -458,7 +458,8 @@ PgBackendResetFileAccessClosedState(PgBackendStorageState *storage)
 					if (allocated_descs[i].program != NULL)
 					{
 						(void) fclose(allocated_descs[i].desc.file);
-						xtc_osproc_destroy(allocated_descs[i].program->process);
+						if (allocated_descs[i].program->process != NULL)
+							xtc_osproc_destroy(allocated_descs[i].program->process);
 						free(allocated_descs[i].program);
 					}
 					else
@@ -3412,6 +3413,76 @@ open_pipe_program(const char *command, bool for_read)
 	return file;
 }
 
+/*
+ * Open a file for reading ("r") or writing ("w") if it is a FIFO, which blocks
+ * until something opens the other end, and then whenever that end is slow.  The
+ * other end can be a session on the same thread.
+ *
+ * Returns false if it is not a FIFO or the caller is not a fiber; then use
+ * AllocateFile().  Otherwise, sets *file, to NULL with errno set on failure.
+ * Use ReadPipeStream() and WritePipeStream() for the stream, and close it with
+ * FreeFile().
+ */
+bool
+OpenFifoStream(const char *name, const char *mode, FILE **file)
+{
+	bool		for_read = mode[0] == 'r';
+	PipeProgram *program;
+	AllocateDesc *desc;
+	struct stat st;
+	int			fd;
+
+	if (!xtc_pg_in_backend_fiber() || stat(name, &st) != 0 ||
+		!S_ISFIFO(st.st_mode))
+		return false;
+
+	if (!reserveAllocatedDesc())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				 errmsg("exceeded maxAllocatedDescs (%d) while trying to open file \"%s\"",
+						maxAllocatedDescs, name)));
+	ReleaseLruFiles();
+
+	/*
+	 * Opening it for reading succeeds at once, and the first wait for data then
+	 * waits for a writer too.  For writing, all we can do is try again.
+	 */
+	*file = NULL;
+	while ((fd = open(name, (for_read ? O_RDONLY : O_WRONLY) |
+					  O_NONBLOCK | O_CLOEXEC)) < 0)
+	{
+		if (errno == ENXIO)
+		{
+			(void) process_due_logical_timeouts();
+			CHECK_FOR_INTERRUPTS();
+			pg_usleep(10000);
+		}
+		else if (errno != EINTR &&
+				 !((errno == EMFILE || errno == ENFILE) && ReleaseLruFile()))
+			return true;
+	}
+
+	program = (PipeProgram *) malloc(sizeof(PipeProgram));
+	if (program == NULL || (*file = fdopen(fd, for_read ? "r" : "w")) == NULL)
+	{
+		free(program);
+		close(fd);
+		errno = ENOMEM;
+		return true;
+	}
+	program->process = NULL;
+	program->nonblocking = true;
+	program->outlen = 0;
+
+	desc = &allocatedDescs[numAllocatedDescs];
+	desc->kind = AllocateDescPipe;
+	desc->desc.file = *file;
+	desc->program = program;
+	desc->create_subid = GetCurrentSubTransactionId();
+	numAllocatedDescs++;
+	return true;
+}
+
 static void
 signal_pipe_program(PipeProgram *program, int signo)
 {
@@ -3432,7 +3503,7 @@ forward_interrupt_to_pipe_program(PipeProgram *program)
 {
 	/* A fiber has no timer signal, so look for expired timeouts here. */
 	(void) process_due_logical_timeouts();
-	if (!INTERRUPTS_PENDING_CONDITION())
+	if (!INTERRUPTS_PENDING_CONDITION() || program->process == NULL)
 		return;
 	PgCurrentBackendApplyInterrupts();
 	if (ProcDiePending)
@@ -3540,7 +3611,7 @@ find_pipe_desc(FILE *file)
 }
 
 /*
- * Read from a stream returned by OpenPipeStream.  Returns the number of bytes
+ * Read from a stream returned by OpenPipeStream or OpenFifoStream.  Returns the number of bytes
  * read, which can be fewer than "len", 0 at the end, or -1 with errno set.
  *
  * Use this rather than fread(), which blocks all backends on the thread until
@@ -3564,7 +3635,8 @@ ReadPipeStream(FILE *file, void *buf, size_t len)
 
 		wait_for_pipe_program(desc, POLLIN);
 		rc = read(fileno(file), buf, len);
-		if (rc >= 0 || errno != EINTR)
+		if (rc >= 0 ||
+			(errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
 			return rc;
 	}
 }
@@ -3682,8 +3754,11 @@ FreeDesc(AllocateDesc *desc)
 		case AllocateDescPipe:
 			if (desc->program != NULL)
 			{
-				(void) fclose(desc->desc.file);
-				result = finish_pipe_program(desc->program);
+				result = fclose(desc->desc.file);
+				if (desc->program->process != NULL)
+					result = finish_pipe_program(desc->program);
+				else
+					free(desc->program);
 			}
 			else
 				result = pclose(desc->desc.file);
@@ -3729,6 +3804,10 @@ FreeFile(FILE *file)
 		if (desc->kind == AllocateDescFile && desc->desc.file == file)
 			return FreeDesc(desc);
 	}
+
+	/* It can be a FIFO. */
+	if (find_pipe_desc(file) != NULL)
+		return ClosePipeStream(file);
 
 	/* Only get here if someone passes us a file not in allocatedDescs */
 	elog(WARNING, "file passed to FreeFile was not obtained from AllocateFile");
@@ -3936,9 +4015,16 @@ ClosePipeStream(FILE *file)
 	/* Remove file from list of allocated files, if it's present */
 	if (desc != NULL)
 	{
-		/* If the program did not read it all, its exit status tells why. */
-		if (desc->program != NULL)
-			(void) flush_pipe_program(desc);
+		/* If a program did not read it all, its exit status tells why. */
+		if (desc->program != NULL && !flush_pipe_program(desc) &&
+			desc->program->process == NULL)
+		{
+			int			save_errno = errno;
+
+			(void) FreeDesc(desc);
+			errno = save_errno;
+			return -1;
+		}
 		return FreeDesc(desc);
 	}
 

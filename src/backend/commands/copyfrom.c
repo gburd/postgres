@@ -1896,7 +1896,9 @@ BeginCopyFrom(ParseState *pstate,
 			struct stat st;
 
 			progress_vals[1] = PROGRESS_COPY_TYPE_FILE;
-			cstate->copy_file = AllocateFile(cstate->filename, PG_BINARY_R);
+			if (!OpenFifoStream(cstate->filename, PG_BINARY_R,
+								&cstate->copy_file))
+				cstate->copy_file = AllocateFile(cstate->filename, PG_BINARY_R);
 			if (cstate->copy_file == NULL)
 			{
 				/* copy errno because ereport subfunctions might change it */

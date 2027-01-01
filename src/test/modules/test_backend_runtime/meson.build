@@ -83,6 +83,7 @@ tests += {
       't/054_login_ldap.pl',
       't/055_login_pam.pl',
       't/056_libpq_blocking_call.pl',
+      't/057_copy_fifo.pl',
     ],
   },
 }

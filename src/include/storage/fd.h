@@ -166,6 +166,7 @@ extern int	FreeFile(FILE *file);
 extern FILE *OpenPipeStream(const char *command, const char *mode);
 extern int	pg_system(const char *command);
 extern int	ClosePipeStream(FILE *file);
+extern bool OpenFifoStream(const char *name, const char *mode, FILE **file);
 extern ssize_t ReadPipeStream(FILE *file, void *buf, size_t len);
 extern bool WritePipeStream(FILE *file, const void *data, size_t len);
 
