@@ -41,6 +41,7 @@
 
 extern bool libpqsrv_is_valid_proxy_option(const char *keyword);
 extern int	libpqsrv_get_gss_credential(void **credential);
+extern void libpqsrv_thread_lock(int acquire);
 
 static inline void libpqsrv_connect_prepare(void);
 static inline void libpqsrv_connect_complete(PGconn *conn, uint32 wait_event_info);
@@ -129,6 +130,7 @@ libpqsrv_register_callbacks(void)
 	PQregisterSocketPoll(xtc_pg_socket_poll);
 	PQregisterGSSCredential(libpqsrv_get_gss_credential);
 	PQregisterBlockingCall(xtc_pg_blocking_call);
+	PQregisterThreadLock(libpqsrv_thread_lock);
 }
 
 /*

@@ -20,6 +20,7 @@
  */
 extern bool libpqsrv_is_valid_proxy_option(const char *keyword);
 extern int	libpqsrv_get_gss_credential(void **credential);
+extern void libpqsrv_thread_lock(int acquire);
 
 /*
  * Is the named libpq connection option known to be safe for an otherwise-
@@ -213,4 +214,21 @@ libpqsrv_get_gss_credential(void **credential)
 	*credential = NULL;
 	return 1;
 #endif
+}
+
+/*
+ * libpq's lock for libraries that are not thread-safe; see
+ * PQregisterThreadLock().  This does nothing.
+ *
+ * libpq holds the lock while it waits for a KDC.  With its own mutex, another
+ * session on the same thread that wanted the lock would block the thread, and
+ * then the first could not go on to release it.
+ *
+ * The lock is for Kerberos, but we require the MIT library, which is
+ * thread-safe, and for Curl, which libpq uses only for OAuth.  The server does
+ * not allow that in its connections; see libpqsrv_is_valid_proxy_option().
+ */
+void
+libpqsrv_thread_lock(int acquire)
+{
 }
