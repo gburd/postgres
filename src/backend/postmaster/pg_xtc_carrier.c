@@ -888,14 +888,16 @@ xtc_pg_yield_if_due(void)
 		return false;
 
 	xtc_pg_tick_seen = pg_atomic_read_u32(&xtc_pg_tick);
-	if (!xtc_yield_check())
-		return false;
 
 	/*
-	 * Timeouts such as statement_timeout are delivered where a fiber waits,
-	 * and a query that only computes never gets there.
+	 * Timeouts such as statement_timeout are delivered where a fiber waits for
+	 * a latch, and a query can run for long without doing so.  Look for them
+	 * before the yield budget, which starts again with every wait for I/O.
 	 */
 	(void) process_due_logical_timeouts();
+
+	if (!xtc_yield_check())
+		return false;
 
 	PgRuntimeSaveCurrentWork(&snap);
 	xtc_yield();

@@ -58,6 +58,7 @@ tests += {
       't/038_copy_program.pl',
       't/039_stats_flush_interval.pl',
       't/040_client_connection_check.pl',
+      't/041_timeout_during_io.pl',
     ],
   },
 }
