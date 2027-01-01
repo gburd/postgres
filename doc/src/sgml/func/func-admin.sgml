@@ -1933,7 +1933,11 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
         The dictionary is trained from the first values that a sequential
         scan of the table returns, not from a random sample: at most 10000
         values, and at most 100 times <parameter>dict_size</parameter> bytes
-        in total.  The function cannot be used on a partitioned table,
+        in total.  (<command>ANALYZE</command> can train dictionaries from
+        its own, random sample instead; see the
+        <literal>dictionary_evolution</literal> option in
+        <xref linkend="sql-altertable"/>.)
+        The function cannot be used on a partitioned table,
         which has no values of its own; train a dictionary for each
         partition instead.
        </para>

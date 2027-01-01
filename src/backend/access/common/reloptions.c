@@ -153,6 +153,15 @@ static relopt_bool boolRelOpts[] =
 		},
 		true
 	},
+	{
+		{
+			"dictionary_evolution",
+			"Lets ANALYZE train new compression dictionaries for this column",
+			RELOPT_KIND_ATTRIBUTE,
+			ShareUpdateExclusiveLock	/* since only ANALYZE uses it */
+		},
+		false
+	},
 	/* list terminator */
 	{{NULL}}
 };
@@ -2418,7 +2427,8 @@ attribute_reloptions(Datum reloptions, bool validate)
 {
 	static const relopt_parse_elt tab[] = {
 		{"n_distinct", RELOPT_TYPE_REAL, offsetof(AttributeOpts, n_distinct)},
-		{"n_distinct_inherited", RELOPT_TYPE_REAL, offsetof(AttributeOpts, n_distinct_inherited)}
+		{"n_distinct_inherited", RELOPT_TYPE_REAL, offsetof(AttributeOpts, n_distinct_inherited)},
+		{"dictionary_evolution", RELOPT_TYPE_BOOL, offsetof(AttributeOpts, dictionary_evolution)}
 	};
 
 	return (bytea *) build_reloptions(reloptions, validate,

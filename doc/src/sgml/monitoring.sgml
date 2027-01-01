@@ -4129,7 +4129,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       <para>
        Number of dictionaries installed by
        <function>pg_train_toast_dictionary</function>, including in
-       transactions that were rolled back
+       transactions that were rolled back, or by <command>ANALYZE</command>,
+       not including those that it trained but did not keep
       </para></entry>
      </row>
 

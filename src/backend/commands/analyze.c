@@ -22,6 +22,7 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/toast_dictionary.h"
 #include "access/transam.h"
 #include "access/tupconvert.h"
 #include "access/visibilitymap.h"
@@ -715,6 +716,10 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 								NULL, NULL,
 								in_outer_xact);
 		}
+
+		/* Train new compression dictionaries, for columns that ask for it. */
+		if (!in_outer_xact)
+			toast_dictionary_evolve(onerel, va_cols, rows, numrows, elevel);
 	}
 	else if (onerel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{

@@ -3811,8 +3811,11 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
    compression dictionaries used by the <literal>zstd_dict</literal> and
    <literal>lz4_dict</literal> TOAST compression methods.  Each dictionary
    belongs to one column of one table; it is created by
-   <function>pg_train_toast_dictionary</function>, and is used to compress
-   values once the transaction that created it has committed.  Values
+   <function>pg_train_toast_dictionary</function>, or by
+   <command>ANALYZE</command> for a column with the
+   <link linkend="sql-altertable-desc-set-attribute-option"><literal>dictionary_evolution</literal></link>
+   option, and is used to compress values once the transaction that created
+   it has committed.  Values
    compressed with a dictionary are never stored outside the column that
    owns it.
   </para>
