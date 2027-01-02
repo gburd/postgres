@@ -22,6 +22,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+
+/* Only the tests on Linux use this, and the prototypes differ elsewhere. */
+#ifdef __linux__
+
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netdb.h>
@@ -141,3 +145,7 @@ pam_start(const char *service, const char *user,
 	return ((pam_start_fn) dlsym(RTLD_NEXT, "pam_start")) (service, user,
 														   conv, pamh);
 }
+
+#else
+extern int	slow_lookup_unused;
+#endif
