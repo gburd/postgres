@@ -69,6 +69,14 @@ sub start_login
 			plan skip_all => 'PAM cannot use another configuration directory';
 		}
 		last if -s "$dir/helper";
+
+		# A 32-bit build, for example, may lack the modules of its kind.
+		if ($node->log_contains(qr/pam_authenticate failed: Module is unknown/))
+		{
+			$login{run}->finish;
+			$node->stop;
+			plan skip_all => 'PAM cannot load pam_exec';
+		}
 		usleep(100_000);
 	}
 	$login{helper} = slurp_file("$dir/helper");
