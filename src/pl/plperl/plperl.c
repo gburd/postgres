@@ -993,8 +993,10 @@ plperl_init_interp(plperl_interp_desc *interp_desc)
 	bool		locked;
 	char	  **embedding = interp_desc->embedding;
 	int			nargs = 0;
+#ifdef USE_POSIX_2008_LOCALE
 	char	   *collate = NULL;
 	char	   *ctype = NULL;
+#endif
 
 #ifdef WIN32
 
@@ -1068,6 +1070,7 @@ plperl_init_interp(plperl_interp_desc *interp_desc)
 	}
 	interp_desc->locked_down = false;
 
+#ifdef USE_POSIX_2008_LOCALE
 	/* The environment, where Perl looks, has the locale of a process only. */
 	if (is_thread)
 	{
@@ -1082,6 +1085,7 @@ plperl_init_interp(plperl_interp_desc *interp_desc)
 														   Anum_pg_database_datctype));
 		ReleaseSysCache(tup);
 	}
+#endif
 
 	/*
 	 * Establish the new interpreter as Perl's active interpreter.  Its locale
